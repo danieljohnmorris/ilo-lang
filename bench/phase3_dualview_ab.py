@@ -96,7 +96,7 @@ def extract_code(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def call_llm(url: str, model: str, messages: list[dict[str, str]], max_tokens: int = 2048) -> dict[str, Any]:
+def call_llm(url: str, model: str, messages: list[dict[str, str]], max_tokens: int = 3072) -> dict[str, Any]:
     body = {
         "model": model,
         "temperature": 0.0,
@@ -316,7 +316,7 @@ def run_model_suite(model_cfg: dict[str, Any], tasks: list[dict[str, Any]]) -> l
                 r = fut.result()
                 rows.append(r)
                 print(
-                    f"[{model_cfg['short']:8s}] {arm:9s} {r['task_id']:20s} "
+                    f"[{model_cfg['short']:8s}] {r['arm']:9s} {r['task_id']:20s} "
                     f"p1={int(r['pass_at_1'])} pass={int(r['passed'])} att={r['attempts_used']} "
                     f"T5={r['T5_emitted']:4d} T6={r['T6_thinking']:5d} {r['wall_ms']:7.0f}ms",
                     flush=True,
