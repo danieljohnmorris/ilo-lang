@@ -3980,6 +3980,7 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
         },
         Some(cli::Cmd::Block(b)) => block_cmd(b, cli.global.explicit_json(), cli.global.max_steps),
         Some(cli::Cmd::Diff(d)) => diff_cmd(d, cli.global.explicit_json()),
+        Some(cli::Cmd::Fmt(f)) => fmt_cmd(f),
 
         Some(cli::Cmd::Version) => version_cmd(cli.global.explicit_json()),
         Some(cli::Cmd::Add(a)) => std::process::exit(ilo::pkg::cmd_add(&a.package)),
@@ -4937,30 +4938,42 @@ fn check_cmd(
     // in any future diagnostic count or summary line.
     let mut had_warnings = false;
 
-    let tokens = match lexer::lex(&source) {
-        Ok(t) => t,
-        Err(e) => {
-            report_diagnostic(&enrich(Diagnostic::from(&e)), mode);
-            return 1;
+    let (mut program, parse_errors) = if is_file && source_arg.ends_with(".iloc") {
+        match ilo::clear::parse_clear(&source) {
+            Ok(p) => (p, Vec::new()),
+            Err(msg) => {
+                let d = Diagnostic::error(msg).with_code("ILO-P001");
+                report_diagnostic(&enrich(d), mode);
+                return 1;
+            }
         }
+    } else {
+        let tokens = match lexer::lex(&source) {
+            Ok(t) => t,
+            Err(e) => {
+                report_diagnostic(&enrich(Diagnostic::from(&e)), mode);
+                return 1;
+            }
+        };
+
+        let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
+            .into_iter()
+            .map(|(t, r)| {
+                (
+                    t,
+                    ast::Span {
+                        start: r.start,
+                        end: r.end,
+                    },
+                )
+            })
+            .collect();
+
+        let (mut p, pe) = parser::parse(token_spans);
+        ast::resolve_aliases(&mut p);
+        ast::desugar_dot_var_index(&mut p);
+        (p, pe)
     };
-
-    let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
-        .into_iter()
-        .map(|(t, r)| {
-            (
-                t,
-                ast::Span {
-                    start: r.start,
-                    end: r.end,
-                },
-            )
-        })
-        .collect();
-
-    let (mut program, parse_errors) = parser::parse(token_spans);
-    ast::resolve_aliases(&mut program);
-    ast::desugar_dot_var_index(&mut program);
     program.source = Some(source.clone());
 
     // Resolve imports relative to the file's parent dir (skipped for inline).
@@ -5599,6 +5612,68 @@ fn diff_cmd(d: cli::args::DiffArgs, as_json: bool) -> i32 {
     if report.ok { 0 } else { 1 }
 }
 
+fn fmt_cmd(f: cli::args::FmtArgs) -> i32 {
+    let is_file = std::path::Path::new(&f.source).is_file();
+    let src = if is_file {
+        match std::fs::read_to_string(&f.source) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: cannot read '{}': {e}", f.source);
+                return 1;
+            }
+        }
+    } else {
+        f.source.clone()
+    };
+
+    let is_clear_input = (is_file && f.source.ends_with(".iloc"))
+        || src.trim_start().starts_with("fn ")
+        || src.trim_start().starts_with("record ")
+        || src.trim_start().starts_with("enum ");
+
+    let program = if is_clear_input {
+        match ilo::clear::parse_clear(&src) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("error[ILO-P001]: {e}");
+                return 1;
+            }
+        }
+    } else {
+        let tokens = match lexer::lex(&src) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: {e:?}");
+                return 1;
+            }
+        };
+        let spans: Vec<(lexer::Token, ast::Span)> = tokens
+            .into_iter()
+            .map(|(t, r)| (t, ast::Span { start: r.start, end: r.end }))
+            .collect();
+        let (mut p, errs) = parser::parse(spans);
+        if !errs.is_empty() {
+            eprintln!("error: {:?}", errs[0]);
+            return 1;
+        }
+        ast::resolve_aliases(&mut p);
+        ast::desugar_dot_var_index(&mut p);
+        p
+    };
+
+    if f.hash {
+        println!("{}", ilo::clear::canonical_dense_blake3(&program));
+    } else if f.clear && !f.dense {
+        print!("{}", ilo::clear::format_clear(&program));
+    } else {
+        println!(
+            "{}",
+            codegen::fmt::format(&program, codegen::fmt::FmtMode::Dense)
+        );
+    }
+    0
+}
+
 fn receipt_verify_cmd(v: cli::args::ReceiptVerifyArgs) -> i32 {
     match ilo::receipt::verify_receipt_file(
         std::path::Path::new(&v.receipt),
@@ -5718,32 +5793,43 @@ fn dispatch_run(
         return 1;
     }
 
-    warn_cross_language_syntax(&source, mode);
-
-    let tokens = match lexer::lex(&source) {
-        Ok(t) => t,
-        Err(e) => {
-            report_diagnostic(&Diagnostic::from(&e).with_source(source.clone()), mode);
-            return 1;
+    let (mut program, parse_errors) = if is_file && source_arg.ends_with(".iloc") {
+        match ilo::clear::parse_clear(&source) {
+            Ok(p) => (p, Vec::new()),
+            Err(msg) => {
+                report_diagnostic(&Diagnostic::error(msg).with_code("ILO-P001").with_source(source.clone()), mode);
+                return 1;
+            }
         }
+    } else {
+        warn_cross_language_syntax(&source, mode);
+
+        let tokens = match lexer::lex(&source) {
+            Ok(t) => t,
+            Err(e) => {
+                report_diagnostic(&Diagnostic::from(&e).with_source(source.clone()), mode);
+                return 1;
+            }
+        };
+
+        let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
+            .into_iter()
+            .map(|(t, r)| {
+                (
+                    t,
+                    ast::Span {
+                        start: r.start,
+                        end: r.end,
+                    },
+                )
+            })
+            .collect();
+
+        let (mut p, pe) = parser::parse(token_spans);
+        ast::resolve_aliases(&mut p);
+        ast::desugar_dot_var_index(&mut p);
+        (p, pe)
     };
-
-    let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
-        .into_iter()
-        .map(|(t, r)| {
-            (
-                t,
-                ast::Span {
-                    start: r.start,
-                    end: r.end,
-                },
-            )
-        })
-        .collect();
-
-    let (mut program, parse_errors) = parser::parse(token_spans);
-    ast::resolve_aliases(&mut program);
-    ast::desugar_dot_var_index(&mut program);
     program.source = Some(source.clone());
 
     // MCP injection
