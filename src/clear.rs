@@ -75,10 +75,47 @@ pub const CLEAR_BUILTINS: &[(&str, &str)] = &[
 
 /// Reserved keywords in `ilo-clear`.
 const CLEAR_KEYWORDS: &[&str] = &[
-    "fn", "let", "if", "else", "guard", "for", "in", "by", "while", "match", "return", "break",
-    "continue", "defer", "errdefer", "record", "enum", "alias", "use", "tool", "test", "expect",
-    "expect_err", "true", "false", "nil", "Ok", "Err", "todo", "panic", "with", "requires",
-    "ensures", "policy", "timeout", "retry", "lazy", "reexport", "as", "pragma", "closure",
+    "fn",
+    "let",
+    "if",
+    "else",
+    "guard",
+    "for",
+    "in",
+    "by",
+    "while",
+    "match",
+    "return",
+    "break",
+    "continue",
+    "defer",
+    "errdefer",
+    "record",
+    "enum",
+    "alias",
+    "use",
+    "tool",
+    "test",
+    "expect",
+    "expect_err",
+    "true",
+    "false",
+    "nil",
+    "Ok",
+    "Err",
+    "todo",
+    "panic",
+    "with",
+    "requires",
+    "ensures",
+    "policy",
+    "timeout",
+    "retry",
+    "lazy",
+    "reexport",
+    "as",
+    "pragma",
+    "closure",
 ];
 
 fn dense_builtin_to_clear(name: &str) -> Option<&'static str> {
@@ -104,9 +141,7 @@ fn clear_builtin_to_dense(name: &str) -> Option<&'static str> {
 ///   are escaped with backticks `` `raw` `` for 100% bijection!
 /// - Normal lowercase hyphenated identifiers (`foo-bar`) map cleanly to `foo_bar`.
 fn dense_ident_to_clear(name: &str, is_callee: bool) -> String {
-    if is_callee
-        && let Some(clear_name) = dense_builtin_to_clear(name)
-    {
+    if is_callee && let Some(clear_name) = dense_builtin_to_clear(name) {
         return clear_name.to_string();
     }
     if name == "e" && !is_callee {
@@ -121,9 +156,7 @@ fn dense_ident_to_clear(name: &str, is_callee: bool) -> String {
         return name.to_string();
     }
     if name.contains('_')
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         || name
             .chars()
             .next()
@@ -145,9 +178,7 @@ fn clear_ident_to_dense(ident: &str, is_raw: bool, is_callee: bool) -> String {
     if is_raw {
         return ident.to_string();
     }
-    if is_callee
-        && let Some(dense_name) = clear_builtin_to_dense(ident)
-    {
+    if is_callee && let Some(dense_name) = clear_builtin_to_dense(ident) {
         return dense_name.to_string();
     }
     if !is_callee {
@@ -209,7 +240,9 @@ fn escape_str(s: &str) -> String {
 fn emit_literal(out: &mut String, lit: &Literal) {
     match lit {
         Literal::Number(n) => {
-            if n.is_finite() && *n == (*n as i64) as f64 && !n.is_sign_negative() || (*n == (*n as i64) as f64 && *n != 0.0) {
+            if n.is_finite() && *n == (*n as i64) as f64 && !n.is_sign_negative()
+                || (*n == (*n as i64) as f64 && *n != 0.0)
+            {
                 let _ = write!(out, "{}", *n as i64);
             } else {
                 let _ = write!(out, "{n}");
@@ -722,9 +755,7 @@ fn emit_field_name(out: &mut String, field: &str) {
     // Field names may contain uppercase or underscores (e.g. JSON `URL_count`).
     // Keep verbatim if valid identifier; backtick if hyphenated or keyword.
     if !field.is_empty()
-        && field
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !field.chars().next().unwrap().is_ascii_digit()
         && !CLEAR_KEYWORDS.contains(&field)
     {
@@ -798,24 +829,22 @@ fn emit_expr(out: &mut String, expr: &Expr) {
             emit_expr(out, right);
             out.push(')');
         }
-        Expr::UnaryOp { op, operand } => {
-            match op {
-                UnaryOp::Not => {
-                    out.push('!');
+        Expr::UnaryOp { op, operand } => match op {
+            UnaryOp::Not => {
+                out.push('!');
+                emit_expr_atom(out, operand);
+            }
+            UnaryOp::Negate => {
+                out.push('-');
+                if matches!(operand.as_ref(), Expr::Literal(Literal::Number(_))) {
+                    out.push('(');
+                    emit_expr(out, operand);
+                    out.push(')');
+                } else {
                     emit_expr_atom(out, operand);
                 }
-                UnaryOp::Negate => {
-                    out.push('-');
-                    if matches!(operand.as_ref(), Expr::Literal(Literal::Number(_))) {
-                        out.push('(');
-                        emit_expr(out, operand);
-                        out.push(')');
-                    } else {
-                        emit_expr_atom(out, operand);
-                    }
-                }
             }
-        }
+        },
         Expr::Ok(inner) => {
             out.push_str("Ok(");
             emit_expr(out, inner);
@@ -972,32 +1001,32 @@ enum CTok {
     Colon,
     Semi,
     Dot,
-    DotQ,      // .?
-    DotDot,    // ..
-    Arrow,     // ->
-    FatArrow,  // =>
+    DotQ,     // .?
+    DotDot,   // ..
+    Arrow,    // ->
+    FatArrow, // =>
     Plus,
-    PlusEq,    // +=
+    PlusEq, // +=
     Minus,
     Star,
     Slash,
     Percent,
-    Eq,        // =
-    EqEq,      // ==
-    Neq,       // !=
+    Eq,   // =
+    EqEq, // ==
+    Neq,  // !=
     Lt,
     Le,
     Gt,
     Ge,
-    AndAnd,    // &&
-    OrOr,      // ||
-    Pipe,      // |
-    Bang,      // !
-    BangBang,  // !!
-    BangGt,    // !>
-    QQ,        // ??
-    Question,  // ?
-    Caret,     // ^
+    AndAnd,   // &&
+    OrOr,     // ||
+    Pipe,     // |
+    Bang,     // !
+    BangBang, // !!
+    BangGt,   // !>
+    QQ,       // ??
+    Question, // ?
+    Caret,    // ^
     Eof,
 }
 
@@ -1022,19 +1051,58 @@ fn lex_clear(src: &str) -> Result<Vec<(CTok, usize)>, String> {
         }
         let start = i;
         match c {
-            '(' => { out.push((CTok::LParen, start)); i += 1; }
-            ')' => { out.push((CTok::RParen, start)); i += 1; }
-            '{' => { out.push((CTok::LBrace, start)); i += 1; }
-            '}' => { out.push((CTok::RBrace, start)); i += 1; }
-            '[' => { out.push((CTok::LBracket, start)); i += 1; }
-            ']' => { out.push((CTok::RBracket, start)); i += 1; }
-            ',' => { out.push((CTok::Comma, start)); i += 1; }
-            ':' => { out.push((CTok::Colon, start)); i += 1; }
-            ';' => { out.push((CTok::Semi, start)); i += 1; }
-            '*' => { out.push((CTok::Star, start)); i += 1; }
-            '/' => { out.push((CTok::Slash, start)); i += 1; }
-            '%' => { out.push((CTok::Percent, start)); i += 1; }
-            '^' => { out.push((CTok::Caret, start)); i += 1; }
+            '(' => {
+                out.push((CTok::LParen, start));
+                i += 1;
+            }
+            ')' => {
+                out.push((CTok::RParen, start));
+                i += 1;
+            }
+            '{' => {
+                out.push((CTok::LBrace, start));
+                i += 1;
+            }
+            '}' => {
+                out.push((CTok::RBrace, start));
+                i += 1;
+            }
+            '[' => {
+                out.push((CTok::LBracket, start));
+                i += 1;
+            }
+            ']' => {
+                out.push((CTok::RBracket, start));
+                i += 1;
+            }
+            ',' => {
+                out.push((CTok::Comma, start));
+                i += 1;
+            }
+            ':' => {
+                out.push((CTok::Colon, start));
+                i += 1;
+            }
+            ';' => {
+                out.push((CTok::Semi, start));
+                i += 1;
+            }
+            '*' => {
+                out.push((CTok::Star, start));
+                i += 1;
+            }
+            '/' => {
+                out.push((CTok::Slash, start));
+                i += 1;
+            }
+            '%' => {
+                out.push((CTok::Percent, start));
+                i += 1;
+            }
+            '^' => {
+                out.push((CTok::Caret, start));
+                i += 1;
+            }
             '#' if i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
                 out.push((CTok::HashBrace, start));
                 i += 2;
@@ -1183,10 +1251,7 @@ fn lex_clear(src: &str) -> Result<Vec<(CTok, usize)>, String> {
                 out.push((CTok::Str(s), start));
             }
             d if d.is_ascii_digit() => {
-                let after_dot = matches!(
-                    out.last().map(|(t, _)| t),
-                    Some(CTok::Dot | CTok::DotQ)
-                );
+                let after_dot = matches!(out.last().map(|(t, _)| t), Some(CTok::Dot | CTok::DotQ));
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
                 }
@@ -1221,9 +1286,7 @@ fn lex_clear(src: &str) -> Result<Vec<(CTok, usize)>, String> {
                 out.push((CTok::Number(num), start));
             }
             a if a.is_ascii_alphabetic() || a == '_' => {
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
                 out.push((CTok::Ident(src[start..i].to_string()), start));
@@ -1314,7 +1377,10 @@ pub fn parse_clear(src: &str) -> Result<Program, String> {
 
 impl ClearParser {
     fn peek(&self) -> &CTok {
-        self.toks.get(self.pos).map(|(t, _)| t).unwrap_or(&CTok::Eof)
+        self.toks
+            .get(self.pos)
+            .map(|(t, _)| t)
+            .unwrap_or(&CTok::Eof)
     }
 
     fn peek2(&self) -> &CTok {
@@ -1687,8 +1753,8 @@ impl ClearParser {
             let mut effect_sigils = Vec::new();
             while self.eat(&CTok::Slash) {
                 let (s, _) = self.parse_ident_raw()?;
-                let eff = Effect::from_sigil(&s)
-                    .ok_or_else(|| format!("unknown effect sigil '/{s}'"))?;
+                let eff =
+                    Effect::from_sigil(&s).ok_or_else(|| format!("unknown effect sigil '/{s}'"))?;
                 effect_sigils.push(eff);
             }
             self.push_scope();
@@ -1906,7 +1972,10 @@ impl ClearParser {
         } else if self.eat_kw("for") {
             let binding = self.parse_dense_ident(false)?;
             if !self.eat_kw("in") {
-                return Err(format!("expected 'in' after for variable at byte {}", self.offset()));
+                return Err(format!(
+                    "expected 'in' after for variable at byte {}",
+                    self.offset()
+                ));
             }
             let first = self.parse_expr()?;
             self.push_scope();
@@ -2403,7 +2472,13 @@ impl ClearParser {
             // Detect free variables from enclosing scopes to lift as closure captures
             let mut free_vars = Vec::new();
             let mut seen_free = HashSet::new();
-            collect_free_vars_stmts(&body, &param_names, &outer_bound, &mut seen_free, &mut free_vars);
+            collect_free_vars_stmts(
+                &body,
+                &param_names,
+                &outer_bound,
+                &mut seen_free,
+                &mut free_vars,
+            );
 
             let idx = self.lambda_counter;
             self.lambda_counter += 1;
@@ -2656,7 +2731,9 @@ fn collect_free_vars_stmts(
                         Pattern::Ok(n) | Pattern::Err(n) | Pattern::TypeIs { binding: n, .. } => {
                             arm_loc.insert(n.clone());
                         }
-                        Pattern::Variant { binding: Some(n), .. } => {
+                        Pattern::Variant {
+                            binding: Some(n), ..
+                        } => {
                             arm_loc.insert(n.clone());
                         }
                         _ => {}

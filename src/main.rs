@@ -5649,7 +5649,15 @@ fn fmt_cmd(f: cli::args::FmtArgs) -> i32 {
         };
         let spans: Vec<(lexer::Token, ast::Span)> = tokens
             .into_iter()
-            .map(|(t, r)| (t, ast::Span { start: r.start, end: r.end }))
+            .map(|(t, r)| {
+                (
+                    t,
+                    ast::Span {
+                        start: r.start,
+                        end: r.end,
+                    },
+                )
+            })
             .collect();
         let (mut p, errs) = parser::parse(spans);
         if !errs.is_empty() {
@@ -5797,7 +5805,12 @@ fn dispatch_run(
         match ilo::clear::parse_clear(&source) {
             Ok(p) => (p, Vec::new()),
             Err(msg) => {
-                report_diagnostic(&Diagnostic::error(msg).with_code("ILO-P001").with_source(source.clone()), mode);
+                report_diagnostic(
+                    &Diagnostic::error(msg)
+                        .with_code("ILO-P001")
+                        .with_source(source.clone()),
+                    mode,
+                );
                 return 1;
             }
         }

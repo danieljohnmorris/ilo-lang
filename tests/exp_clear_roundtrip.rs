@@ -31,7 +31,15 @@ fn clear_bijection_100_percent_roundtrip_across_all_valid_examples() {
         };
         let spans: Vec<(ilo::lexer::Token, ilo::ast::Span)> = tokens
             .into_iter()
-            .map(|(t, r)| (t, ilo::ast::Span { start: r.start, end: r.end }))
+            .map(|(t, r)| {
+                (
+                    t,
+                    ilo::ast::Span {
+                        start: r.start,
+                        end: r.end,
+                    },
+                )
+            })
             .collect();
         let (mut prog1, parse_errs) = ilo::parser::parse(spans);
         if !parse_errs.is_empty() {
@@ -74,9 +82,16 @@ fn clear_bijection_100_percent_roundtrip_across_all_valid_examples() {
         "Round-trip failed on {}/{} valid examples/*.@:\n{}",
         failures.len(),
         total_valid,
-        failures.iter().take(10).cloned().collect::<Vec<_>>().join("\n====\n")
+        failures
+            .iter()
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n====\n")
     );
-    eprintln!("Verified 100% lossless AST + BLAKE3 round-trip across {total_valid}/{total_valid} valid examples/*.@");
+    eprintln!(
+        "Verified 100% lossless AST + BLAKE3 round-trip across {total_valid}/{total_valid} valid examples/*.@"
+    );
 }
 
 #[test]
@@ -149,5 +164,8 @@ fn main() -> num /io {
         .output()
         .unwrap();
     assert!(!h1.stdout.is_empty());
-    assert_eq!(h1.stdout, h2.stdout, "BLAKE3 semantic hashes must match across dense <-> clear");
+    assert_eq!(
+        h1.stdout, h2.stdout,
+        "BLAKE3 semantic hashes must match across dense <-> clear"
+    );
 }
