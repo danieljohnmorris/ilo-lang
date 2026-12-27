@@ -3980,6 +3980,7 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
         },
         Some(cli::Cmd::Block(b)) => block_cmd(b, cli.global.explicit_json(), cli.global.max_steps),
         Some(cli::Cmd::Diff(d)) => diff_cmd(d, cli.global.explicit_json()),
+        Some(cli::Cmd::Prove(p)) => prove_cmd(p, cli.global.explicit_json()),
 
         Some(cli::Cmd::Version) => version_cmd(cli.global.explicit_json()),
         Some(cli::Cmd::Add(a)) => std::process::exit(ilo::pkg::cmd_add(&a.package)),
@@ -5398,6 +5399,7 @@ fn mcp_handle_graph_slice(args: &serde_json::Value) -> serde_json::Value {
     }
     ast::resolve_aliases(&mut program);
     ast::desugar_dot_var_index(&mut program);
+    program.source = Some(source);
 
     let g = ilo::graph::build_graph(&program);
     match ilo::graph::query_slice(&program, &g, target_fn, max_tokens) {
@@ -5597,6 +5599,179 @@ fn diff_cmd(d: cli::args::DiffArgs, as_json: bool) -> i32 {
         }
     }
     if report.ok { 0 } else { 1 }
+}
+
+fn prove_cmd(p: cli::args::ProveArgs, explicit_json: bool) -> i32 {
+    let source = match std::fs::read_to_string(&p.source) {
+        Ok(s) => s,
+        Err(e) => {
+            if explicit_json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "file": p.source,
+                    "error": format!("failed to read '{}': {}", p.source, e),
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                eprintln!("error: failed to read '{}': {}", p.source, e);
+            }
+            return 1;
+        }
+    };
+
+    let tokens = match lexer::lex(&source) {
+        Ok(t) => t,
+        Err(e) => {
+            if explicit_json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "file": p.source,
+                    "error": format!("lex error: {}", e),
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                eprintln!("error: lex error in '{}': {}", p.source, e);
+            }
+            return 1;
+        }
+    };
+
+    let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
+        .into_iter()
+        .map(|(tok, r)| {
+            (
+                tok,
+                ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (mut program, parse_errors) = parser::parse(token_spans);
+    if !parse_errors.is_empty() {
+        let msgs: Vec<String> = parse_errors.iter().map(|e| format!("{:?}", e)).collect();
+        if explicit_json {
+            let payload = serde_json::json!({
+                "ok": false,
+                "file": p.source,
+                "parse_errors": msgs,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            );
+        } else {
+            for m in &msgs {
+                eprintln!("parse error: {}", m);
+            }
+        }
+        return 1;
+    }
+
+    ast::resolve_aliases(&mut program);
+    ast::desugar_dot_var_index(&mut program);
+    program.source = Some(source);
+
+    let verify_result = verify::verify_with_effects_strict(&program, true, p.strict);
+    let verify_errors = verify_result.errors.len();
+    let proved = verify_result
+        .obligations
+        .iter()
+        .filter(|o| o.status == "proved")
+        .count();
+    let unproved = verify_result.obligations.len().saturating_sub(proved);
+    let ok = verify_errors == 0 && unproved == 0;
+
+    if p.smt2 {
+        println!("; ilo prove --smt2 for {}", p.source);
+        println!("(set-logic QF_LIA)");
+        for (idx, ob) in verify_result.obligations.iter().enumerate() {
+            println!(
+                "; obligation #{}: fn={} kind={} status={} line={} expr={}",
+                idx + 1,
+                ob.function,
+                ob.kind,
+                ob.status,
+                ob.line,
+                ob.expr
+            );
+            println!("(push 1)");
+            if ob.status == "proved" {
+                println!(
+                    "; statically discharged by ilo interval verifier ({})",
+                    ob.reason
+                );
+                println!("(assert false) ; unsat => obligation holds");
+            } else {
+                println!("; unproved by interval verifier ({})", ob.reason);
+                println!("(declare-const ob_{}_holds Bool)", idx + 1);
+                println!("(assert (not ob_{}_holds))", idx + 1);
+            }
+            println!("(check-sat)");
+            println!("(pop 1)");
+        }
+        println!("(exit)");
+        return if ok { 0 } else { 1 };
+    }
+
+    let effects_json: Vec<serde_json::Value> = verify_result
+        .effects
+        .iter()
+        .map(|fx| {
+            serde_json::json!({
+                "function": fx.name,
+                "inferred": fx.inferred,
+                "declared": fx.declared,
+            })
+        })
+        .collect();
+
+    if explicit_json {
+        let payload = serde_json::json!({
+            "ok": ok,
+            "file": p.source,
+            "proved": proved,
+            "unproved": unproved,
+            "verify_errors": verify_errors,
+            "obligations": verify_result.obligations,
+            "effects": effects_json,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    } else {
+        println!(
+            "ilo prove {}: {} proved, {} unproved, {} verify error(s)",
+            p.source, proved, unproved, verify_errors
+        );
+        for ob in &verify_result.obligations {
+            println!(
+                "  [{}] {} ({}:L{}) {} — {}",
+                ob.status, ob.function, ob.kind, ob.line, ob.expr, ob.reason
+            );
+        }
+        if !verify_result.effects.is_empty() {
+            println!("Effects:");
+            for fx in &verify_result.effects {
+                let inf = if fx.inferred.is_empty() {
+                    "pure".to_string()
+                } else {
+                    fx.inferred.join("|")
+                };
+                println!("  {}: {}", fx.name, inf);
+            }
+        }
+    }
+
+    if ok { 0 } else { 1 }
 }
 
 fn receipt_verify_cmd(v: cli::args::ReceiptVerifyArgs) -> i32 {

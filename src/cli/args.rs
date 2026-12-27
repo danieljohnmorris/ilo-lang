@@ -147,6 +147,25 @@ pub enum Cmd {
 
     /// Structural diff & trusted-base invariant policy gate (`ilo diff --base <rev>`).
     Diff(DiffArgs),
+
+    /// Opt-in static contract & effect prover (`ilo prove <file> [--smt2] [--json]`).
+    Prove(ProveArgs),
+}
+
+// ── Prove ─────────────────────────────────────────────────────────────────────
+
+#[derive(Args, Debug)]
+pub struct ProveArgs {
+    /// Source file to prove.
+    pub source: String,
+
+    /// Emit SMT-LIB2 obligations for external solver discharge (e.g. `ilo prove f.@ --smt2 | z3 -in`).
+    #[arg(long)]
+    pub smt2: bool,
+
+    /// Enable strict verification mode (promotes non-overridable & strict checks).
+    #[arg(long)]
+    pub strict: bool,
 }
 
 // ── Diff ──────────────────────────────────────────────────────────────────────
