@@ -5866,10 +5866,14 @@ fn fmt_cmd(f: cli::args::FmtArgs) -> i32 {
         f.source.clone()
     };
 
+    let trimmed = src.trim_start();
     let is_clear_input = (is_file && f.source.ends_with(".iloc"))
-        || src.trim_start().starts_with("fn ")
-        || src.trim_start().starts_with("record ")
-        || src.trim_start().starts_with("enum ");
+        || trimmed.starts_with("fn ")
+        || trimmed.starts_with("record ")
+        || trimmed.starts_with("enum ")
+        || trimmed.starts_with("let ")
+        || trimmed.starts_with("pragma ")
+        || trimmed.starts_with("//");
 
     let program = if is_clear_input {
         match ilo::clear::parse_clear(&src) {

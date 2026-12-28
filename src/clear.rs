@@ -2794,7 +2794,15 @@ impl ClearParser {
                     let type_name = clear_ident_to_dense(&raw_name, is_raw, false);
                     return Ok(Expr::Record { type_name, fields });
                 }
-                let dense_ref = clear_ident_to_dense(&raw_name, is_raw, false);
+                let default_ref = clear_ident_to_dense(&raw_name, is_raw, false);
+                let is_bound = self.scopes.iter().any(|s| s.contains(&default_ref));
+                let dense_ref = if !is_raw && !is_bound {
+                    clear_builtin_to_dense(&raw_name)
+                        .map(str::to_string)
+                        .unwrap_or(default_ref)
+                } else {
+                    default_ref
+                };
                 Ok(Expr::Ref(dense_ref))
             }
             other => Err(format!(

@@ -410,10 +410,12 @@ def main() -> None:
         os.environ.get("ILO_BENCH_ALLOW_UNSAFE_PYTHON") == "1"
         or "--allow-unsafe-python" in sys.argv
     )
-    t6_reduction_x = round(dense_t6 / max(clear_t6, 1), 3)
-    pass1_vs_python_ratio = round(clear_p1 / max(py_p1, 1), 4) if (python_enabled and py_p1 > 0) else 0.0
-    gate_t6_ok = t6_reduction_x >= 3.0
-    gate_p1_ok = python_enabled and py_p1 > 0 and pass1_vs_python_ratio >= 0.90
+    raw_t6_ratio = dense_t6 / max(clear_t6, 1)
+    raw_p1_ratio = (clear_p1 / py_p1) if (python_enabled and py_p1 > 0) else 0.0
+    t6_reduction_x = round(raw_t6_ratio, 3)
+    pass1_vs_python_ratio = round(raw_p1_ratio, 4)
+    gate_t6_ok = clear_t6 > 0 and dense_t6 >= 3 * clear_t6
+    gate_p1_ok = python_enabled and py_p1 > 0 and (clear_p1 * 100 >= 90 * py_p1)
     kill_gate_passed = gate_t6_ok and gate_p1_ok
     verdict = (
         "INCOMPLETE_PYTHON_ARM_DISABLED"
