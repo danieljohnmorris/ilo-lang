@@ -848,16 +848,9 @@ fn graph_cmd(args: &[String]) -> i32 {
                 serde_json::Value::Number(1.into()),
             );
         }
-        match serde_json::to_string_pretty(&v) {
-            Ok(s) => {
-                println!("{}", s);
-                0
-            }
-            Err(e) => {
-                eprintln!("error serialising graph: {}", e);
-                1
-            }
-        }
+        let compact = ilo::output_mode::resolve_compact_json(false, false);
+        println!("{}", ilo::output_mode::format_json(&v, compact));
+        0
     }
 
     if let Some(ref name) = fn_name {
@@ -4246,10 +4239,19 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
             cli::args::ReceiptCmd::Verify(v) => receipt_verify_cmd(v),
         },
         Some(cli::Cmd::Block(b)) => block_cmd(b, cli.global.explicit_json(), cli.global.max_steps),
-        Some(cli::Cmd::Diff(d)) => diff_cmd(d, cli.global.explicit_json()),
+        Some(cli::Cmd::Diff(d)) => diff_cmd(
+            d,
+            cli.global.explicit_json(),
+            ilo::output_mode::resolve_compact_json(cli.global.compact, cli.global.no_compact),
+        ),
         Some(cli::Cmd::Fmt(f)) => fmt_cmd(f),
         Some(cli::Cmd::Prove(p)) => prove_cmd(
             p,
+            cli.global.explicit_json(),
+            ilo::output_mode::resolve_compact_json(cli.global.compact, cli.global.no_compact),
+        ),
+        Some(cli::Cmd::Facts(fa)) => facts_cmd(
+            fa,
             cli.global.explicit_json(),
             ilo::output_mode::resolve_compact_json(cli.global.compact, cli.global.no_compact),
         ),
@@ -5888,7 +5890,91 @@ fn block_cmd(b: cli::args::BlockArgs, explicit_json: bool, global_max_steps: Opt
     }
 }
 
-fn diff_cmd(d: cli::args::DiffArgs, as_json: bool) -> i32 {
+fn facts_cmd(fa: cli::args::FactsArgs, as_json: bool, compact: bool) -> i32 {
+    let source = match std::fs::read_to_string(&fa.source) {
+        Ok(s) => s,
+        Err(e) => {
+            if as_json {
+                let p = serde_json::json!({"schemaVersion": 1, "ok": false, "error": format!("failed to read '{}': {e}", fa.source)});
+                println!("{}", ilo::output_mode::format_json(&p, compact));
+            } else {
+                eprintln!("error: failed to read '{}': {e}", fa.source);
+            }
+            return 1;
+        }
+    };
+    let tokens = match lexer::lex(&source) {
+        Ok(t) => t,
+        Err(e) => {
+            if as_json {
+                let p = serde_json::json!({"schemaVersion": 1, "ok": false, "error": format!("lex error: {e}")});
+                println!("{}", ilo::output_mode::format_json(&p, compact));
+            } else {
+                eprintln!("error: lex error: {e}");
+            }
+            return 1;
+        }
+    };
+    let spans: Vec<(lexer::Token, ast::Span)> = tokens
+        .into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (mut program, parse_errors) = parser::parse(spans);
+    if !parse_errors.is_empty() {
+        if as_json {
+            let msgs: Vec<String> = parse_errors.iter().map(|e| format!("{e:?}")).collect();
+            let p = serde_json::json!({"schemaVersion": 1, "ok": false, "parse_errors": msgs});
+            println!("{}", ilo::output_mode::format_json(&p, compact));
+        } else {
+            for e in &parse_errors {
+                eprintln!("parse error: {e:?}");
+            }
+        }
+        return 1;
+    }
+    ast::resolve_aliases(&mut program);
+    ast::desugar_dot_var_index(&mut program);
+    program.source = Some(source);
+
+    let report = ilo::facts::extract_facts(&fa.source, &program, fa.strict);
+    if as_json {
+        let v = serde_json::to_value(&report).unwrap_or_default();
+        println!("{}", ilo::output_mode::format_json(&v, compact));
+    } else {
+        println!(
+            "ilo facts {}: {} function(s), ok={}",
+            fa.source,
+            report.functions.len(),
+            report.ok
+        );
+        for f in &report.functions {
+            let eff = if f.effects_inferred.is_empty() {
+                "pure".to_string()
+            } else {
+                f.effects_inferred.join("|")
+            };
+            println!(
+                "  {} [{}] sig={} calls=[{}] obligations={}",
+                f.name,
+                eff,
+                &f.def_sig_hash[..8],
+                f.calls.join(", "),
+                f.obligations.len()
+            );
+        }
+    }
+    if report.ok { 0 } else { 1 }
+}
+
+fn diff_cmd(d: cli::args::DiffArgs, as_json: bool, compact: bool) -> i32 {
     let opts = ilo::diff_gate::DiffGateOptions {
         repo: std::path::Path::new(&d.repo),
         base_ref: &d.base,
@@ -5899,10 +5985,8 @@ fn diff_cmd(d: cli::args::DiffArgs, as_json: bool) -> i32 {
     };
     let report = ilo::diff_gate::evaluate_diff_gate(&opts);
     if as_json {
-        println!(
-            "{}",
-            serde_json::to_string(&report).expect("DiffGateReport serialization infallible")
-        );
+        let v = serde_json::to_value(&report).expect("DiffGateReport serialization infallible");
+        println!("{}", ilo::output_mode::format_json(&v, compact));
     } else if report.ok {
         println!(
             "diff gate OK ({} changed path(s), {} triggered invariant(s))",
