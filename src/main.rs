@@ -3255,17 +3255,35 @@ fn resolve_imports_inner(
                         );
                     }
                 }
-                let selected = imported_decls
-                    .into_iter()
-                    .filter(|d| {
-                        decl_name(d)
-                            .map(|n| {
-                                n.starts_with("__lit_")
-                                    || (!n.starts_with('_') && names.iter().any(|s| s == n))
-                            })
-                            .unwrap_or(false)
-                    })
-                    .collect::<Vec<_>>();
+                let mut selected: Vec<ast::Decl> = Vec::new();
+                let mut lit_helpers: Vec<ast::Decl> = Vec::new();
+                for d in imported_decls {
+                    if let Some(n) = decl_name(&d) {
+                        if n.starts_with("__lit_") {
+                            lit_helpers.push(d);
+                        } else if !n.starts_with('_') && names.iter().any(|s| s == n) {
+                            selected.push(d);
+                        }
+                    }
+                }
+                // Retain only `__lit_*` helpers transitively referenced by `selected`.
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    let mut remaining = Vec::new();
+                    for h in lit_helpers {
+                        let keep = decl_name(&h)
+                            .map(|hn| decls_reference_prefix(&selected, hn))
+                            .unwrap_or(false);
+                        if keep {
+                            selected.push(h);
+                            changed = true;
+                        } else {
+                            remaining.push(h);
+                        }
+                    }
+                    lit_helpers = remaining;
+                }
                 // If this is a re-export, add selected names to this module's export surface
                 if reexport {
                     for name in names {
