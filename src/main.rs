@@ -1863,6 +1863,7 @@ fn mcp_cmd() -> i32 {
                         "description": "Return a token-budgeted dependency slice for a target function: target body, transitive deps fitting within max_tokens, signature edges for all transitive deps, and referenced type definitions.",
                         "inputSchema": {
                             "type": "object",
+                            "additionalProperties": false,
                             "properties": {
                                 "path": {"type": "string", "description": "Path to .@/.ilo source file (mutually exclusive with code)"},
                                 "code": {"type": "string", "description": "Inline ilo source code (mutually exclusive with path)"},
@@ -1874,9 +1875,10 @@ fn mcp_cmd() -> i32 {
                     }),
                     serde_json::json!({
                         "name": "ilo_prove",
-                        "description": "Run hybrid static contract prover (interval abstract interpreter + optional Z3 SMT solver) on ilo source code, returning proved/proved-smt/counterexample/runtime-checked obligations and effects.",
+                        "description": "Run hybrid static contract prover (interval abstract interpreter + optional Z3 SMT solver) on ilo source code, returning proved/proved-smt/counterexample/vacuous/runtime-checked obligations, evidence_facts, assumption_ledger, and effects.",
                         "inputSchema": {
                             "type": "object",
+                            "additionalProperties": false,
                             "properties": {
                                 "source": {"type": "string", "description": "ilo source code to prove"},
                                 "solver": {"type": "string", "enum": ["auto", "none", "z3"], "default": "auto", "description": "SMT solver mode"},
@@ -1885,6 +1887,20 @@ fn mcp_cmd() -> i32 {
                                 "strict": {"type": "boolean", "default": false, "description": "Enable strict verification mode"}
                             },
                             "required": ["source"]
+                        }
+                    }),
+                    serde_json::json!({
+                        "name": "ilo_speculative_check",
+                        "description": "Read-only in-memory speculative edit check: compares baseline and proposed ilo source and returns diagnostic + obligation deltas without touching disk.",
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "source": {"type": "string", "description": "Baseline ilo source code"},
+                                "proposed": {"type": "string", "description": "Proposed replacement ilo source code"},
+                                "strict": {"type": "boolean", "default": false, "description": "Enable strict verification mode"}
+                            },
+                            "required": ["source", "proposed"]
                         }
                     }),
                 ];
@@ -1943,6 +1959,7 @@ fn mcp_handle_tool(name: &str, args: &serde_json::Value) -> serde_json::Value {
         "ilo_block_list" => ilo::blocks::mcp_handle_list(args),
         "ilo_graph_slice" => mcp_handle_graph_slice(args),
         "ilo_prove" => mcp_handle_prove(args),
+        "ilo_speculative_check" => mcp_handle_speculative_check(args),
         "check" => {
             let source = args.get("source").and_then(|v| v.as_str()).unwrap_or("");
             let strict = args
@@ -2108,39 +2125,45 @@ fn mcp_handle_tool(name: &str, args: &serde_json::Value) -> serde_json::Value {
         }
         "fix" => {
             let source = args.get("source").and_then(|v| v.as_str()).unwrap_or("");
-            // Write to temp file, run fix_cmd, read result
-            let path = std::env::temp_dir().join(format!("ilo-mcp-fix-.{}", std::process::id()));
-            if let Err(e) = std::fs::write(&path, source) {
-                return serde_json::json!({
-                    "content": [{"type": "text", "text": format!("Error: {}", e)}],
-                    "isError": true
-                });
-            }
-
             let (diags_before, _) = run_check_internal(source);
-            let fixable: Vec<_> = diags_before
+            let mut modified_lines: Vec<String> = source.lines().map(|s| s.to_string()).collect();
+            let mut edits: Vec<&ilo::diagnostic::FixEdit> = diags_before
                 .iter()
-                .filter(|d| d.fix_plan.is_some())
+                .filter_map(|d| d.fix_plan.as_ref())
+                .flat_map(|p| p.edits.iter())
+                .filter(|e| e.applies && e.safety.is_auto_safe())
                 .collect();
-            let fixes_applied = fixable.len();
-
-            // Apply fixes to the temp file content
-            let mut modified = source.to_string();
-            for d in &diags_before {
-                if let Some(ref plan) = d.fix_plan {
-                    for edit in &plan.edits {
-                        modified = modified.replace(&edit.before, &edit.after);
-                    }
+            // Apply reverse-sorted by line_start so earlier line indices remain valid.
+            edits.sort_by_key(|a| std::cmp::Reverse(a.line_start));
+            let mut fixes_applied = 0usize;
+            for edit in edits {
+                let line_start = edit.line_start.saturating_sub(1);
+                let line_end = edit.line_end.saturating_sub(1);
+                if line_start >= modified_lines.len() {
+                    continue;
+                }
+                let end_clamped = line_end.min(modified_lines.len() - 1);
+                let region = modified_lines[line_start..=end_clamped].join("\n");
+                if region.contains(&edit.before) {
+                    let new_region = region.replacen(&edit.before, &edit.after, 1);
+                    let new_lines: Vec<String> =
+                        new_region.split('\n').map(|s| s.to_string()).collect();
+                    modified_lines.splice(line_start..=end_clamped, new_lines);
+                    fixes_applied += 1;
                 }
             }
-            let (_diags_after, clean_after) = run_check_internal(&modified);
-
-            let _ = std::fs::remove_file(&path);
-
-            let remaining = if clean_after { 0 } else { 1 };
-            let text = format!("Fixes applied: {}, Remaining: {}", fixes_applied, remaining);
+            let mut modified = modified_lines.join("\n");
+            if source.ends_with('\n') && !modified.ends_with('\n') {
+                modified.push('\n');
+            }
+            let (diags_after, _) = run_check_internal(&modified);
+            let remaining = diags_after
+                .iter()
+                .filter(|d| d.severity == Severity::Error)
+                .count();
+            let text = format!("Fixes applied: {fixes_applied}, Remaining: {remaining}");
             serde_json::json!({
-                "content": [{"type": "text", "text": format!("{}\n\nFixed source:\n{}", text, modified)}]
+                "content": [{"type": "text", "text": format!("{text}\n\nFixed source:\n{modified}")}]
             })
         }
         "skill" => {
@@ -3988,6 +4011,8 @@ fn main() {
                         ansi: false,
                         text: false,
                         json: false,
+                        compact: false,
+                        no_compact: false,
                         no_hints: false,
                         silent: false,
                         max_ast_depth: None,
@@ -4211,7 +4236,11 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
         }
         Some(cli::Cmd::Test(t)) => cli::test_runner::run(t, cli.global.explicit_json()),
         Some(cli::Cmd::Trace(t)) => cli::trace::run(t),
-        Some(cli::Cmd::Fix(f)) => fix_cmd(&f.source, f.write, cli.global.output_mode()),
+        Some(cli::Cmd::Fix(f)) => fix_cmd(
+            &f.source,
+            f.write && !f.dry_run && !f.plan,
+            cli.global.output_mode(),
+        ),
         Some(cli::Cmd::Mcp) => mcp_cmd(),
         Some(cli::Cmd::Receipt(r)) => match r.cmd {
             cli::args::ReceiptCmd::Verify(v) => receipt_verify_cmd(v),
@@ -4219,7 +4248,11 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
         Some(cli::Cmd::Block(b)) => block_cmd(b, cli.global.explicit_json(), cli.global.max_steps),
         Some(cli::Cmd::Diff(d)) => diff_cmd(d, cli.global.explicit_json()),
         Some(cli::Cmd::Fmt(f)) => fmt_cmd(f),
-        Some(cli::Cmd::Prove(p)) => prove_cmd(p, cli.global.explicit_json()),
+        Some(cli::Cmd::Prove(p)) => prove_cmd(
+            p,
+            cli.global.explicit_json(),
+            ilo::output_mode::resolve_compact_json(cli.global.compact, cli.global.no_compact),
+        ),
 
         Some(cli::Cmd::Version) => version_cmd(cli.global.explicit_json()),
         Some(cli::Cmd::Add(a)) => std::process::exit(ilo::pkg::cmd_add(&a.package)),
@@ -5033,54 +5066,86 @@ fn fix_cmd(source_arg: &str, write: bool, mode: OutputMode) -> i32 {
     let mut modified_lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
     let mut fixes_applied = 0;
 
-    for diag in &fixable {
-        let plan = diag.fix_plan.as_ref().unwrap();
-        for edit in &plan.edits {
-            let line_start = edit.line_start.saturating_sub(1); // 0-based
-            let line_end = edit.line_end.saturating_sub(1); // 0-based
+    // Apply reverse-sorted auto-safe edits (`applies: true` and `format-only`/`behavior-preserving`).
+    let mut safe_edits: Vec<&ilo::diagnostic::FixEdit> = fixable
+        .iter()
+        .filter_map(|d| d.fix_plan.as_ref())
+        .flat_map(|p| p.edits.iter())
+        .filter(|e| e.applies && e.safety.is_auto_safe())
+        .collect();
+    safe_edits.sort_by_key(|a| std::cmp::Reverse(a.line_start));
 
-            if line_start >= modified_lines.len() {
-                continue;
-            }
+    for edit in safe_edits {
+        let line_start = edit.line_start.saturating_sub(1); // 0-based
+        let line_end = edit.line_end.saturating_sub(1); // 0-based
 
-            // Apply the replacement: find `before` in the line range, replace with `after`
-            let region: String =
-                modified_lines[line_start..=line_end.min(modified_lines.len() - 1)].join("\n");
+        if line_start >= modified_lines.len() {
+            continue;
+        }
 
-            if region.contains(&edit.before) {
-                let new_region = region.replacen(&edit.before, &edit.after, 1);
-                let new_lines: Vec<&str> = new_region.split('\n').collect();
+        let end_clamped = line_end.min(modified_lines.len() - 1);
+        let region: String = modified_lines[line_start..=end_clamped].join("\n");
 
-                // Replace the lines
-                modified_lines.drain(line_start..=line_end.min(modified_lines.len() - 1));
-                for (i, nl) in new_lines.iter().enumerate() {
-                    modified_lines.insert(line_start + i, nl.to_string());
-                }
-                fixes_applied += 1;
+        if region.contains(&edit.before) {
+            let new_region = region.replacen(&edit.before, &edit.after, 1);
+            let new_lines: Vec<String> = new_region.split('\n').map(|s| s.to_string()).collect();
 
-                if !write {
-                    if mode == OutputMode::Json {
-                        // JSON dry-run report handled below
-                    } else {
-                        eprintln!(
-                            "  would fix: {} -> {} (line {})",
-                            edit.before, edit.after, edit.line_start
-                        );
-                    }
-                }
+            modified_lines.splice(line_start..=end_clamped, new_lines);
+            fixes_applied += 1;
+
+            if !write && mode != OutputMode::Json {
+                eprintln!(
+                    "  would fix [{}]: {} -> {} (line {})",
+                    edit.safety.as_str(),
+                    edit.before,
+                    edit.after,
+                    edit.line_start
+                );
             }
         }
     }
 
     if write && fixes_applied > 0 {
         let modified_source = modified_lines.join("\n");
-        // Preserve trailing newline if original had one
         let modified_source = if source.ends_with('\n') && !modified_source.ends_with('\n') {
             format!("{}\n", modified_source)
         } else {
             modified_source
         };
-        if let Err(e) = std::fs::write(source_arg, &modified_source) {
+        // Atomic write via sibling temp file (`create_new(true)` = O_CREAT|O_EXCL).
+        // Canonicalize target first so symlinks are updated in place rather than replaced.
+        let resolved_target = std::fs::canonicalize(source_arg)
+            .unwrap_or_else(|_| std::path::PathBuf::from(source_arg));
+        let target_path = resolved_target.as_path();
+        let parent = target_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let tmp_name = format!(
+            ".ilo-fix-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_path = parent.join(tmp_name);
+        let write_res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let orig_perms = std::fs::metadata(target_path).ok().map(|m| m.permissions());
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            if let Some(perms) = orig_perms {
+                let _ = f.set_permissions(perms);
+            }
+            f.write_all(modified_source.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp_path, target_path)
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
             eprintln!("Error writing {}: {}", source_arg, e);
             return 2;
         }
@@ -5932,6 +5997,7 @@ fn fmt_cmd(f: cli::args::FmtArgs) -> i32 {
     0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prove_source_payload(
     label: &str,
     source: &str,
@@ -5940,6 +6006,7 @@ fn prove_source_payload(
     timeout_ms: u64,
     include_smt2: bool,
     strict: bool,
+    check_vacuous: bool,
 ) -> (serde_json::Value, Option<ilo::smt::ProveReport>, bool) {
     let tokens = match lexer::lex(source) {
         Ok(t) => t,
@@ -6027,6 +6094,7 @@ fn prove_source_payload(
         solver_mode,
         timeout_ms,
         include_smt2,
+        check_vacuous,
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -6063,7 +6131,10 @@ fn prove_source_payload(
         "proved_interval": report.proved_interval,
         "proved_smt": report.proved_smt,
         "counterexamples": report.counterexamples,
+        "vacuous": report.vacuous,
         "unproved": report.unproved,
+        "evidence_facts": report.evidence_facts,
+        "assumption_ledger": report.assumption_ledger,
         "verify_errors": verify_errors,
         "strict_warnings": strict_warnings,
         "obligations": report.obligations,
@@ -6071,6 +6142,96 @@ fn prove_source_payload(
     });
 
     (payload, Some(report), ok)
+}
+
+/// Strictly in-memory check (never treats input as a file path, never resolves imports from disk).
+fn check_inline_only(source: &str, strict: bool) -> (Vec<Diagnostic>, bool) {
+    let mut diags: Vec<Diagnostic> = Vec::new();
+    let tokens = match lexer::lex(source) {
+        Ok(t) => t,
+        Err(e) => {
+            diags.push(Diagnostic::from(&e).with_source(source.to_string()));
+            return (diags, true);
+        }
+    };
+    let spans: Vec<(lexer::Token, ast::Span)> = tokens
+        .into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (mut program, parse_errors) = parser::parse(spans);
+    ast::resolve_aliases(&mut program);
+    ast::desugar_dot_var_index(&mut program);
+    program.source = Some(source.to_string());
+    for e in &parse_errors {
+        diags.push(Diagnostic::from(e).with_source(source.to_string()));
+    }
+    let verify_result = verify::verify_with_effects_strict(&program, false, strict);
+    for w in &verify_result.warnings {
+        diags.push(Diagnostic::from(w).with_source(source.to_string()));
+    }
+    for e in &verify_result.errors {
+        diags.push(Diagnostic::from(e).with_source(source.to_string()));
+    }
+    let had_errors = !parse_errors.is_empty()
+        || !verify_result.errors.is_empty()
+        || (strict && !verify_result.warnings.is_empty());
+    (diags, had_errors)
+}
+
+fn mcp_handle_speculative_check(args: &serde_json::Value) -> serde_json::Value {
+    let source = args.get("source").and_then(|v| v.as_str()).unwrap_or("");
+    let proposed = args.get("proposed").and_then(|v| v.as_str()).unwrap_or("");
+    let strict = args
+        .get("strict")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let (before_diags, before_err) = check_inline_only(source, strict);
+    let (after_diags, after_err) = check_inline_only(proposed, strict);
+
+    let before_msgs: std::collections::BTreeSet<String> = before_diags
+        .iter()
+        .map(|d| format!("{}:{}", d.code.unwrap_or("ILO"), d.message))
+        .collect();
+    let after_msgs: std::collections::BTreeSet<String> = after_diags
+        .iter()
+        .map(|d| format!("{}:{}", d.code.unwrap_or("ILO"), d.message))
+        .collect();
+
+    let added: Vec<serde_json::Value> = after_diags
+        .iter()
+        .filter(|d| !before_msgs.contains(&format!("{}:{}", d.code.unwrap_or("ILO"), d.message)))
+        .map(ilo::diagnostic::json::render_value)
+        .collect();
+    let resolved: Vec<serde_json::Value> = before_diags
+        .iter()
+        .filter(|d| !after_msgs.contains(&format!("{}:{}", d.code.unwrap_or("ILO"), d.message)))
+        .map(ilo::diagnostic::json::render_value)
+        .collect();
+
+    let payload = serde_json::json!({
+        "schemaVersion": 1,
+        "ok_before": !before_err && before_diags.is_empty(),
+        "ok_after": !after_err && after_diags.is_empty(),
+        "diagnostics_before": before_diags.len(),
+        "diagnostics_after": after_diags.len(),
+        "added_diagnostics": added,
+        "resolved_diagnostics": resolved,
+        "touched_disk": false,
+    });
+
+    serde_json::json!({
+        "content": [{ "type": "text", "text": payload.to_string() }],
+        "isError": false
+    })
 }
 
 fn mcp_handle_prove(args: &serde_json::Value) -> serde_json::Value {
@@ -6108,6 +6269,7 @@ fn mcp_handle_prove(args: &serde_json::Value) -> serde_json::Value {
         timeout_ms,
         include_smt2,
         strict,
+        true,
     );
 
     serde_json::json!({
@@ -6116,7 +6278,7 @@ fn mcp_handle_prove(args: &serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn prove_cmd(p: cli::args::ProveArgs, explicit_json: bool) -> i32 {
+fn prove_cmd(p: cli::args::ProveArgs, explicit_json: bool, compact: bool) -> i32 {
     let solver_mode = match ilo::smt::SolverMode::parse(&p.solver) {
         Ok(m) => m,
         Err(e) => {
@@ -6165,6 +6327,7 @@ fn prove_cmd(p: cli::args::ProveArgs, explicit_json: bool) -> i32 {
         p.timeout_ms,
         p.smt2,
         p.strict,
+        !p.no_check_vacuous,
     );
 
     if p.smt2 && !explicit_json {
@@ -6195,10 +6358,7 @@ fn prove_cmd(p: cli::args::ProveArgs, explicit_json: bool) -> i32 {
     }
 
     if explicit_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_default()
-        );
+        println!("{}", ilo::output_mode::format_json(&payload, compact));
         return if ok { 0 } else { 1 };
     }
 
@@ -12025,6 +12185,8 @@ mod tests {
                 ansi: false,
                 text: false,
                 json: false,
+                compact: false,
+                no_compact: false,
                 no_hints: false,
                 silent: false,
                 max_ast_depth: None,
@@ -12047,6 +12209,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12066,6 +12230,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12086,6 +12252,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12106,6 +12274,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12125,6 +12295,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12150,6 +12322,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12174,6 +12348,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12194,6 +12370,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12211,6 +12389,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12228,6 +12408,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12247,6 +12429,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12271,6 +12455,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12304,6 +12490,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12324,6 +12512,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12347,6 +12537,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12378,6 +12570,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12403,6 +12597,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12433,6 +12629,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12459,6 +12657,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12483,6 +12683,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12509,6 +12711,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12533,6 +12737,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12559,6 +12765,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12587,6 +12795,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12613,6 +12823,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12641,6 +12853,8 @@ mod tests {
             ansi: true,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12659,6 +12873,8 @@ mod tests {
             ansi: false,
             text: true,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -12676,6 +12892,8 @@ mod tests {
             ansi: false,
             text: false,
             json: true,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -13537,6 +13755,8 @@ mod tests {
                 ansi: false,
                 text: false,
                 json: false,
+                compact: false,
+                no_compact: false,
                 no_hints: false,
                 silent: false,
                 max_ast_depth: None,
@@ -13558,6 +13778,8 @@ mod tests {
                 ansi: false,
                 text: false,
                 json: false,
+                compact: false,
+                no_compact: false,
                 no_hints: false,
                 silent: false,
                 max_ast_depth: None,
@@ -13582,6 +13804,8 @@ mod tests {
                 ansi: false,
                 text: false,
                 json: false,
+                compact: false,
+                no_compact: false,
                 no_hints: false,
                 silent: false,
                 max_ast_depth: None,
@@ -13605,6 +13829,8 @@ mod tests {
                 ansi: false,
                 text: false,
                 json: false,
+                compact: false,
+                no_compact: false,
                 no_hints: false,
                 silent: false,
                 max_ast_depth: None,
@@ -13636,6 +13862,8 @@ mod tests {
                 ansi: false,
                 text: false,
                 json: false,
+                compact: false,
+                no_compact: false,
                 no_hints: false,
                 silent: false,
                 max_ast_depth: None,
@@ -14007,6 +14235,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,

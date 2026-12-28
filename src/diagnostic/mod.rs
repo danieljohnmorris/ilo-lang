@@ -6,6 +6,51 @@ use crate::ast::Span;
 
 // ---- Fix-plan types (Zero-style structured edit previews) ----
 
+/// 5-tier fix safety taxonomy (aligned with Zero v1 `FixSafety`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixSafety {
+    /// Whitespace / formatting / alias normalization only.
+    FormatOnly,
+    /// Preserves runtime behavior while fixing a syntactic/type/lint issue.
+    BehaviorPreserving,
+    /// Changes a public function signature, parameter, or return type.
+    ApiChanging,
+    /// Changes target backend, effects, or runtime semantics.
+    TargetChanging,
+    /// Ambiguous or high-risk change requiring human review.
+    RequiresHumanReview,
+}
+
+impl FixSafety {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FixSafety::FormatOnly => "format-only",
+            FixSafety::BehaviorPreserving => "behavior-preserving",
+            FixSafety::ApiChanging => "api-changing",
+            FixSafety::TargetChanging => "target-changing",
+            FixSafety::RequiresHumanReview => "requires-human-review",
+        }
+    }
+
+    /// True for edits safe to apply automatically with `ilo fix --write`.
+    pub fn is_auto_safe(self) -> bool {
+        matches!(self, FixSafety::FormatOnly | FixSafety::BehaviorPreserving)
+    }
+}
+
+/// Classify a diagnostic's fix safety by error/warning code.
+pub fn classify_fix_safety(code: Option<&str>) -> FixSafety {
+    match code {
+        Some("ILO-P011" | "ILO-T032" | "ILO-T033" | "ILO-W003" | "ILO-L002") => {
+            FixSafety::FormatOnly
+        }
+        Some("ILO-T003" | "ILO-T004" | "ILO-T005" | "ILO-T041") => FixSafety::BehaviorPreserving,
+        Some("ILO-T008" | "ILO-W051") => FixSafety::ApiChanging,
+        Some("ILO-W030" | "ILO-W060") => FixSafety::RequiresHumanReview,
+        _ => FixSafety::RequiresHumanReview,
+    }
+}
+
 /// A single text replacement within a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixEdit {
@@ -17,6 +62,10 @@ pub struct FixEdit {
     pub before: String,
     /// The replacement text (after-snippet).
     pub after: String,
+    /// Safety tier governing automatic application.
+    pub safety: FixSafety,
+    /// Confidence gate: true when the edit is unambiguous and safe to auto-apply.
+    pub applies: bool,
 }
 
 /// A structured fix plan attached to a diagnostic.
@@ -53,6 +102,10 @@ pub struct Diagnostic {
     pub notes: Vec<String>,
     pub suggestion: Option<String>,
     pub source: Option<String>,
+    /// Structured expected value / type / shape (Zero-style diagnostic field).
+    pub expected: Option<String>,
+    /// Structured actual value / type / shape (Zero-style diagnostic field).
+    pub actual: Option<String>,
     /// File path for fix-plan `path` field; absent for inline code.
     pub path: Option<String>,
     /// Structured fix plan (Zero-style).  Present on diagnostics where the
@@ -73,6 +126,8 @@ impl Diagnostic {
             notes: Vec::new(),
             suggestion: None,
             source: None,
+            expected: None,
+            actual: None,
             path: None,
             fix_plan: None,
             details: None,
@@ -88,10 +143,22 @@ impl Diagnostic {
             notes: Vec::new(),
             suggestion: None,
             source: None,
+            expected: None,
+            actual: None,
             path: None,
             fix_plan: None,
             details: None,
         }
+    }
+
+    pub fn with_expected_actual(
+        mut self,
+        expected: impl Into<String>,
+        actual: impl Into<String>,
+    ) -> Self {
+        self.expected = Some(expected.into());
+        self.actual = Some(actual.into());
+        self
     }
 
     pub fn with_code(mut self, code: &'static str) -> Self {
@@ -290,6 +357,8 @@ fn find_all_identifier_occurrences(
             line_end,
             before: needle.to_string(),
             after: replacement.to_string(),
+            safety: FixSafety::BehaviorPreserving,
+            applies: true,
         });
     }
 
@@ -328,6 +397,8 @@ fn derive_fmt_prefix(d: &Diagnostic, source: &str) -> Option<FixPlan> {
             line_end,
             before,
             after,
+            safety: FixSafety::BehaviorPreserving,
+            applies: true,
         }],
     })
 }
@@ -359,6 +430,8 @@ fn derive_underscore_hyphen(d: &Diagnostic, source: &str) -> Option<FixPlan> {
             line_end,
             before,
             after,
+            safety: FixSafety::FormatOnly,
+            applies: true,
         }],
     })
 }
@@ -411,6 +484,8 @@ fn derive_return_type_cast(d: &Diagnostic, source: &str) -> Option<FixPlan> {
             line_end,
             before,
             after,
+            safety: FixSafety::ApiChanging,
+            applies: false,
         }],
     })
 }
@@ -483,6 +558,8 @@ fn derive_nil_coalesce_result(d: &Diagnostic, source: &str) -> Option<FixPlan> {
             line_end,
             before,
             after,
+            safety: FixSafety::BehaviorPreserving,
+            applies: true,
         }],
     })
 }

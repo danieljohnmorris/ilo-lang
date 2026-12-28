@@ -94,7 +94,7 @@ pub struct ProofObligation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub expr: String,
-    /// One of: `"proved"`, `"proved-smt"`, `"counterexample"`, `"runtime-checked"`.
+    /// One of: `"proved"`, `"proved-smt"`, `"counterexample"`, `"vacuous"`, `"runtime-checked"`.
     pub status: String,
     pub reason: String,
     pub line: usize,
@@ -113,7 +113,10 @@ pub struct ProveReport {
     pub proved_interval: usize,
     pub proved_smt: usize,
     pub counterexamples: usize,
+    pub vacuous: usize,
     pub unproved: usize,
+    pub evidence_facts: Vec<String>,
+    pub assumption_ledger: Vec<String>,
     pub obligations: Vec<ProofObligation>,
 }
 
@@ -1363,6 +1366,7 @@ pub fn prove_program(
     solver_mode: SolverMode,
     timeout_ms: u64,
     include_smt2: bool,
+    check_vacuous: bool,
 ) -> Result<ProveReport, String> {
     let use_z3 = match solver_mode {
         SolverMode::None => false,
@@ -1546,14 +1550,209 @@ pub fn prove_program(
     let proved = proved_interval + proved_smt;
     let solver_label = if use_z3 { "z3" } else { "interval-only" };
 
+    let mut vacuous = 0usize;
+    let mut evidence_facts: Vec<String> = Vec::new();
+    let mut assumption_ledger: Vec<String> = Vec::new();
+    let mut has_fp = false;
+
+    if use_z3 {
+        // Optional `vc_non_vacuity` check: verify `sat(req)` for each function with a precondition.
+        let mut fn_sigs: HashMap<String, FnSigInfo<'_>> = HashMap::new();
+        for decl in &program.declarations {
+            if let Decl::Function {
+                name,
+                params,
+                return_type,
+                precondition,
+                postcondition,
+                ..
+            } = decl
+            {
+                if params.iter().any(|p| matches!(p.ty, Type::Number)) {
+                    has_fp = true;
+                }
+                fn_sigs.insert(
+                    name.clone(),
+                    FnSigInfo {
+                        params,
+                        return_type,
+                        precondition: precondition.as_ref(),
+                        postcondition: postcondition.as_ref(),
+                    },
+                );
+            }
+        }
+        let mut vacuity_skipped = false;
+        if check_vacuous {
+            for decl in &program.declarations {
+                if let Decl::Function {
+                    name,
+                    params,
+                    precondition: Some(req),
+                    span,
+                    ..
+                } = decl
+                {
+                    let remaining_ms = total_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64;
+                    if z3_calls >= MAX_Z3_OBLIGATIONS || remaining_ms < 100 {
+                        vacuity_skipped = true;
+                        break;
+                    }
+                    let builder = FnSmtBuilder::new(
+                        name,
+                        params,
+                        Some(req),
+                        program.source.as_deref(),
+                        &fn_sigs,
+                    );
+                    let logic = builder.select_logic();
+                    let mut lines = Vec::new();
+                    lines.push(format!("(set-logic {logic})"));
+                    lines.extend(builder.declarations.iter().cloned());
+                    lines.extend(builder.assumptions.iter().cloned());
+                    lines.push("(check-sat)".to_string());
+                    lines.push("(exit)".to_string());
+                    let script = lines.join("\n");
+                    z3_calls += 1;
+                    if let SmtOutcome::Proved =
+                        run_z3(&script, &builder.param_map, timeout_ms.min(remaining_ms))
+                    {
+                        // `run_z3` returns `Proved` on `unsat` — meaning `req` is contradictory!
+                        vacuous += 1;
+                        let line = line_for_offset(program.source.as_deref(), span.start);
+                        obligations.push(ProofObligation {
+                            function: name.clone(),
+                            kind: "vacuity".to_string(),
+                            target: None,
+                            expr: format_contract_expr(req),
+                            status: "vacuous".to_string(),
+                            reason:
+                                "precondition is unsatisfiable (vacuously proves any postcondition)"
+                                    .to_string(),
+                            line,
+                            smt2: if include_smt2 { Some(script) } else { None },
+                            counterexample: None,
+                        });
+                    }
+                }
+            }
+            if !vacuity_skipped {
+                evidence_facts.push("vc_non_vacuity_checked".to_string());
+            } else {
+                assumption_ledger.push("vacuity_check_budget_exceeded".to_string());
+            }
+        }
+        assumption_ledger.push("unpinned_z3_path".to_string());
+    } else {
+        for decl in &program.declarations {
+            if let Decl::Function { params, .. } = decl
+                && params.iter().any(|p| matches!(p.ty, Type::Number))
+            {
+                has_fp = true;
+                break;
+            }
+        }
+    }
+
+    if proved_interval > 0 {
+        evidence_facts.push("interval_proved".to_string());
+    }
+    if proved_smt > 0 {
+        evidence_facts.push("smt_proved".to_string());
+    }
+    if unproved > 0 {
+        evidence_facts.push("runtime_fallback".to_string());
+        assumption_ledger.push("runtime_checked_obligations".to_string());
+    }
+    if counterexamples > 0 || vacuous > 0 {
+        evidence_facts.push("contradiction_observed".to_string());
+    }
+    if has_fp {
+        assumption_ledger.push("fp_env_default_rne_unattested".to_string());
+    }
+
     Ok(ProveReport {
-        ok: unproved == 0 && counterexamples == 0,
+        ok: unproved == 0 && counterexamples == 0 && vacuous == 0,
         solver: solver_label.to_string(),
         proved,
         proved_interval,
         proved_smt,
         counterexamples,
+        vacuous,
         unproved,
+        evidence_facts,
+        assumption_ledger,
         obligations,
     })
+}
+
+/// Semantic contract implication check for `ilo diff --base <rev>`.
+///
+/// - When `is_precondition == true`: checks `old => new` (weakening a precondition is safe;
+///   strengthening it is breaking).
+/// - When `is_precondition == false` (`ens`): checks `new => old` (strengthening a postcondition
+///   is safe; weakening it is a regression).
+///
+/// Returns `Some(true)` if Z3 proved the implication holds, `Some(false)` if Z3 found a
+/// counterexample, or `None` if Z3 is unavailable or the expressions are outside the SMT fragment.
+pub fn check_contract_implication(
+    params: &[Param],
+    return_type: &Type,
+    old_expr: &Expr,
+    new_expr: &Expr,
+    is_precondition: bool,
+    timeout_ms: u64,
+) -> Option<bool> {
+    if !z3_available() {
+        return None;
+    }
+    let fn_sigs = HashMap::new();
+    let mut builder = FnSmtBuilder::new("__diff", params, None, None, &fn_sigs);
+    if !is_precondition && let Some(ret_sort) = smt_sort_for_type(return_type) {
+        let ret_sym = smt_ident("ret");
+        match ret_sort {
+            SmtSort::Float64 => builder.uses_fp = true,
+            SmtSort::Int => builder.uses_int = true,
+            SmtSort::Bool => {}
+        }
+        builder
+            .declarations
+            .push(format!("(declare-const {ret_sym} {})", ret_sort.as_smt()));
+        let rv = SmtVal {
+            expr: ret_sym,
+            sort: ret_sort,
+        };
+        builder.env.insert("ret".to_string(), rv.clone());
+        builder.env.insert("result".to_string(), rv);
+    }
+
+    let old_val = builder.translate_expr(old_expr, None, 1, None)?;
+    let new_val = builder.translate_expr(new_expr, None, 1, None)?;
+    if old_val.sort != SmtSort::Bool || new_val.sort != SmtSort::Bool {
+        return None;
+    }
+
+    let (premise, conclusion) = if is_precondition {
+        (&old_val.expr, &new_val.expr)
+    } else {
+        (&new_val.expr, &old_val.expr)
+    };
+    let logic = builder.select_logic();
+    let mut lines = Vec::new();
+    lines.push(format!("(set-logic {logic})"));
+    lines.extend(builder.declarations.iter().cloned());
+    lines.extend(builder.assumptions.iter().cloned());
+    // Negation of `(premise => conclusion)` is `(and premise (not conclusion))`.
+    lines.push(format!("(assert (and {premise} (not {conclusion})))"));
+    lines.push("(check-sat)".to_string());
+    lines.push("(exit)".to_string());
+    let script = lines.join("\n");
+
+    match run_z3(&script, &builder.param_map, timeout_ms) {
+        SmtOutcome::Proved => Some(true),
+        SmtOutcome::Counterexample(_) => Some(false),
+        SmtOutcome::Unknown(_) => None,
+    }
 }

@@ -68,6 +68,8 @@ pub struct CallerInfo {
 #[derive(Debug, Serialize)]
 pub struct GraphSlice {
     pub root: String,
+    pub fn_hash: String,
+    pub def_sig_hash: String,
     pub source: String,
     pub deps: HashMap<String, DepInfo>,
     pub signature_edges: HashMap<String, String>,
@@ -665,6 +667,57 @@ pub fn query_budget(
 /// conservative BPE-like token estimation), and ALWAYS emits `signature_edges`
 /// for every transitive dependency (including truncated ones) so agents keep
 /// full call-graph visibility without pulling whole files into context.
+/// Compute a BLAKE3 hex digest of the full formatted function declaration
+/// including signature, effects, and contracts (`def_sig_hash`).
+pub fn compute_fn_hash(decl: &Decl) -> String {
+    let source = fmt::format_decl(decl, FmtMode::Dense);
+    let sig_hash = match decl {
+        Decl::Function { .. } => compute_def_sig_hash(decl),
+        _ => String::new(),
+    };
+    let combined = format!("{sig_hash}\n{source}");
+    blake3::hash(combined.as_bytes()).to_hex().to_string()
+}
+
+/// Compute a BLAKE3 hex digest of a function's signature, effects, and contracts
+/// (early-cutoff hash: unchanged if only the body changes).
+pub fn compute_def_sig_hash(decl: &Decl) -> String {
+    match decl {
+        Decl::Function {
+            name,
+            params,
+            return_type,
+            effect_set,
+            effect_sigils,
+            precondition,
+            postcondition,
+            ..
+        } => {
+            let mut key = format!("{name}({params:?})->{return_type:?}");
+            if let Some(es) = effect_set {
+                key.push_str(&format!("^{es:?}"));
+            }
+            if !effect_sigils.is_empty() {
+                key.push_str(&format!("/{effect_sigils:?}"));
+            }
+            if let Some(req) = precondition {
+                key.push_str(&format!(
+                    " req {}",
+                    crate::interval::format_contract_expr(req)
+                ));
+            }
+            if let Some(ens) = postcondition {
+                key.push_str(&format!(
+                    " ens {}",
+                    crate::interval::format_contract_expr(ens)
+                ));
+            }
+            blake3::hash(key.as_bytes()).to_hex().to_string()
+        }
+        other => compute_fn_hash(other),
+    }
+}
+
 pub fn query_slice(
     program: &Program,
     graph: &ProgramGraph,
@@ -673,6 +726,8 @@ pub fn query_slice(
 ) -> Option<GraphSlice> {
     let _node = graph.functions.get(fn_name)?;
     let decl = find_decl(program, fn_name)?;
+    let fn_hash = compute_fn_hash(decl);
+    let def_sig_hash = compute_def_sig_hash(decl);
     let source = fmt::format_decl(decl, FmtMode::Dense);
     let est = |s: &str| s.len().div_ceil(4).max(s.split_whitespace().count());
     let mut used = est(&source);
@@ -746,6 +801,8 @@ pub fn query_slice(
 
     Some(GraphSlice {
         root: fn_name.to_string(),
+        fn_hash,
+        def_sig_hash,
         source,
         deps,
         signature_edges,
