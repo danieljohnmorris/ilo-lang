@@ -245,23 +245,24 @@ fn graph_legacy_json_still_works() {
 
 // ── fix_plan in `ilo check --json` ───────────────────────────────────────────
 //
-// `ilo check --json` emits one JSON object per line to STDERR (NDJSON).
-// These tests capture stderr, parse each line, and assert on fix_plan fields.
+// `ilo check --json` emits a `schemaVersion: 1` envelope on STDOUT.
+// These tests capture stdout, parse the envelope, and assert on fix_plan fields.
 
 fn check_json_diags(code: &str) -> Vec<Value> {
     let out = ilo()
         .args(["check", "--json", code])
         .output()
         .unwrap_or_else(|e| panic!("failed to spawn ilo: {e}"));
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    stderr
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            serde_json::from_str(l)
-                .unwrap_or_else(|e| panic!("stderr line was not valid JSON: {l}\nerr: {e}"))
-        })
-        .collect()
+    let env: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("stdout was not valid JSON envelope: {stdout}\nstderr: {stderr}\nerr: {e}")
+    });
+    assert_eq!(env["schemaVersion"], 1);
+    env["diagnostics"]
+        .as_array()
+        .expect("envelope diagnostics should be an array")
+        .clone()
 }
 
 /// ILO-T004: undefined variable with a closest-match hint emits a fix_plan.
