@@ -37,11 +37,22 @@ from typing import Any
 import tiktoken
 
 ENC = tiktoken.get_encoding("cl100k_base")
-ILO_BIN = Path("/Users/dan/code/future-of-agents/ilo-exp-clear-work/target/release/ilo")
-TASKS_JSON = Path("/Users/dan/code/future-of-agents/ilo-finetune/data/v26_9_clean/eval_tasks_10.json")
-DENSE_SPEC = Path("/Users/dan/code/future-of-agents/ilo-exp-clear-work/compact-spec.md").read_text()
-CLEAR_SPEC = Path("/Users/dan/code/future-of-agents/ilo-exp-clear-work/clear-spec.md").read_text()
-OUT_JSON = Path("/Users/dan/code/future-of-agents/research/ilo2-phase3-dualview-ab.json")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ILO_BIN = Path(os.environ.get("ILO_BIN", str(REPO_ROOT / "target" / "release" / "ilo")))
+TASKS_JSON = Path(
+    os.environ.get(
+        "ILO_BENCH_TASKS",
+        str(REPO_ROOT.parent / "ilo-finetune" / "data" / "v26_9_clean" / "eval_tasks_10.json"),
+    )
+)
+DENSE_SPEC = (REPO_ROOT / "compact-spec.md").read_text()
+CLEAR_SPEC = (REPO_ROOT / "clear-spec.md").read_text()
+OUT_JSON = Path(
+    os.environ.get(
+        "ILO_BENCH_OUT",
+        str(REPO_ROOT / "bench" / "results" / "ilo2-phase3-dualview-ab.json"),
+    )
+)
 
 MODELS = [
     {
@@ -181,7 +192,12 @@ def verify_and_run(arm: str, code: str, expected: str) -> tuple[bool, str, str]:
                 return True, "pass", ""
             return False, "wrong_output", f"Expected:\n{expected.strip()}\nGot:\n{got}"
         else:
-            chk = subprocess.run([str(ILO_BIN), "check", "--json", path], capture_output=True, text=True, timeout=6)
+            chk = subprocess.run(
+                [str(ILO_BIN), "check", "--sandbox", "--max-steps", "500000", "--json", path],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
             if chk.returncode != 0:
                 raw = (chk.stdout + "\n" + chk.stderr).strip()
                 # Surface errors first
@@ -242,13 +258,14 @@ def eval_one(model_cfg: dict[str, Any], arm: str, sys_prompt: str, task: dict[st
     passed = False
     pass_at_1 = False
 
+    last_fb_tokens = 0
     for att in range(retry_cap + 1):
         res = call_llm(model_cfg["url"], model_cfg["name"], messages)
         wall_ms += res["wall_ms"]
         t5_emitted += res["emitted_tokens"]
         t6_thinking += res["thinking_tokens"]
         if att > 0:
-            t4_retry_replay += res["prompt_tokens"]
+            t4_retry_replay += max(0, res["prompt_tokens"] - last_fb_tokens)
 
         code = extract_code(res["content"])
         if not res["ok"] or not code:
@@ -274,7 +291,8 @@ def eval_one(model_cfg: dict[str, Any], arm: str, sys_prompt: str, task: dict[st
 
         if att < retry_cap:
             fb = f"Your previous code failed at `{stage}`:\n{err}\n\nFix the code and output ONLY raw corrected code."
-            t3_tool_feedback += tok(fb)
+            last_fb_tokens = tok(fb)
+            t3_tool_feedback += last_fb_tokens
             messages.append({"role": "assistant", "content": code or "(empty)"})
             messages.append({"role": "user", "content": fb})
 
@@ -388,11 +406,20 @@ def main() -> None:
     py_p1 = pooled["python"]["pass_at_1"]
     clear_p1 = pooled["ilo-clear"]["pass_at_1"]
 
+    python_enabled = (
+        os.environ.get("ILO_BENCH_ALLOW_UNSAFE_PYTHON") == "1"
+        or "--allow-unsafe-python" in sys.argv
+    )
     t6_reduction_x = round(dense_t6 / max(clear_t6, 1), 3)
-    pass1_vs_python_ratio = round(clear_p1 / max(py_p1, 1), 4)
+    pass1_vs_python_ratio = round(clear_p1 / max(py_p1, 1), 4) if (python_enabled and py_p1 > 0) else 0.0
     gate_t6_ok = t6_reduction_x >= 3.0
-    gate_p1_ok = pass1_vs_python_ratio >= 0.90
+    gate_p1_ok = python_enabled and py_p1 > 0 and pass1_vs_python_ratio >= 0.90
     kill_gate_passed = gate_t6_ok and gate_p1_ok
+    verdict = (
+        "INCOMPLETE_PYTHON_ARM_DISABLED"
+        if not python_enabled
+        else ("MERGE_ILO_CLEAR" if kill_gate_passed else "KILL_AND_KEEP_ISOLATED_ON_EXP_BRANCH")
+    )
 
     report = {
         "date": "2026-12-20",
@@ -413,7 +440,7 @@ def main() -> None:
             "gate_t6_passed": gate_t6_ok,
             "gate_pass1_passed": gate_p1_ok,
             "kill_gate_passed": kill_gate_passed,
-            "verdict": "MERGE_ILO_CLEAR" if kill_gate_passed else "KILL_AND_KEEP_ISOLATED_ON_EXP_BRANCH",
+            "verdict": verdict,
         },
         "rows": sorted(all_rows, key=lambda r: (r["model"], r["arm"], r["task_id"])),
     }

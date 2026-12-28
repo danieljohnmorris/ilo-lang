@@ -3143,33 +3143,52 @@ fn resolve_imports_inner(
                 }
             };
 
-            let tokens = match lexer::lex(&source) {
-                Ok(t) => t,
-                Err(e) => {
-                    diagnostics.push(Diagnostic::from(&e));
-                    continue;
+            let imported_prog = if canonical.extension().and_then(|e| e.to_str()) == Some("iloc") {
+                match ilo::clear::parse_clear(&source) {
+                    Ok(mut p) => {
+                        ast::resolve_aliases(&mut p);
+                        ast::desugar_dot_var_index(&mut p);
+                        p
+                    }
+                    Err(e) => {
+                        diagnostics.push(
+                            Diagnostic::error(format!("use \"{path}\": {e}"))
+                                .with_code("ILO-P001")
+                                .with_span(span, "imported here"),
+                        );
+                        continue;
+                    }
                 }
+            } else {
+                let tokens = match lexer::lex(&source) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        diagnostics.push(Diagnostic::from(&e));
+                        continue;
+                    }
+                };
+
+                let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
+                    .into_iter()
+                    .map(|(t, r)| {
+                        (
+                            t,
+                            ast::Span {
+                                start: r.start,
+                                end: r.end,
+                            },
+                        )
+                    })
+                    .collect();
+
+                let (mut p, parse_errors) = parser::parse(token_spans);
+                ast::resolve_aliases(&mut p);
+                ast::desugar_dot_var_index(&mut p);
+                for e in &parse_errors {
+                    diagnostics.push(Diagnostic::from(e));
+                }
+                p
             };
-
-            let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
-                .into_iter()
-                .map(|(t, r)| {
-                    (
-                        t,
-                        ast::Span {
-                            start: r.start,
-                            end: r.end,
-                        },
-                    )
-                })
-                .collect();
-
-            let (mut imported_prog, parse_errors) = parser::parse(token_spans);
-            ast::resolve_aliases(&mut imported_prog);
-            ast::desugar_dot_var_index(&mut imported_prog);
-            for e in &parse_errors {
-                diagnostics.push(Diagnostic::from(e));
-            }
 
             visited.insert(canonical.clone());
             let imported_dir = canonical.parent();
@@ -5672,7 +5691,13 @@ fn fmt_cmd(f: cli::args::FmtArgs) -> i32 {
     if f.hash {
         println!("{}", ilo::clear::canonical_dense_blake3(&program));
     } else if f.clear && !f.dense {
-        print!("{}", ilo::clear::format_clear(&program));
+        match ilo::clear::try_format_clear(&program) {
+            Ok(rendered) => print!("{rendered}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
     } else {
         println!(
             "{}",

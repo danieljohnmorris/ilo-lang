@@ -167,11 +167,43 @@ fn dense_ident_to_clear(name: &str, is_callee: bool) -> String {
     let mapped = name.replace('-', "_");
     if CLEAR_KEYWORDS.contains(&mapped.as_str())
         || (is_callee && clear_builtin_to_dense(&mapped).is_some())
-        || (!is_callee && mapped == "math_e")
+        || (!is_callee && matches!(mapped.as_str(), "math_e" | "math_pi" | "math_tau"))
     {
         return format!("`{name}`");
     }
     mapped
+}
+
+fn dense_type_name_to_clear(name: &str) -> String {
+    let base = dense_ident_to_clear(name, false);
+    if matches!(
+        base.as_str(),
+        "num"
+            | "n"
+            | "text"
+            | "str"
+            | "string"
+            | "t"
+            | "bool"
+            | "b"
+            | "any"
+            | "u32"
+            | "u64"
+            | "i64"
+            | "Option"
+            | "O"
+            | "List"
+            | "L"
+            | "Map"
+            | "M"
+            | "Result"
+            | "R"
+            | "Fn"
+            | "F"
+    ) {
+        return format!("`{name}`");
+    }
+    base
 }
 
 fn clear_ident_to_dense(ident: &str, is_raw: bool, is_callee: bool) -> String {
@@ -202,6 +234,18 @@ pub fn canonical_dense_blake3(program: &Program) -> String {
 }
 
 // ── Emitter: `ast::Program` -> `ilo-clear` ────────────────────────────────────
+
+/// Format a canonical AST into `ilo-clear`, failing with `ILO-P103` if AST depth exceeds `CLEAR_MAX_AST_DEPTH`.
+pub fn try_format_clear(program: &Program) -> Result<String, String> {
+    EMIT_OVERFLOW.with(|f| f.set(false));
+    let out = format_clear(program);
+    if EMIT_OVERFLOW.with(|f| f.get()) {
+        return Err(format!(
+            "ILO-P103: AST nesting depth exceeded maximum ({CLEAR_MAX_AST_DEPTH}) while formatting"
+        ));
+    }
+    Ok(out)
+}
 
 pub fn format_clear(program: &Program) -> String {
     let mut out = String::new();
@@ -262,7 +306,7 @@ fn emit_type(out: &mut String, ty: &Type) {
     });
     if depth >= CLEAR_MAX_AST_DEPTH {
         EMIT_DEPTH.with(|d| d.set(depth));
-        out.push_str("any");
+        EMIT_OVERFLOW.with(|f| f.set(true));
         return;
     }
     emit_type_inner(out, ty);
@@ -323,7 +367,7 @@ fn emit_type_inner(out: &mut String, ty: &Type) {
             out.push_str(") -> ");
             emit_type(out, ret);
         }
-        Type::Named(n) => out.push_str(&dense_ident_to_clear(n, false)),
+        Type::Named(n) => out.push_str(&dense_type_name_to_clear(n)),
     }
 }
 
@@ -784,6 +828,7 @@ const CLEAR_MAX_AST_DEPTH: usize = 256;
 
 std::thread_local! {
     static EMIT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EMIT_OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn emit_expr(out: &mut String, expr: &Expr) {
@@ -794,7 +839,7 @@ fn emit_expr(out: &mut String, expr: &Expr) {
     });
     if depth >= CLEAR_MAX_AST_DEPTH {
         EMIT_DEPTH.with(|d| d.set(depth));
-        out.push_str("nil");
+        EMIT_OVERFLOW.with(|f| f.set(true));
         return;
     }
     emit_expr_inner(out, expr);
@@ -868,11 +913,20 @@ fn emit_expr_inner(out: &mut String, expr: &Expr) {
         Expr::UnaryOp { op, operand } => match op {
             UnaryOp::Not => {
                 out.push('!');
-                emit_expr_atom(out, operand);
+                if matches!(operand.as_ref(), Expr::UnaryOp { .. }) {
+                    out.push('(');
+                    emit_expr(out, operand);
+                    out.push(')');
+                } else {
+                    emit_expr_atom(out, operand);
+                }
             }
             UnaryOp::Negate => {
                 out.push('-');
-                if matches!(operand.as_ref(), Expr::Literal(Literal::Number(_))) {
+                if matches!(
+                    operand.as_ref(),
+                    Expr::Literal(Literal::Number(_)) | Expr::UnaryOp { .. }
+                ) {
                     out.push('(');
                     emit_expr(out, operand);
                     out.push(')');
@@ -1403,8 +1457,14 @@ pub fn parse_clear(src: &str) -> Result<Program, String> {
         {
             decls.push(p.parse_decl()?);
         } else {
+            if p.scopes.is_empty() {
+                p.push_scope();
+            }
             script_stmts.push(p.parse_stmt()?);
         }
+    }
+    if !p.scopes.is_empty() {
+        p.pop_scope();
     }
 
     if !script_stmts.is_empty() {
@@ -1638,7 +1698,7 @@ impl ClearParser {
             self.expect(&CTok::LBrace)?;
             let mut fields = Vec::new();
             while !self.eat(&CTok::RBrace) {
-                let fname = self.parse_dense_ident(false)?;
+                let fname = self.parse_field_ident()?;
                 self.expect(&CTok::Colon)?;
                 let ty = self.parse_type()?;
                 fields.push(Param { name: fname, ty });
@@ -1984,6 +2044,13 @@ impl ClearParser {
     }
 
     fn parse_stmt(&mut self) -> Result<Spanned<Stmt>, String> {
+        self.enter_depth()?;
+        let res = self.parse_stmt_inner();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Spanned<Stmt>, String> {
         let start = self.offset();
         let node = if self.eat_kw("let") {
             if self.eat(&CTok::LBrace) {
@@ -2878,7 +2945,18 @@ fn collect_free_vars_expr(
         Expr::Field { object, .. } | Expr::Index { object, .. } => {
             collect_free_vars_expr(object, local, outer, seen, out);
         }
-        Expr::Call { args, .. } | Expr::List(args) => {
+        Expr::Call { function, args, .. } => {
+            if !local.contains(function)
+                && outer.contains(function)
+                && seen.insert(function.clone())
+            {
+                out.push(function.clone());
+            }
+            for a in args {
+                collect_free_vars_expr(a, local, outer, seen, out);
+            }
+        }
+        Expr::List(args) => {
             for a in args {
                 collect_free_vars_expr(a, local, outer, seen, out);
             }

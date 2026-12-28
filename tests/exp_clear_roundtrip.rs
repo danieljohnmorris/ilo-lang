@@ -210,4 +210,13 @@ fn clear_parser_rejects_deeply_nested_input_with_p103() {
     let err_unary = ilo::clear::parse_clear(&deep_unary)
         .expect_err("deeply nested unary ops must be rejected with ILO-P103");
     assert!(err_unary.contains("ILO-P103"), "got: {err_unary}");
+
+    let mut deep_elif = String::from("fn main(x: num) -> num { if x == 0 { return 0 }");
+    for i in 1..400 {
+        deep_elif.push_str(&format!(" else if x == {i} {{ return {i} }}"));
+    }
+    deep_elif.push_str(" else { return 1 } }\n");
+    let err_elif = ilo::clear::parse_clear(&deep_elif)
+        .expect_err("deeply nested else-if chain must be rejected with ILO-P103");
+    assert!(err_elif.contains("ILO-P103"), "got: {err_elif}");
 }
