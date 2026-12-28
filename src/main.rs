@@ -3148,6 +3148,10 @@ fn resolve_imports_inner(
                     Ok(mut p) => {
                         ast::resolve_aliases(&mut p);
                         ast::desugar_dot_var_index(&mut p);
+                        let tag = &blake3::hash(canonical.to_string_lossy().as_bytes())
+                            .to_hex()
+                            .to_string()[..8];
+                        namespace_imported_lambdas(&mut p.declarations, tag);
                         p
                     }
                     Err(e) => {
@@ -3255,7 +3259,10 @@ fn resolve_imports_inner(
                     .into_iter()
                     .filter(|d| {
                         decl_name(d)
-                            .map(|n| !n.starts_with('_') && names.iter().any(|s| s == n))
+                            .map(|n| {
+                                n.starts_with("__lit_")
+                                    || (!n.starts_with('_') && names.iter().any(|s| s == n))
+                            })
                             .unwrap_or(false)
                     })
                     .collect::<Vec<_>>();
@@ -3269,10 +3276,15 @@ fn resolve_imports_inner(
                 }
                 selected
             } else if let Some(ref pfx) = alias {
-                // Named-module form: strip private, then rename public to `alias-name`.
+                // Named-module form: strip private (keeping synthetic `__lit_*` lambda helpers),
+                // then rename public to `alias-name`.
                 let public_decls: Vec<ast::Decl> = imported_decls
                     .into_iter()
-                    .filter(|d| decl_name(d).map(|n| !n.starts_with('_')).unwrap_or(true))
+                    .filter(|d| {
+                        decl_name(d)
+                            .map(|n| n.starts_with("__lit_") || !n.starts_with('_'))
+                            .unwrap_or(true)
+                    })
                     .collect();
                 apply_module_alias(public_decls, pfx)
             } else {
@@ -3296,6 +3308,179 @@ fn resolve_imports_inner(
     }
 
     (result, exported_names.into_iter().collect())
+}
+
+/// Namespace synthetic `__lit_*` lifted-lambda helper functions in an imported
+/// module using a per-file tag so two imported `.iloc` modules never collide on
+/// `__lit_0`.
+fn namespace_imported_lambdas(decls: &mut [ast::Decl], tag: &str) {
+    let mut rename_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for d in decls.iter_mut() {
+        if let ast::Decl::Function { name, .. } = d
+            && let Some(suffix) = name.strip_prefix("__lit_")
+        {
+            let new_name = format!("__lit_{tag}_{suffix}");
+            rename_map.insert(name.clone(), new_name.clone());
+            *name = new_name;
+        }
+    }
+    if rename_map.is_empty() {
+        return;
+    }
+    fn rewrite_expr(expr: &mut ast::Expr, map: &std::collections::HashMap<String, String>) {
+        match expr {
+            ast::Expr::Ref(n) => {
+                if let Some(nn) = map.get(n) {
+                    *n = nn.clone();
+                }
+            }
+            ast::Expr::Call { function, args, .. } => {
+                if let Some(nn) = map.get(function) {
+                    *function = nn.clone();
+                }
+                for a in args {
+                    rewrite_expr(a, map);
+                }
+            }
+            ast::Expr::MakeClosure { fn_name, captures } => {
+                if let Some(nn) = map.get(fn_name) {
+                    *fn_name = nn.clone();
+                }
+                for c in captures {
+                    rewrite_expr(c, map);
+                }
+            }
+            ast::Expr::Field { object, .. } | ast::Expr::Index { object, .. } => {
+                rewrite_expr(object, map);
+            }
+            ast::Expr::BinOp { left, right, .. } => {
+                rewrite_expr(left, map);
+                rewrite_expr(right, map);
+            }
+            ast::Expr::UnaryOp { operand, .. }
+            | ast::Expr::Ok(operand)
+            | ast::Expr::Err(operand)
+            | ast::Expr::Todo(operand)
+            | ast::Expr::Panic(operand) => rewrite_expr(operand, map),
+            ast::Expr::List(items) => {
+                for it in items {
+                    rewrite_expr(it, map);
+                }
+            }
+            ast::Expr::Record { fields, .. } | ast::Expr::AnonRecord { fields } => {
+                for (_, v) in fields {
+                    rewrite_expr(v, map);
+                }
+            }
+            ast::Expr::Match { subject, arms } => {
+                if let Some(s) = subject {
+                    rewrite_expr(s, map);
+                }
+                for arm in arms {
+                    rewrite_stmts(&mut arm.body, map);
+                }
+            }
+            ast::Expr::NilCoalesce { value, default } => {
+                rewrite_expr(value, map);
+                rewrite_expr(default, map);
+            }
+            ast::Expr::With { object, updates } => {
+                rewrite_expr(object, map);
+                for (_, v) in updates {
+                    rewrite_expr(v, map);
+                }
+            }
+            ast::Expr::Ternary {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                rewrite_expr(condition, map);
+                rewrite_expr(then_expr, map);
+                rewrite_expr(else_expr, map);
+            }
+            ast::Expr::Literal(_) => {}
+        }
+    }
+    fn rewrite_stmts(
+        stmts: &mut [ast::Spanned<ast::Stmt>],
+        map: &std::collections::HashMap<String, String>,
+    ) {
+        for s in stmts {
+            match &mut s.node {
+                ast::Stmt::Let { value, .. }
+                | ast::Stmt::Return(value)
+                | ast::Stmt::Destructure { value, .. }
+                | ast::Stmt::Expr(value) => rewrite_expr(value, map),
+                ast::Stmt::Guard {
+                    condition,
+                    body,
+                    else_body,
+                    ..
+                } => {
+                    rewrite_expr(condition, map);
+                    rewrite_stmts(body, map);
+                    if let Some(eb) = else_body {
+                        rewrite_stmts(eb, map);
+                    }
+                }
+                ast::Stmt::Match { subject, arms } => {
+                    if let Some(su) = subject {
+                        rewrite_expr(su, map);
+                    }
+                    for arm in arms {
+                        rewrite_stmts(&mut arm.body, map);
+                    }
+                }
+                ast::Stmt::ForEach {
+                    collection, body, ..
+                } => {
+                    rewrite_expr(collection, map);
+                    rewrite_stmts(body, map);
+                }
+                ast::Stmt::ForRange {
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
+                    rewrite_expr(start, map);
+                    rewrite_expr(end, map);
+                    if let Some(st) = step {
+                        rewrite_expr(st, map);
+                    }
+                    rewrite_stmts(body, map);
+                }
+                ast::Stmt::While { condition, body } => {
+                    rewrite_expr(condition, map);
+                    rewrite_stmts(body, map);
+                }
+                ast::Stmt::Break(Some(e)) | ast::Stmt::Defer { expr: e, .. } => {
+                    rewrite_expr(e, map);
+                }
+                ast::Stmt::Break(None) | ast::Stmt::Continue => {}
+            }
+        }
+    }
+    for d in decls.iter_mut() {
+        if let ast::Decl::Function {
+            body,
+            precondition,
+            postcondition,
+            ..
+        } = d
+        {
+            rewrite_stmts(body, &rename_map);
+            if let Some(pre) = precondition {
+                rewrite_expr(pre, &rename_map);
+            }
+            if let Some(post) = postcondition {
+                rewrite_expr(post, &rename_map);
+            }
+        }
+    }
 }
 
 /// Return `true` if any `Expr::Call` or `Expr::Ref` in `decls` has a name
