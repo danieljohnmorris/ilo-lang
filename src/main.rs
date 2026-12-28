@@ -3547,8 +3547,8 @@ fn decls_reference_prefix(decls: &[ast::Decl], prefix: &str) -> bool {
                     || expr_refs(then_expr, prefix)
                     || expr_refs(else_expr, prefix)
             }
-            ast::Expr::MakeClosure { captures, .. } => {
-                captures.iter().any(|e| expr_refs(e, prefix))
+            ast::Expr::MakeClosure { fn_name, captures } => {
+                fn_name.starts_with(prefix) || captures.iter().any(|e| expr_refs(e, prefix))
             }
             ast::Expr::AnonRecord { fields, .. } => {
                 fields.iter().any(|(_, e)| expr_refs(e, prefix))
