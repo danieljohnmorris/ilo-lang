@@ -188,4 +188,26 @@ fn clear_parser_rejects_deeply_nested_input_with_p103() {
         err.contains("ILO-P103"),
         "expected ILO-P103 depth error, got: {err}"
     );
+
+    let mut deep_type = String::from("alias T = ");
+    for _ in 0..400 {
+        deep_type.push_str("List<");
+    }
+    deep_type.push_str("num");
+    for _ in 0..400 {
+        deep_type.push('>');
+    }
+    deep_type.push('\n');
+    let err_type = ilo::clear::parse_clear(&deep_type)
+        .expect_err("deeply nested type must be rejected with ILO-P103");
+    assert!(err_type.contains("ILO-P103"), "got: {err_type}");
+
+    let mut deep_unary = String::from("fn main() -> bool { ");
+    for _ in 0..400 {
+        deep_unary.push_str("! ");
+    }
+    deep_unary.push_str("true }\n");
+    let err_unary = ilo::clear::parse_clear(&deep_unary)
+        .expect_err("deeply nested unary ops must be rejected with ILO-P103");
+    assert!(err_unary.contains("ILO-P103"), "got: {err_unary}");
 }

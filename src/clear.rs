@@ -255,6 +255,21 @@ fn emit_literal(out: &mut String, lit: &Literal) {
 }
 
 fn emit_type(out: &mut String, ty: &Type) {
+    let depth = EMIT_DEPTH.with(|d| {
+        let cur = d.get();
+        d.set(cur + 1);
+        cur
+    });
+    if depth >= CLEAR_MAX_AST_DEPTH {
+        EMIT_DEPTH.with(|d| d.set(depth));
+        out.push_str("any");
+        return;
+    }
+    emit_type_inner(out, ty);
+    EMIT_DEPTH.with(|d| d.set(depth));
+}
+
+fn emit_type_inner(out: &mut String, ty: &Type) {
     match ty {
         Type::Number => out.push_str("num"),
         Type::Text => out.push_str("text"),
@@ -1875,6 +1890,13 @@ impl ClearParser {
     }
 
     fn parse_type(&mut self) -> Result<Type, String> {
+        self.enter_depth()?;
+        let res = self.parse_type_inner();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_type_inner(&mut self) -> Result<Type, String> {
         let (name, is_raw) = self.parse_ident_raw()?;
         if is_raw {
             return Ok(Type::Named(name));
@@ -2408,6 +2430,13 @@ impl ClearParser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
+        self.enter_depth()?;
+        let res = self.parse_unary_inner();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<Expr, String> {
         if self.eat(&CTok::Bang) {
             let op = self.parse_unary()?;
             return Ok(Expr::UnaryOp {
