@@ -107,3 +107,38 @@ fn ilo_prove_no_check_vacuous_skips_vacuity_gate() {
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["vacuous"], 0);
 }
+
+#[test]
+fn ilo_fix_json_respects_compact_and_no_compact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clean.@");
+    std::fs::write(&path, "main>n;42\n").unwrap();
+
+    let out_compact = Command::new(ilo_bin())
+        .args(["fix", path.to_str().unwrap(), "--json", "--compact"])
+        .output()
+        .unwrap();
+    assert!(out_compact.status.success());
+    let stdout_compact = String::from_utf8_lossy(&out_compact.stdout);
+    assert_eq!(
+        stdout_compact.lines().count(),
+        1,
+        "expected single-line compact JSON:\n{stdout_compact}"
+    );
+    let json_compact: serde_json::Value = serde_json::from_str(&stdout_compact).unwrap();
+    assert_eq!(json_compact["schemaVersion"], 1);
+    assert_eq!(json_compact["fixesApplied"], 0);
+
+    let out_full = Command::new(ilo_bin())
+        .args(["fix", path.to_str().unwrap(), "--json", "--no-compact"])
+        .output()
+        .unwrap();
+    assert!(out_full.status.success());
+    let stdout_full = String::from_utf8_lossy(&out_full.stdout);
+    assert!(
+        stdout_full.lines().count() > 1,
+        "expected pretty-printed JSON with --no-compact:\n{stdout_full}"
+    );
+    let json_full: serde_json::Value = serde_json::from_str(&stdout_full).unwrap();
+    assert_eq!(json_full["schemaVersion"], 1);
+}
