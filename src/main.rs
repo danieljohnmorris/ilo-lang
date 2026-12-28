@@ -5120,10 +5120,14 @@ fn fix_cmd(source_arg: &str, write: bool, mode: OutputMode) -> i32 {
         let tmp_path = parent.join(tmp_name);
         let write_res = (|| -> std::io::Result<()> {
             use std::io::Write;
+            let orig_perms = std::fs::metadata(target_path).ok().map(|m| m.permissions());
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp_path)?;
+            if let Some(perms) = orig_perms {
+                let _ = f.set_permissions(perms);
+            }
             f.write_all(modified_source.as_bytes())?;
             f.sync_all()?;
             drop(f);
@@ -6126,6 +6130,48 @@ fn prove_source_payload(
     (payload, Some(report), ok)
 }
 
+/// Strictly in-memory check (never treats input as a file path, never resolves imports from disk).
+fn check_inline_only(source: &str, strict: bool) -> (Vec<Diagnostic>, bool) {
+    let mut diags: Vec<Diagnostic> = Vec::new();
+    let tokens = match lexer::lex(source) {
+        Ok(t) => t,
+        Err(e) => {
+            diags.push(Diagnostic::from(&e).with_source(source.to_string()));
+            return (diags, true);
+        }
+    };
+    let spans: Vec<(lexer::Token, ast::Span)> = tokens
+        .into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (mut program, parse_errors) = parser::parse(spans);
+    ast::resolve_aliases(&mut program);
+    ast::desugar_dot_var_index(&mut program);
+    program.source = Some(source.to_string());
+    for e in &parse_errors {
+        diags.push(Diagnostic::from(e).with_source(source.to_string()));
+    }
+    let verify_result = verify::verify_with_effects_strict(&program, false, strict);
+    for w in &verify_result.warnings {
+        diags.push(Diagnostic::from(w).with_source(source.to_string()));
+    }
+    for e in &verify_result.errors {
+        diags.push(Diagnostic::from(e).with_source(source.to_string()));
+    }
+    let had_errors = !parse_errors.is_empty()
+        || !verify_result.errors.is_empty()
+        || (strict && !verify_result.warnings.is_empty());
+    (diags, had_errors)
+}
+
 fn mcp_handle_speculative_check(args: &serde_json::Value) -> serde_json::Value {
     let source = args.get("source").and_then(|v| v.as_str()).unwrap_or("");
     let proposed = args.get("proposed").and_then(|v| v.as_str()).unwrap_or("");
@@ -6134,16 +6180,8 @@ fn mcp_handle_speculative_check(args: &serde_json::Value) -> serde_json::Value {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let (before_diags, before_err) = if strict {
-        run_check_internal_strict(source)
-    } else {
-        run_check_internal(source)
-    };
-    let (after_diags, after_err) = if strict {
-        run_check_internal_strict(proposed)
-    } else {
-        run_check_internal(proposed)
-    };
+    let (before_diags, before_err) = check_inline_only(source, strict);
+    let (after_diags, after_err) = check_inline_only(proposed, strict);
 
     let before_msgs: std::collections::BTreeSet<String> = before_diags
         .iter()

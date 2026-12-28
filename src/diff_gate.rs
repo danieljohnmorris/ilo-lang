@@ -652,6 +652,9 @@ fn check_ilo_ast_diff(
     }
 
     // 1. ILO-D001: check every base `req` and `ens` contract is preserved or strengthened.
+    // Cap Z3 semantic implication checks per file so untrusted diffs cannot hang the gate.
+    const MAX_DIFF_Z3_CHECKS: usize = 16;
+    let mut z3_checks = 0usize;
     for (fname, (base_req, base_ens)) in &base_contracts {
         let Some((head_req, head_ens)) = head_fns.get(fname) else {
             violations.push(DiffViolation {
@@ -684,13 +687,18 @@ fn check_ilo_ast_diff(
                 }),
                 Some(h_req)
                     if !clause_implies(h_req, b_req)
-                        && head_sigs
-                            .get(fname)
-                            .and_then(|(params, ret_ty)| {
-                                crate::smt::check_contract_implication(
-                                    params, ret_ty, b_req, h_req, false, 1500,
-                                )
-                            })
+                        && (if z3_checks < MAX_DIFF_Z3_CHECKS {
+                            z3_checks += 1;
+                            head_sigs
+                                .get(fname)
+                                .and_then(|(params, ret_ty)| {
+                                    crate::smt::check_contract_implication(
+                                        params, ret_ty, b_req, h_req, false, 1500,
+                                    )
+                                })
+                        } else {
+                            None
+                        })
                             != Some(true) =>
                 {
                     violations.push(DiffViolation {
@@ -727,13 +735,18 @@ fn check_ilo_ast_diff(
                 }),
                 Some(h_ens)
                     if !clause_implies(h_ens, b_ens)
-                        && head_sigs
-                            .get(fname)
-                            .and_then(|(params, ret_ty)| {
-                                crate::smt::check_contract_implication(
-                                    params, ret_ty, b_ens, h_ens, false, 1500,
-                                )
-                            })
+                        && (if z3_checks < MAX_DIFF_Z3_CHECKS {
+                            z3_checks += 1;
+                            head_sigs
+                                .get(fname)
+                                .and_then(|(params, ret_ty)| {
+                                    crate::smt::check_contract_implication(
+                                        params, ret_ty, b_ens, h_ens, false, 1500,
+                                    )
+                                })
+                        } else {
+                            None
+                        })
                             != Some(true) =>
                 {
                     violations.push(DiffViolation {
