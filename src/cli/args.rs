@@ -40,6 +40,14 @@ pub struct Global {
     #[arg(long, short = 'j', global = true, conflicts_with_all = ["ansi", "text"])]
     pub json: bool,
 
+    /// Emit compact single-line JSON (auto-enabled in coding-agent environments).
+    #[arg(long, global = true)]
+    pub compact: bool,
+
+    /// Emit pretty-printed JSON even when a coding-agent environment is detected.
+    #[arg(long = "no-compact", global = true)]
+    pub no_compact: bool,
+
     /// Suppress idiomatic hints after execution.
     #[arg(long = "no-hints", short = 'n', global = true)]
     pub no_hints: bool,
@@ -177,6 +185,10 @@ pub struct ProveArgs {
     /// Enable strict verification mode (promotes non-overridable & strict checks).
     #[arg(long)]
     pub strict: bool,
+
+    /// Disable automatic `sat(req)` vacuity check when Z3 is active.
+    #[arg(long = "no-check-vacuous")]
+    pub no_check_vacuous: bool,
 }
 
 // ── Diff ──────────────────────────────────────────────────────────────────────
@@ -369,6 +381,14 @@ pub struct FixArgs {
     /// Apply fixes to the file (without this flag, shows a dry-run).
     #[arg(long)]
     pub write: bool,
+
+    /// Preview fixes without modifying the file (default when --write is omitted).
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+
+    /// Emit a structured JSON fix plan without applying edits.
+    #[arg(long)]
+    pub plan: bool,
 }
 
 // ── Run ────────────────────────────────────────────────────────────────────────
@@ -1515,6 +1535,8 @@ mod tests {
             ansi: false,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -1542,6 +1564,8 @@ mod tests {
             ansi: false,
             text: false,
             json: true,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -1559,6 +1583,8 @@ mod tests {
             ansi: false,
             text: true,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,
@@ -1576,6 +1602,8 @@ mod tests {
             ansi: true,
             text: false,
             json: false,
+            compact: false,
+            no_compact: false,
             no_hints: false,
             silent: false,
             max_ast_depth: None,

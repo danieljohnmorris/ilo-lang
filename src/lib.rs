@@ -31,6 +31,7 @@ pub mod sig_wire;
 pub mod interpreter;
 pub mod lexer;
 pub mod mcp_sandbox;
+pub mod output_mode;
 pub mod parser;
 pub mod pkg;
 pub mod receipt;

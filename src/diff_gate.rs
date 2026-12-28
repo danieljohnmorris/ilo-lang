@@ -633,17 +633,21 @@ fn check_ilo_ast_diff(
         }
     };
 
-    // Map head functions.
+    // Map head functions (including signature for optional SMT implication checks).
     let mut head_fns: BTreeMap<String, (Option<ast::Expr>, Option<ast::Expr>)> = BTreeMap::new();
+    let mut head_sigs: BTreeMap<String, (&[ast::Param], &ast::Type)> = BTreeMap::new();
     for decl in &head_prog.declarations {
         if let Decl::Function {
             name,
+            params,
+            return_type,
             precondition,
             postcondition,
             ..
         } = decl
         {
             head_fns.insert(name.clone(), (precondition.clone(), postcondition.clone()));
+            head_sigs.insert(name.clone(), (params.as_slice(), return_type));
         }
     }
 
@@ -678,19 +682,31 @@ fn check_ilo_ast_diff(
                         format_contract_expr(b_req)
                     ),
                 }),
-                Some(h_req) if !clause_implies(h_req, b_req) => violations.push(DiffViolation {
-                    code: "ILO-D001".to_string(),
-                    path: Some(path.to_string()),
-                    function: Some(fname.clone()),
-                    invariant: None,
-                    matched_paths: None,
-                    required_tests: None,
-                    message: format!(
-                        "function '{fname}' in '{path}' weakened `req` precondition from `{}` to `{}`",
-                        format_contract_expr(b_req),
-                        format_contract_expr(h_req)
-                    ),
-                }),
+                Some(h_req)
+                    if !clause_implies(h_req, b_req)
+                        && head_sigs
+                            .get(fname)
+                            .and_then(|(params, ret_ty)| {
+                                crate::smt::check_contract_implication(
+                                    params, ret_ty, b_req, h_req, false, 1500,
+                                )
+                            })
+                            != Some(true) =>
+                {
+                    violations.push(DiffViolation {
+                        code: "ILO-D001".to_string(),
+                        path: Some(path.to_string()),
+                        function: Some(fname.clone()),
+                        invariant: None,
+                        matched_paths: None,
+                        required_tests: None,
+                        message: format!(
+                            "function '{fname}' in '{path}' weakened `req` precondition from `{}` to `{}`",
+                            format_contract_expr(b_req),
+                            format_contract_expr(h_req)
+                        ),
+                    })
+                }
                 _ => {}
             }
         }
@@ -709,19 +725,31 @@ fn check_ilo_ast_diff(
                         format_contract_expr(b_ens)
                     ),
                 }),
-                Some(h_ens) if !clause_implies(h_ens, b_ens) => violations.push(DiffViolation {
-                    code: "ILO-D001".to_string(),
-                    path: Some(path.to_string()),
-                    function: Some(fname.clone()),
-                    invariant: None,
-                    matched_paths: None,
-                    required_tests: None,
-                    message: format!(
-                        "function '{fname}' in '{path}' weakened `ens` postcondition from `{}` to `{}`",
-                        format_contract_expr(b_ens),
-                        format_contract_expr(h_ens)
-                    ),
-                }),
+                Some(h_ens)
+                    if !clause_implies(h_ens, b_ens)
+                        && head_sigs
+                            .get(fname)
+                            .and_then(|(params, ret_ty)| {
+                                crate::smt::check_contract_implication(
+                                    params, ret_ty, b_ens, h_ens, false, 1500,
+                                )
+                            })
+                            != Some(true) =>
+                {
+                    violations.push(DiffViolation {
+                        code: "ILO-D001".to_string(),
+                        path: Some(path.to_string()),
+                        function: Some(fname.clone()),
+                        invariant: None,
+                        matched_paths: None,
+                        required_tests: None,
+                        message: format!(
+                            "function '{fname}' in '{path}' weakened `ens` postcondition from `{}` to `{}`",
+                            format_contract_expr(b_ens),
+                            format_contract_expr(h_ens)
+                        ),
+                    })
+                }
                 _ => {}
             }
         }

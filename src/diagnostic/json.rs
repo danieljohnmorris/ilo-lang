@@ -1,4 +1,4 @@
-use super::{Diagnostic, FixPlan, Severity};
+use super::{Diagnostic, FixPlan, Severity, classify_fix_safety};
 use crate::ast::SourceMap;
 
 fn serialize_fix_plan(plan: &FixPlan) -> serde_json::Value {
@@ -10,6 +10,8 @@ fn serialize_fix_plan(plan: &FixPlan) -> serde_json::Value {
                 "line_range": [e.line_start, e.line_end],
                 "before": e.before,
                 "after": e.after,
+                "safety": e.safety.as_str(),
+                "applies": e.applies,
             })
         })
         .collect();
@@ -21,7 +23,7 @@ fn serialize_fix_plan(plan: &FixPlan) -> serde_json::Value {
     obj
 }
 
-pub fn render(d: &Diagnostic) -> String {
+pub fn render_value(d: &Diagnostic) -> serde_json::Value {
     let severity = match d.severity {
         Severity::Error => "error",
         Severity::Warning => "warning",
@@ -60,11 +62,27 @@ pub fn render(d: &Diagnostic) -> String {
         obj["code"] = serde_json::Value::String(code.to_string());
     }
 
+    if let Some(exp) = &d.expected {
+        obj["expected"] = serde_json::Value::String(exp.clone());
+    }
+
+    if let Some(act) = &d.actual {
+        obj["actual"] = serde_json::Value::String(act.clone());
+    }
+
     if let Some(s) = &d.suggestion {
         obj["suggestion"] = serde_json::Value::String(s.clone());
     }
 
     if let Some(plan) = &d.fix_plan {
+        let safety = plan
+            .edits
+            .iter()
+            .map(|e| e.safety)
+            .find(|s| !s.is_auto_safe())
+            .or_else(|| plan.edits.first().map(|e| e.safety))
+            .unwrap_or_else(|| classify_fix_safety(d.code));
+        obj["fixSafety"] = serde_json::Value::String(safety.as_str().to_string());
         obj["fix_plan"] = serialize_fix_plan(plan);
     }
 
@@ -72,6 +90,21 @@ pub fn render(d: &Diagnostic) -> String {
         obj["details"] = details.clone();
     }
 
+    obj
+}
+
+/// Build the canonical `schemaVersion: 1` envelope for `ilo check --json` on `stdout`.
+pub fn render_envelope(ok: bool, diags: &[Diagnostic]) -> serde_json::Value {
+    let diagnostics: Vec<serde_json::Value> = diags.iter().map(render_value).collect();
+    serde_json::json!({
+        "schemaVersion": 1,
+        "ok": ok,
+        "diagnostics": diagnostics,
+    })
+}
+
+pub fn render(d: &Diagnostic) -> String {
+    let obj = render_value(d);
     serde_json::to_string(&obj).unwrap_or_else(|_| {
         r#"{"severity":"error","message":"internal error serializing diagnostic"}"#.to_string()
     })
