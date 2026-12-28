@@ -169,8 +169,9 @@ fn line_for_offset(source: Option<&str>, byte_offset: usize) -> usize {
     let Some(src) = source else {
         return 1;
     };
-    let clamped = byte_offset.min(src.len());
-    src[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
+    let bytes = src.as_bytes();
+    let clamped = byte_offset.min(bytes.len());
+    bytes[..clamped].iter().filter(|&&b| b == b'\n').count() + 1
 }
 
 /// Sanitize an `ilo` identifier for SMT-LIB2.
@@ -234,8 +235,8 @@ fn is_numeric_literal(expr: &Expr) -> bool {
 struct WalkOutcome {
     /// Early-return sites `(line, path_cond, return_value)`.
     early_returns: Vec<(usize, String, SmtVal)>,
-    /// Fallthrough tail value if the block did not definitely return.
-    fallthrough_val: Option<(usize, SmtVal)>,
+    /// Fallthrough tail value `(line, narrowed_path_cond, val)` if the block did not definitely return.
+    fallthrough_val: Option<(usize, String, SmtVal)>,
     /// True only if every control-flow path through this block executes `Stmt::Return`
     /// or a braceless early-return guard that unconditionally returns.
     definitely_returns: bool,
@@ -531,9 +532,30 @@ impl<'a> FnSmtBuilder<'a> {
                     (lv, rv)
                 };
 
-                if l.sort != r.sort {
-                    return None;
-                }
+                let (l, r) = match (l.sort, r.sort) {
+                    (a, b) if a == b => (l, r),
+                    (SmtSort::Int, SmtSort::Float64) => {
+                        self.uses_fp = true;
+                        (
+                            SmtVal {
+                                expr: format!("((_ to_fp 11 53) RNE {})", l.expr),
+                                sort: SmtSort::Float64,
+                            },
+                            r,
+                        )
+                    }
+                    (SmtSort::Float64, SmtSort::Int) => {
+                        self.uses_fp = true;
+                        (
+                            l,
+                            SmtVal {
+                                expr: format!("((_ to_fp 11 53) RNE {})", r.expr),
+                                sort: SmtSort::Float64,
+                            },
+                        )
+                    }
+                    _ => return None,
+                };
 
                 match l.sort {
                     SmtSort::Bool => match op {
@@ -849,7 +871,7 @@ impl<'a> FnSmtBuilder<'a> {
         ret_hint: Option<SmtSort>,
     ) -> WalkOutcome {
         let mut early_returns = Vec::new();
-        let mut fallthrough_val: Option<(usize, SmtVal)> = None;
+        let mut fallthrough_val: Option<(usize, String, SmtVal)> = None;
 
         for (i, spanned) in stmts.iter().enumerate() {
             let is_last = i + 1 == stmts.len();
@@ -857,7 +879,8 @@ impl<'a> FnSmtBuilder<'a> {
 
             match &spanned.node {
                 Stmt::Let { name, value } => {
-                    if let Some(val) = self.translate_expr(value, Some(&path_cond), stmt_line, None)
+                    if let Some(val) =
+                        self.translate_expr(value, Some(&path_cond), stmt_line, ret_hint)
                     {
                         let sym = self.fresh_const(&smt_ident(name), val.sort);
                         self.assumptions
@@ -922,7 +945,7 @@ impl<'a> FnSmtBuilder<'a> {
                         let saved_env = self.env.clone();
                         let mut then_out = self.walk_stmts(body, then_pc.clone(), ret_hint);
                         early_returns.append(&mut then_out.early_returns);
-                        if let Some((ln, tv)) = then_out.fallthrough_val {
+                        if let Some((ln, _, tv)) = then_out.fallthrough_val {
                             early_returns.push((ln, then_pc, tv));
                         }
                         self.env = saved_env;
@@ -974,8 +997,9 @@ impl<'a> FnSmtBuilder<'a> {
 
                         fallthrough_val = match (then_out.fallthrough_val, else_out.fallthrough_val)
                         {
-                            (Some((ln, tv)), Some((_, ev))) if tv.sort == ev.sort => Some((
+                            (Some((ln, _, tv)), Some((_, _, ev))) if tv.sort == ev.sort => Some((
                                 ln,
+                                path_cond.clone(),
                                 SmtVal {
                                     expr: format!("(ite {} {} {})", cond_smt, tv.expr, ev.expr),
                                     sort: tv.sort,
@@ -1022,7 +1046,7 @@ impl<'a> FnSmtBuilder<'a> {
                     let hint = if is_last { ret_hint } else { None };
                     let val = self.translate_expr(expr, Some(&path_cond), stmt_line, hint);
                     if is_last {
-                        fallthrough_val = val.map(|v| (stmt_line, v));
+                        fallthrough_val = val.map(|v| (stmt_line, path_cond.clone(), v));
                     } else {
                         fallthrough_val = None;
                     }
@@ -1111,8 +1135,8 @@ pub fn generate_program_vcs(program: &Program) -> Vec<VerificationCondition> {
             // Emit one `ens` VC per return site so site matching is exact.
             if let Some(ens) = postcondition {
                 let mut all_returns = walk.early_returns;
-                if let Some((ln, val)) = walk.fallthrough_val {
-                    all_returns.push((ln, "true".to_string(), val));
+                if let Some((ln, pc, val)) = walk.fallthrough_val {
+                    all_returns.push((ln, pc, val));
                 }
 
                 for (ret_line, pc, ret_val) in all_returns {
