@@ -169,3 +169,23 @@ fn main() -> num /io {
         "BLAKE3 semantic hashes must match across dense <-> clear"
     );
 }
+
+#[test]
+fn clear_parser_rejects_deeply_nested_input_with_p103() {
+    let mut deep = String::from("fn main() -> num { ");
+    for _ in 0..1000 {
+        deep.push('(');
+    }
+    deep.push('1');
+    for _ in 0..1000 {
+        deep.push(')');
+    }
+    deep.push_str(" }\n");
+
+    let err = ilo::clear::parse_clear(&deep)
+        .expect_err("deeply nested .iloc input must be rejected with ILO-P103");
+    assert!(
+        err.contains("ILO-P103"),
+        "expected ILO-P103 depth error, got: {err}"
+    );
+}

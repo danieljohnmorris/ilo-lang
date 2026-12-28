@@ -765,7 +765,28 @@ fn emit_field_name(out: &mut String, field: &str) {
     }
 }
 
+const CLEAR_MAX_AST_DEPTH: usize = 256;
+
+std::thread_local! {
+    static EMIT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn emit_expr(out: &mut String, expr: &Expr) {
+    let depth = EMIT_DEPTH.with(|d| {
+        let cur = d.get();
+        d.set(cur + 1);
+        cur
+    });
+    if depth >= CLEAR_MAX_AST_DEPTH {
+        EMIT_DEPTH.with(|d| d.set(depth));
+        out.push_str("nil");
+        return;
+    }
+    emit_expr_inner(out, expr);
+    EMIT_DEPTH.with(|d| d.set(depth));
+}
+
+fn emit_expr_inner(out: &mut String, expr: &Expr) {
     match expr {
         Expr::Literal(l) => emit_literal(out, l),
         Expr::Ref(name) => out.push_str(&dense_ident_to_clear(name, false)),
@@ -1311,6 +1332,24 @@ struct ClearParser {
     scopes: Vec<HashSet<String>>,
     /// Known top-level declared type names (for distinguishing `RecordName { ... }` from `ident {`).
     type_names: HashSet<String>,
+    /// Current AST recursion depth (guarded against stack overflow at `CLEAR_MAX_AST_DEPTH`).
+    depth: usize,
+}
+
+impl ClearParser {
+    fn enter_depth(&mut self) -> Result<(), String> {
+        if self.depth >= CLEAR_MAX_AST_DEPTH {
+            return Err(format!(
+                "ILO-P103: AST nesting depth exceeded maximum ({CLEAR_MAX_AST_DEPTH})"
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
 }
 
 pub fn parse_clear(src: &str) -> Result<Program, String> {
@@ -1332,6 +1371,7 @@ pub fn parse_clear(src: &str) -> Result<Program, String> {
         lambda_counter: 0,
         scopes: Vec::new(),
         type_names,
+        depth: 0,
     };
     let mut decls = Vec::new();
     let mut script_stmts: Vec<Spanned<Stmt>> = Vec::new();
@@ -1903,17 +1943,22 @@ impl ClearParser {
     // ── Statements ────────────────────────────────────────────────────────────
 
     fn parse_block(&mut self) -> Result<Vec<Spanned<Stmt>>, String> {
-        self.expect(&CTok::LBrace)?;
-        self.push_scope();
-        let mut stmts = Vec::new();
-        while !self.eat(&CTok::RBrace) {
-            if self.is_eof() {
-                return Err("unclosed '{' block".to_string());
+        self.enter_depth()?;
+        let res = (|| {
+            self.expect(&CTok::LBrace)?;
+            self.push_scope();
+            let mut stmts = Vec::new();
+            while !self.eat(&CTok::RBrace) {
+                if self.is_eof() {
+                    return Err("unclosed '{' block".to_string());
+                }
+                stmts.push(self.parse_stmt()?);
             }
-            stmts.push(self.parse_stmt()?);
-        }
-        self.pop_scope();
-        Ok(stmts)
+            self.pop_scope();
+            Ok(stmts)
+        })();
+        self.leave_depth();
+        res
     }
 
     fn parse_stmt(&mut self) -> Result<Spanned<Stmt>, String> {
@@ -2111,24 +2156,29 @@ impl ClearParser {
     }
 
     fn parse_match_arms(&mut self) -> Result<Vec<MatchArm>, String> {
-        self.expect(&CTok::LBrace)?;
-        let mut arms = Vec::new();
-        while !self.eat(&CTok::RBrace) {
-            let pattern = self.parse_pattern()?;
-            self.expect(&CTok::FatArrow)?;
-            self.push_scope();
-            bind_pattern_vars(&pattern, &mut self.scopes);
-            let body = if *self.peek() == CTok::LBrace {
-                self.parse_block()?
-            } else {
-                let e = self.parse_expr()?;
-                vec![Spanned::unknown(Stmt::Expr(e))]
-            };
-            self.pop_scope();
-            self.eat(&CTok::Comma);
-            arms.push(MatchArm { pattern, body });
-        }
-        Ok(arms)
+        self.enter_depth()?;
+        let res = (|| {
+            self.expect(&CTok::LBrace)?;
+            let mut arms = Vec::new();
+            while !self.eat(&CTok::RBrace) {
+                let pattern = self.parse_pattern()?;
+                self.expect(&CTok::FatArrow)?;
+                self.push_scope();
+                bind_pattern_vars(&pattern, &mut self.scopes);
+                let body = if *self.peek() == CTok::LBrace {
+                    self.parse_block()?
+                } else {
+                    let e = self.parse_expr()?;
+                    vec![Spanned::unknown(Stmt::Expr(e))]
+                };
+                self.pop_scope();
+                self.eat(&CTok::Comma);
+                arms.push(MatchArm { pattern, body });
+            }
+            Ok(arms)
+        })();
+        self.leave_depth();
+        res
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, String> {
@@ -2203,7 +2253,10 @@ impl ClearParser {
     // ── Expressions (Pratt / precedence climbing) ─────────────────────────────
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_with_or_append()
+        self.enter_depth()?;
+        let res = self.parse_with_or_append();
+        self.leave_depth();
+        res
     }
 
     fn parse_with_or_append(&mut self) -> Result<Expr, String> {

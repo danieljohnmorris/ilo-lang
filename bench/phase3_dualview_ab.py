@@ -167,6 +167,12 @@ def verify_and_run(arm: str, code: str, expected: str) -> tuple[bool, str, str]:
         path = f.name
     try:
         if arm == "python":
+            if os.environ.get("ILO_BENCH_ALLOW_UNSAFE_PYTHON") != "1" and "--allow-unsafe-python" not in sys.argv:
+                return (
+                    False,
+                    "python_disabled",
+                    "python arm executes untrusted model code on host; pass --allow-unsafe-python (or ILO_BENCH_ALLOW_UNSAFE_PYTHON=1) inside an isolated container/VM to enable",
+                )
             p = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=6)
             if p.returncode != 0:
                 return False, "runtime_err", (p.stderr or p.stdout).strip()[:600]
@@ -193,7 +199,12 @@ def verify_and_run(arm: str, code: str, expected: str) -> tuple[bool, str, str]:
                     except Exception:
                         other.append(ln)
                 return False, "ilo_check", "\n".join(errs + other)[:650]
-            p = subprocess.run([str(ILO_BIN), "run", "--no-hints", path], capture_output=True, text=True, timeout=6)
+            p = subprocess.run(
+                [str(ILO_BIN), "run", "--sandbox", "--max-steps", "500000", "--no-hints", path],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
             if p.returncode != 0:
                 return False, "ilo_run", (p.stderr or p.stdout).strip()[:650]
             got = p.stdout.strip()
