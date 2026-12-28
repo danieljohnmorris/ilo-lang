@@ -3159,33 +3159,56 @@ fn resolve_imports_inner(
                 }
             };
 
-            let tokens = match lexer::lex(&source) {
-                Ok(t) => t,
-                Err(e) => {
-                    diagnostics.push(Diagnostic::from(&e));
-                    continue;
+            let imported_prog = if canonical.extension().and_then(|e| e.to_str()) == Some("iloc") {
+                match ilo::clear::parse_clear(&source) {
+                    Ok(mut p) => {
+                        ast::resolve_aliases(&mut p);
+                        ast::desugar_dot_var_index(&mut p);
+                        let tag = &blake3::hash(canonical.to_string_lossy().as_bytes())
+                            .to_hex()
+                            .to_string()[..8];
+                        namespace_imported_lambdas(&mut p.declarations, tag);
+                        p
+                    }
+                    Err(e) => {
+                        diagnostics.push(
+                            Diagnostic::error(format!("use \"{path}\": {e}"))
+                                .with_code("ILO-P001")
+                                .with_span(span, "imported here"),
+                        );
+                        continue;
+                    }
                 }
+            } else {
+                let tokens = match lexer::lex(&source) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        diagnostics.push(Diagnostic::from(&e));
+                        continue;
+                    }
+                };
+
+                let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
+                    .into_iter()
+                    .map(|(t, r)| {
+                        (
+                            t,
+                            ast::Span {
+                                start: r.start,
+                                end: r.end,
+                            },
+                        )
+                    })
+                    .collect();
+
+                let (mut p, parse_errors) = parser::parse(token_spans);
+                ast::resolve_aliases(&mut p);
+                ast::desugar_dot_var_index(&mut p);
+                for e in &parse_errors {
+                    diagnostics.push(Diagnostic::from(e));
+                }
+                p
             };
-
-            let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
-                .into_iter()
-                .map(|(t, r)| {
-                    (
-                        t,
-                        ast::Span {
-                            start: r.start,
-                            end: r.end,
-                        },
-                    )
-                })
-                .collect();
-
-            let (mut imported_prog, parse_errors) = parser::parse(token_spans);
-            ast::resolve_aliases(&mut imported_prog);
-            ast::desugar_dot_var_index(&mut imported_prog);
-            for e in &parse_errors {
-                diagnostics.push(Diagnostic::from(e));
-            }
 
             visited.insert(canonical.clone());
             let imported_dir = canonical.parent();
@@ -3248,14 +3271,35 @@ fn resolve_imports_inner(
                         );
                     }
                 }
-                let selected = imported_decls
-                    .into_iter()
-                    .filter(|d| {
-                        decl_name(d)
-                            .map(|n| !n.starts_with('_') && names.iter().any(|s| s == n))
-                            .unwrap_or(false)
-                    })
-                    .collect::<Vec<_>>();
+                let mut selected: Vec<ast::Decl> = Vec::new();
+                let mut lit_helpers: Vec<ast::Decl> = Vec::new();
+                for d in imported_decls {
+                    if let Some(n) = decl_name(&d) {
+                        if n.starts_with("__lit_") {
+                            lit_helpers.push(d);
+                        } else if !n.starts_with('_') && names.iter().any(|s| s == n) {
+                            selected.push(d);
+                        }
+                    }
+                }
+                // Retain only `__lit_*` helpers transitively referenced by `selected`.
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    let mut remaining = Vec::new();
+                    for h in lit_helpers {
+                        let keep = decl_name(&h)
+                            .map(|hn| decls_reference_prefix(&selected, hn))
+                            .unwrap_or(false);
+                        if keep {
+                            selected.push(h);
+                            changed = true;
+                        } else {
+                            remaining.push(h);
+                        }
+                    }
+                    lit_helpers = remaining;
+                }
                 // If this is a re-export, add selected names to this module's export surface
                 if reexport {
                     for name in names {
@@ -3266,10 +3310,15 @@ fn resolve_imports_inner(
                 }
                 selected
             } else if let Some(ref pfx) = alias {
-                // Named-module form: strip private, then rename public to `alias-name`.
+                // Named-module form: strip private (keeping synthetic `__lit_*` lambda helpers),
+                // then rename public to `alias-name`.
                 let public_decls: Vec<ast::Decl> = imported_decls
                     .into_iter()
-                    .filter(|d| decl_name(d).map(|n| !n.starts_with('_')).unwrap_or(true))
+                    .filter(|d| {
+                        decl_name(d)
+                            .map(|n| n.starts_with("__lit_") || !n.starts_with('_'))
+                            .unwrap_or(true)
+                    })
                     .collect();
                 apply_module_alias(public_decls, pfx)
             } else {
@@ -3293,6 +3342,179 @@ fn resolve_imports_inner(
     }
 
     (result, exported_names.into_iter().collect())
+}
+
+/// Namespace synthetic `__lit_*` lifted-lambda helper functions in an imported
+/// module using a per-file tag so two imported `.iloc` modules never collide on
+/// `__lit_0`.
+fn namespace_imported_lambdas(decls: &mut [ast::Decl], tag: &str) {
+    let mut rename_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for d in decls.iter_mut() {
+        if let ast::Decl::Function { name, .. } = d
+            && let Some(suffix) = name.strip_prefix("__lit_")
+        {
+            let new_name = format!("__lit_{tag}_{suffix}");
+            rename_map.insert(name.clone(), new_name.clone());
+            *name = new_name;
+        }
+    }
+    if rename_map.is_empty() {
+        return;
+    }
+    fn rewrite_expr(expr: &mut ast::Expr, map: &std::collections::HashMap<String, String>) {
+        match expr {
+            ast::Expr::Ref(n) => {
+                if let Some(nn) = map.get(n) {
+                    *n = nn.clone();
+                }
+            }
+            ast::Expr::Call { function, args, .. } => {
+                if let Some(nn) = map.get(function) {
+                    *function = nn.clone();
+                }
+                for a in args {
+                    rewrite_expr(a, map);
+                }
+            }
+            ast::Expr::MakeClosure { fn_name, captures } => {
+                if let Some(nn) = map.get(fn_name) {
+                    *fn_name = nn.clone();
+                }
+                for c in captures {
+                    rewrite_expr(c, map);
+                }
+            }
+            ast::Expr::Field { object, .. } | ast::Expr::Index { object, .. } => {
+                rewrite_expr(object, map);
+            }
+            ast::Expr::BinOp { left, right, .. } => {
+                rewrite_expr(left, map);
+                rewrite_expr(right, map);
+            }
+            ast::Expr::UnaryOp { operand, .. }
+            | ast::Expr::Ok(operand)
+            | ast::Expr::Err(operand)
+            | ast::Expr::Todo(operand)
+            | ast::Expr::Panic(operand) => rewrite_expr(operand, map),
+            ast::Expr::List(items) => {
+                for it in items {
+                    rewrite_expr(it, map);
+                }
+            }
+            ast::Expr::Record { fields, .. } | ast::Expr::AnonRecord { fields } => {
+                for (_, v) in fields {
+                    rewrite_expr(v, map);
+                }
+            }
+            ast::Expr::Match { subject, arms } => {
+                if let Some(s) = subject {
+                    rewrite_expr(s, map);
+                }
+                for arm in arms {
+                    rewrite_stmts(&mut arm.body, map);
+                }
+            }
+            ast::Expr::NilCoalesce { value, default } => {
+                rewrite_expr(value, map);
+                rewrite_expr(default, map);
+            }
+            ast::Expr::With { object, updates } => {
+                rewrite_expr(object, map);
+                for (_, v) in updates {
+                    rewrite_expr(v, map);
+                }
+            }
+            ast::Expr::Ternary {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                rewrite_expr(condition, map);
+                rewrite_expr(then_expr, map);
+                rewrite_expr(else_expr, map);
+            }
+            ast::Expr::Literal(_) => {}
+        }
+    }
+    fn rewrite_stmts(
+        stmts: &mut [ast::Spanned<ast::Stmt>],
+        map: &std::collections::HashMap<String, String>,
+    ) {
+        for s in stmts {
+            match &mut s.node {
+                ast::Stmt::Let { value, .. }
+                | ast::Stmt::Return(value)
+                | ast::Stmt::Destructure { value, .. }
+                | ast::Stmt::Expr(value) => rewrite_expr(value, map),
+                ast::Stmt::Guard {
+                    condition,
+                    body,
+                    else_body,
+                    ..
+                } => {
+                    rewrite_expr(condition, map);
+                    rewrite_stmts(body, map);
+                    if let Some(eb) = else_body {
+                        rewrite_stmts(eb, map);
+                    }
+                }
+                ast::Stmt::Match { subject, arms } => {
+                    if let Some(su) = subject {
+                        rewrite_expr(su, map);
+                    }
+                    for arm in arms {
+                        rewrite_stmts(&mut arm.body, map);
+                    }
+                }
+                ast::Stmt::ForEach {
+                    collection, body, ..
+                } => {
+                    rewrite_expr(collection, map);
+                    rewrite_stmts(body, map);
+                }
+                ast::Stmt::ForRange {
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
+                    rewrite_expr(start, map);
+                    rewrite_expr(end, map);
+                    if let Some(st) = step {
+                        rewrite_expr(st, map);
+                    }
+                    rewrite_stmts(body, map);
+                }
+                ast::Stmt::While { condition, body } => {
+                    rewrite_expr(condition, map);
+                    rewrite_stmts(body, map);
+                }
+                ast::Stmt::Break(Some(e)) | ast::Stmt::Defer { expr: e, .. } => {
+                    rewrite_expr(e, map);
+                }
+                ast::Stmt::Break(None) | ast::Stmt::Continue => {}
+            }
+        }
+    }
+    for d in decls.iter_mut() {
+        if let ast::Decl::Function {
+            body,
+            precondition,
+            postcondition,
+            ..
+        } = d
+        {
+            rewrite_stmts(body, &rename_map);
+            if let Some(pre) = precondition {
+                rewrite_expr(pre, &rename_map);
+            }
+            if let Some(post) = postcondition {
+                rewrite_expr(post, &rename_map);
+            }
+        }
+    }
 }
 
 /// Return `true` if any `Expr::Call` or `Expr::Ref` in `decls` has a name
@@ -3341,8 +3563,8 @@ fn decls_reference_prefix(decls: &[ast::Decl], prefix: &str) -> bool {
                     || expr_refs(then_expr, prefix)
                     || expr_refs(else_expr, prefix)
             }
-            ast::Expr::MakeClosure { captures, .. } => {
-                captures.iter().any(|e| expr_refs(e, prefix))
+            ast::Expr::MakeClosure { fn_name, captures } => {
+                fn_name.starts_with(prefix) || captures.iter().any(|e| expr_refs(e, prefix))
             }
             ast::Expr::AnonRecord { fields, .. } => {
                 fields.iter().any(|(_, e)| expr_refs(e, prefix))
@@ -3996,6 +4218,7 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
         },
         Some(cli::Cmd::Block(b)) => block_cmd(b, cli.global.explicit_json(), cli.global.max_steps),
         Some(cli::Cmd::Diff(d)) => diff_cmd(d, cli.global.explicit_json()),
+        Some(cli::Cmd::Fmt(f)) => fmt_cmd(f),
         Some(cli::Cmd::Prove(p)) => prove_cmd(p, cli.global.explicit_json()),
 
         Some(cli::Cmd::Version) => version_cmd(cli.global.explicit_json()),
@@ -4954,30 +5177,42 @@ fn check_cmd(
     // in any future diagnostic count or summary line.
     let mut had_warnings = false;
 
-    let tokens = match lexer::lex(&source) {
-        Ok(t) => t,
-        Err(e) => {
-            report_diagnostic(&enrich(Diagnostic::from(&e)), mode);
-            return 1;
+    let (mut program, parse_errors) = if is_file && source_arg.ends_with(".iloc") {
+        match ilo::clear::parse_clear(&source) {
+            Ok(p) => (p, Vec::new()),
+            Err(msg) => {
+                let d = Diagnostic::error(msg).with_code("ILO-P001");
+                report_diagnostic(&enrich(d), mode);
+                return 1;
+            }
         }
+    } else {
+        let tokens = match lexer::lex(&source) {
+            Ok(t) => t,
+            Err(e) => {
+                report_diagnostic(&enrich(Diagnostic::from(&e)), mode);
+                return 1;
+            }
+        };
+
+        let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
+            .into_iter()
+            .map(|(t, r)| {
+                (
+                    t,
+                    ast::Span {
+                        start: r.start,
+                        end: r.end,
+                    },
+                )
+            })
+            .collect();
+
+        let (mut p, pe) = parser::parse(token_spans);
+        ast::resolve_aliases(&mut p);
+        ast::desugar_dot_var_index(&mut p);
+        (p, pe)
     };
-
-    let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
-        .into_iter()
-        .map(|(t, r)| {
-            (
-                t,
-                ast::Span {
-                    start: r.start,
-                    end: r.end,
-                },
-            )
-        })
-        .collect();
-
-    let (mut program, parse_errors) = parser::parse(token_spans);
-    ast::resolve_aliases(&mut program);
-    ast::desugar_dot_var_index(&mut program);
     program.source = Some(source.clone());
 
     // Resolve imports relative to the file's parent dir (skipped for inline).
@@ -5617,6 +5852,86 @@ fn diff_cmd(d: cli::args::DiffArgs, as_json: bool) -> i32 {
     if report.ok { 0 } else { 1 }
 }
 
+fn fmt_cmd(f: cli::args::FmtArgs) -> i32 {
+    let is_file = std::path::Path::new(&f.source).is_file();
+    let src = if is_file {
+        match std::fs::read_to_string(&f.source) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: cannot read '{}': {e}", f.source);
+                return 1;
+            }
+        }
+    } else {
+        f.source.clone()
+    };
+
+    let trimmed = src.trim_start();
+    let is_clear_input = (is_file && f.source.ends_with(".iloc"))
+        || trimmed.starts_with("fn ")
+        || trimmed.starts_with("record ")
+        || trimmed.starts_with("enum ")
+        || trimmed.starts_with("let ")
+        || trimmed.starts_with("pragma ")
+        || trimmed.starts_with("//");
+
+    let program = if is_clear_input {
+        match ilo::clear::parse_clear(&src) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("error[ILO-P001]: {e}");
+                return 1;
+            }
+        }
+    } else {
+        let tokens = match lexer::lex(&src) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: {e:?}");
+                return 1;
+            }
+        };
+        let spans: Vec<(lexer::Token, ast::Span)> = tokens
+            .into_iter()
+            .map(|(t, r)| {
+                (
+                    t,
+                    ast::Span {
+                        start: r.start,
+                        end: r.end,
+                    },
+                )
+            })
+            .collect();
+        let (mut p, errs) = parser::parse(spans);
+        if !errs.is_empty() {
+            eprintln!("error: {:?}", errs[0]);
+            return 1;
+        }
+        ast::resolve_aliases(&mut p);
+        ast::desugar_dot_var_index(&mut p);
+        p
+    };
+
+    if f.hash {
+        println!("{}", ilo::clear::canonical_dense_blake3(&program));
+    } else if f.clear && !f.dense {
+        match ilo::clear::try_format_clear(&program) {
+            Ok(rendered) => print!("{rendered}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    } else {
+        println!(
+            "{}",
+            codegen::fmt::format(&program, codegen::fmt::FmtMode::Dense)
+        );
+    }
+    0
+}
+
 fn prove_source_payload(
     label: &str,
     source: &str,
@@ -6067,32 +6382,48 @@ fn dispatch_run(
         return 1;
     }
 
-    warn_cross_language_syntax(&source, mode);
-
-    let tokens = match lexer::lex(&source) {
-        Ok(t) => t,
-        Err(e) => {
-            report_diagnostic(&Diagnostic::from(&e).with_source(source.clone()), mode);
-            return 1;
+    let (mut program, parse_errors) = if is_file && source_arg.ends_with(".iloc") {
+        match ilo::clear::parse_clear(&source) {
+            Ok(p) => (p, Vec::new()),
+            Err(msg) => {
+                report_diagnostic(
+                    &Diagnostic::error(msg)
+                        .with_code("ILO-P001")
+                        .with_source(source.clone()),
+                    mode,
+                );
+                return 1;
+            }
         }
+    } else {
+        warn_cross_language_syntax(&source, mode);
+
+        let tokens = match lexer::lex(&source) {
+            Ok(t) => t,
+            Err(e) => {
+                report_diagnostic(&Diagnostic::from(&e).with_source(source.clone()), mode);
+                return 1;
+            }
+        };
+
+        let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
+            .into_iter()
+            .map(|(t, r)| {
+                (
+                    t,
+                    ast::Span {
+                        start: r.start,
+                        end: r.end,
+                    },
+                )
+            })
+            .collect();
+
+        let (mut p, pe) = parser::parse(token_spans);
+        ast::resolve_aliases(&mut p);
+        ast::desugar_dot_var_index(&mut p);
+        (p, pe)
     };
-
-    let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
-        .into_iter()
-        .map(|(t, r)| {
-            (
-                t,
-                ast::Span {
-                    start: r.start,
-                    end: r.end,
-                },
-            )
-        })
-        .collect();
-
-    let (mut program, parse_errors) = parser::parse(token_spans);
-    ast::resolve_aliases(&mut program);
-    ast::desugar_dot_var_index(&mut program);
     program.source = Some(source.clone());
 
     // MCP injection

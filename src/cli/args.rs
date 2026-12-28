@@ -148,6 +148,9 @@ pub enum Cmd {
     /// Structural diff & trusted-base invariant policy gate (`ilo diff --base <rev>`).
     Diff(DiffArgs),
 
+    /// Bijective dual-view formatter (`ilo fmt --clear` <-> `ilo fmt --dense`).
+    Fmt(FmtArgs),
+
     /// Opt-in static contract & effect prover (`ilo prove <file> [--smt2] [--json]`).
     Prove(ProveArgs),
 }
@@ -204,6 +207,26 @@ pub struct DiffArgs {
     /// Relative path to invariants markdown inside `--base`.
     #[arg(long = "invariants-path", default_value = "engineering/invariants.md")]
     pub invariants_path: String,
+}
+
+// ── Fmt ───────────────────────────────────────────────────────────────────────
+
+#[derive(Args, Debug)]
+pub struct FmtArgs {
+    /// Source file (`.@`, `.ilo`, or `.iloc`) or inline code.
+    pub source: String,
+
+    /// Emit high-prior `ilo-clear` syntax from canonical AST.
+    #[arg(long)]
+    pub clear: bool,
+
+    /// Emit compact `.@` (`ilo-dense`) syntax from canonical AST.
+    #[arg(long)]
+    pub dense: bool,
+
+    /// Print canonical dense BLAKE3 semantic hash instead of formatted source.
+    #[arg(long)]
+    pub hash: bool,
 }
 
 // ── Block ─────────────────────────────────────────────────────────────────────
