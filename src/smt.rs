@@ -9,8 +9,9 @@
 //! and the `ilo_prove` MCP tool.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -667,14 +668,21 @@ pub fn generate_program_vcs(program: &Program) -> Vec<VerificationCondition> {
     vcs
 }
 
-/// Invoke `z3` on a single SMT-LIB2 script with a timeout in milliseconds.
+/// Maximum number of sequential Z3 solver invocations per `prove_program` call.
+const MAX_Z3_OBLIGATIONS: usize = 32;
+
+/// Hard wall-clock cap for all Z3 calls combined in a single `prove_program` invocation.
+const MAX_TOTAL_Z3_MS: u64 = 15_000;
+
+/// Invoke `z3` on a single SMT-LIB2 script with a hard parent-enforced timeout in milliseconds.
 pub fn run_z3(smt2: &str, param_map: &[(String, String)], timeout_ms: u64) -> SmtOutcome {
-    let timeout_secs = timeout_ms.div_ceil(1000).max(1);
+    let clamped_ms = timeout_ms.clamp(100, 30_000);
+    let timeout_secs = clamped_ms.div_ceil(1000).max(1);
     let mut child = match Command::new("z3")
         .args(["-in", &format!("-T:{timeout_secs}")])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
     {
         Ok(c) => c,
@@ -684,15 +692,48 @@ pub fn run_z3(smt2: &str, param_map: &[(String, String)], timeout_ms: u64) -> Sm
     if let Some(mut stdin) = child.stdin.take()
         && let Err(e) = stdin.write_all(smt2.as_bytes())
     {
+        let _ = child.kill();
+        let _ = child.wait();
         return SmtOutcome::Unknown(format!("failed to write to z3 stdin: {e}"));
     }
 
-    let output = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => return SmtOutcome::Unknown(format!("failed to wait on z3: {e}")),
+    // Drain stdout on a helper thread so a large model cannot deadlock the child pipe.
+    let stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(1_048_576).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(clamped_ms);
+    let timed_out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return SmtOutcome::Unknown(format!("failed to wait on z3: {e}"));
+            }
+        }
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let raw_stdout = reader.join().unwrap_or_default();
+    if timed_out {
+        return SmtOutcome::Unknown(format!("z3 timed out after {clamped_ms}ms"));
+    }
+
+    let stdout = String::from_utf8_lossy(&raw_stdout);
     let first_line = stdout.lines().next().unwrap_or("").trim();
 
     match first_line {
@@ -799,6 +840,8 @@ pub fn prove_program(
     let mut proved_smt = 0usize;
     let mut counterexamples = 0usize;
     let mut unproved = 0usize;
+    let mut z3_calls = 0usize;
+    let total_deadline = Instant::now() + Duration::from_millis(MAX_TOTAL_Z3_MS);
 
     for ob in interval_obligations {
         // Match obligation to a generated SMT-LIB2 VC.
@@ -835,9 +878,25 @@ pub fn prove_program(
             continue;
         }
 
-        // Unproved by interval abstract interpreter: attempt Z3 discharge if enabled.
+        // Unproved by interval abstract interpreter: attempt Z3 discharge if enabled
+        // and within per-call obligation and total wall-clock budgets.
         if use_z3 && let Some(vc) = vc_opt {
-            match run_z3(&vc.smt2, &vc.param_map, timeout_ms) {
+            let remaining_ms = total_deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            let outcome = if z3_calls >= MAX_Z3_OBLIGATIONS {
+                SmtOutcome::Unknown(format!(
+                    "skipped: exceeded max {MAX_Z3_OBLIGATIONS} SMT obligations per call"
+                ))
+            } else if remaining_ms < 100 {
+                SmtOutcome::Unknown(format!(
+                    "skipped: exceeded total {MAX_TOTAL_Z3_MS}ms SMT budget"
+                ))
+            } else {
+                z3_calls += 1;
+                run_z3(&vc.smt2, &vc.param_map, timeout_ms.min(remaining_ms))
+            };
+            match outcome {
                 SmtOutcome::Proved => {
                     proved_smt += 1;
                     obligations.push(ProofObligation {

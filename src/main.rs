@@ -1880,7 +1880,7 @@ fn mcp_cmd() -> i32 {
                             "properties": {
                                 "source": {"type": "string", "description": "ilo source code to prove"},
                                 "solver": {"type": "string", "enum": ["auto", "none", "z3"], "default": "auto", "description": "SMT solver mode"},
-                                "timeout_ms": {"type": "integer", "default": 2000, "minimum": 100, "description": "Per-obligation solver timeout in milliseconds"},
+                                "timeout_ms": {"type": "integer", "default": 2000, "minimum": 100, "maximum": 10000, "description": "Per-obligation solver timeout in milliseconds (clamped to 100..=10000)"},
                                 "smt2": {"type": "boolean", "default": false, "description": "Include generated SMT-LIB2 verification conditions"},
                                 "strict": {"type": "boolean", "default": false, "description": "Enable strict verification mode"}
                             },
@@ -5732,7 +5732,8 @@ fn mcp_handle_prove(args: &serde_json::Value) -> serde_json::Value {
     let timeout_ms = args
         .get("timeout_ms")
         .and_then(|v| v.as_u64())
-        .unwrap_or(2000);
+        .unwrap_or(2000)
+        .clamp(100, 10_000);
     let include_smt2 = args.get("smt2").and_then(|v| v.as_bool()).unwrap_or(false);
     let strict = args
         .get("strict")
