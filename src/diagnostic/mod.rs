@@ -397,7 +397,7 @@ fn derive_fmt_prefix(d: &Diagnostic, source: &str) -> Option<FixPlan> {
             line_end,
             before,
             after,
-            safety: FixSafety::FormatOnly,
+            safety: FixSafety::BehaviorPreserving,
             applies: true,
         }],
     })

@@ -4236,7 +4236,11 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
         }
         Some(cli::Cmd::Test(t)) => cli::test_runner::run(t, cli.global.explicit_json()),
         Some(cli::Cmd::Trace(t)) => cli::trace::run(t),
-        Some(cli::Cmd::Fix(f)) => fix_cmd(&f.source, f.write, cli.global.output_mode()),
+        Some(cli::Cmd::Fix(f)) => fix_cmd(
+            &f.source,
+            f.write && !f.dry_run && !f.plan,
+            cli.global.output_mode(),
+        ),
         Some(cli::Cmd::Mcp) => mcp_cmd(),
         Some(cli::Cmd::Receipt(r)) => match r.cmd {
             cli::args::ReceiptCmd::Verify(v) => receipt_verify_cmd(v),
@@ -4244,7 +4248,11 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
         Some(cli::Cmd::Block(b)) => block_cmd(b, cli.global.explicit_json(), cli.global.max_steps),
         Some(cli::Cmd::Diff(d)) => diff_cmd(d, cli.global.explicit_json()),
         Some(cli::Cmd::Fmt(f)) => fmt_cmd(f),
-        Some(cli::Cmd::Prove(p)) => prove_cmd(p, cli.global.explicit_json()),
+        Some(cli::Cmd::Prove(p)) => prove_cmd(
+            p,
+            cli.global.explicit_json(),
+            ilo::output_mode::resolve_compact_json(cli.global.compact, cli.global.no_compact),
+        ),
 
         Some(cli::Cmd::Version) => version_cmd(cli.global.explicit_json()),
         Some(cli::Cmd::Add(a)) => std::process::exit(ilo::pkg::cmd_add(&a.package)),
@@ -5105,7 +5113,10 @@ fn fix_cmd(source_arg: &str, write: bool, mode: OutputMode) -> i32 {
             modified_source
         };
         // Atomic write via sibling temp file (`create_new(true)` = O_CREAT|O_EXCL).
-        let target_path = std::path::Path::new(source_arg);
+        // Canonicalize target first so symlinks are updated in place rather than replaced.
+        let resolved_target = std::fs::canonicalize(source_arg)
+            .unwrap_or_else(|_| std::path::PathBuf::from(source_arg));
+        let target_path = resolved_target.as_path();
         let parent = target_path
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."));
@@ -5986,6 +5997,7 @@ fn fmt_cmd(f: cli::args::FmtArgs) -> i32 {
     0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prove_source_payload(
     label: &str,
     source: &str,
@@ -5994,6 +6006,7 @@ fn prove_source_payload(
     timeout_ms: u64,
     include_smt2: bool,
     strict: bool,
+    check_vacuous: bool,
 ) -> (serde_json::Value, Option<ilo::smt::ProveReport>, bool) {
     let tokens = match lexer::lex(source) {
         Ok(t) => t,
@@ -6081,6 +6094,7 @@ fn prove_source_payload(
         solver_mode,
         timeout_ms,
         include_smt2,
+        check_vacuous,
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -6255,6 +6269,7 @@ fn mcp_handle_prove(args: &serde_json::Value) -> serde_json::Value {
         timeout_ms,
         include_smt2,
         strict,
+        true,
     );
 
     serde_json::json!({
@@ -6263,7 +6278,7 @@ fn mcp_handle_prove(args: &serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn prove_cmd(p: cli::args::ProveArgs, explicit_json: bool) -> i32 {
+fn prove_cmd(p: cli::args::ProveArgs, explicit_json: bool, compact: bool) -> i32 {
     let solver_mode = match ilo::smt::SolverMode::parse(&p.solver) {
         Ok(m) => m,
         Err(e) => {
@@ -6312,6 +6327,7 @@ fn prove_cmd(p: cli::args::ProveArgs, explicit_json: bool) -> i32 {
         p.timeout_ms,
         p.smt2,
         p.strict,
+        !p.no_check_vacuous,
     );
 
     if p.smt2 && !explicit_json {
@@ -6342,10 +6358,7 @@ fn prove_cmd(p: cli::args::ProveArgs, explicit_json: bool) -> i32 {
     }
 
     if explicit_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_default()
-        );
+        println!("{}", ilo::output_mode::format_json(&payload, compact));
         return if ok { 0 } else { 1 };
     }
 

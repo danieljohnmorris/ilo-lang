@@ -667,10 +667,16 @@ pub fn query_budget(
 /// conservative BPE-like token estimation), and ALWAYS emits `signature_edges`
 /// for every transitive dependency (including truncated ones) so agents keep
 /// full call-graph visibility without pulling whole files into context.
-/// Compute a BLAKE3 hex digest of the full formatted function declaration.
+/// Compute a BLAKE3 hex digest of the full formatted function declaration
+/// including signature, effects, and contracts (`def_sig_hash`).
 pub fn compute_fn_hash(decl: &Decl) -> String {
     let source = fmt::format_decl(decl, FmtMode::Dense);
-    blake3::hash(source.as_bytes()).to_hex().to_string()
+    let sig_hash = match decl {
+        Decl::Function { .. } => compute_def_sig_hash(decl),
+        _ => String::new(),
+    };
+    let combined = format!("{sig_hash}\n{source}");
+    blake3::hash(combined.as_bytes()).to_hex().to_string()
 }
 
 /// Compute a BLAKE3 hex digest of a function's signature, effects, and contracts

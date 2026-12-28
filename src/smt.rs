@@ -1366,6 +1366,7 @@ pub fn prove_program(
     solver_mode: SolverMode,
     timeout_ms: u64,
     include_smt2: bool,
+    check_vacuous: bool,
 ) -> Result<ProveReport, String> {
     let use_z3 = match solver_mode {
         SolverMode::None => false,
@@ -1581,53 +1582,66 @@ pub fn prove_program(
                 );
             }
         }
-        evidence_facts.push("vc_non_vacuity_checked".to_string());
-        for decl in &program.declarations {
-            if let Decl::Function {
-                name,
-                params,
-                precondition: Some(req),
-                span,
-                ..
-            } = decl
-            {
-                let remaining_ms = total_deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as u64;
-                if z3_calls >= MAX_Z3_OBLIGATIONS || remaining_ms < 100 {
-                    break;
-                }
-                let builder =
-                    FnSmtBuilder::new(name, params, Some(req), program.source.as_deref(), &fn_sigs);
-                let logic = builder.select_logic();
-                let mut lines = Vec::new();
-                lines.push(format!("(set-logic {logic})"));
-                lines.extend(builder.declarations.iter().cloned());
-                lines.extend(builder.assumptions.iter().cloned());
-                lines.push("(check-sat)".to_string());
-                lines.push("(exit)".to_string());
-                let script = lines.join("\n");
-                z3_calls += 1;
-                if let SmtOutcome::Proved =
-                    run_z3(&script, &builder.param_map, timeout_ms.min(remaining_ms))
+        let mut vacuity_skipped = false;
+        if check_vacuous {
+            for decl in &program.declarations {
+                if let Decl::Function {
+                    name,
+                    params,
+                    precondition: Some(req),
+                    span,
+                    ..
+                } = decl
                 {
-                    // `run_z3` returns `Proved` on `unsat` — meaning `req` is contradictory!
-                    vacuous += 1;
-                    let line = line_for_offset(program.source.as_deref(), span.start);
-                    obligations.push(ProofObligation {
-                        function: name.clone(),
-                        kind: "vacuity".to_string(),
-                        target: None,
-                        expr: format_contract_expr(req),
-                        status: "vacuous".to_string(),
-                        reason:
-                            "precondition is unsatisfiable (vacuously proves any postcondition)"
-                                .to_string(),
-                        line,
-                        smt2: if include_smt2 { Some(script) } else { None },
-                        counterexample: None,
-                    });
+                    let remaining_ms = total_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64;
+                    if z3_calls >= MAX_Z3_OBLIGATIONS || remaining_ms < 100 {
+                        vacuity_skipped = true;
+                        break;
+                    }
+                    let builder = FnSmtBuilder::new(
+                        name,
+                        params,
+                        Some(req),
+                        program.source.as_deref(),
+                        &fn_sigs,
+                    );
+                    let logic = builder.select_logic();
+                    let mut lines = Vec::new();
+                    lines.push(format!("(set-logic {logic})"));
+                    lines.extend(builder.declarations.iter().cloned());
+                    lines.extend(builder.assumptions.iter().cloned());
+                    lines.push("(check-sat)".to_string());
+                    lines.push("(exit)".to_string());
+                    let script = lines.join("\n");
+                    z3_calls += 1;
+                    if let SmtOutcome::Proved =
+                        run_z3(&script, &builder.param_map, timeout_ms.min(remaining_ms))
+                    {
+                        // `run_z3` returns `Proved` on `unsat` — meaning `req` is contradictory!
+                        vacuous += 1;
+                        let line = line_for_offset(program.source.as_deref(), span.start);
+                        obligations.push(ProofObligation {
+                            function: name.clone(),
+                            kind: "vacuity".to_string(),
+                            target: None,
+                            expr: format_contract_expr(req),
+                            status: "vacuous".to_string(),
+                            reason:
+                                "precondition is unsatisfiable (vacuously proves any postcondition)"
+                                    .to_string(),
+                            line,
+                            smt2: if include_smt2 { Some(script) } else { None },
+                            counterexample: None,
+                        });
+                    }
                 }
+            }
+            if !vacuity_skipped {
+                evidence_facts.push("vc_non_vacuity_checked".to_string());
+            } else {
+                assumption_ledger.push("vacuity_check_budget_exceeded".to_string());
             }
         }
         assumption_ledger.push("unpinned_z3_path".to_string());
