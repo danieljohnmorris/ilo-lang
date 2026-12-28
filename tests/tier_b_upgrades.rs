@@ -189,3 +189,83 @@ fn effect_mocks_are_deterministic_and_strictly_scoped() {
     assert!(effect_mock::time_now_ms().is_none());
     assert!(effect_mock::rand_next().is_none());
 }
+
+#[test]
+fn interpreter_builtins_use_effect_mocks_and_fail_closed_when_unmocked() {
+    use ilo::caps::{Caps, Policy};
+    use ilo::effect_mock::{self, EffectMocks};
+    use ilo::interpreter::{self, Value};
+    use std::sync::Arc;
+
+    let sandbox = Arc::new(Caps::Sandbox {
+        net: Policy::List(vec![]),
+        read: Policy::List(vec![]),
+        write: Policy::List(vec![]),
+        run: Policy::List(vec![]),
+        env: Policy::List(vec![]),
+        io: Policy::List(vec![]),
+    });
+
+    let parse = |src: &str| {
+        let tokens = ilo::lexer::lex(src).unwrap();
+        let spans: Vec<(ilo::lexer::Token, ilo::ast::Span)> = tokens
+            .into_iter()
+            .map(|(t, r)| {
+                (
+                    t,
+                    ilo::ast::Span {
+                        start: r.start,
+                        end: r.end,
+                    },
+                )
+            })
+            .collect();
+        let (mut p, errs) = ilo::parser::parse(spans);
+        assert!(errs.is_empty(), "parse errors: {errs:?}");
+        ilo::ast::resolve_aliases(&mut p);
+        p
+    };
+
+    let mocks = EffectMocks::new()
+        .with_fs("/mem/in.txt", "mock-file-body")
+        .with_http("https://mock.test/ok", "mock-http-body")
+        .with_time_ms(1_700_000_000_000)
+        .with_rand_seq([0.5]);
+    let _guard = effect_mock::enter_effect_mocks(mocks);
+
+    // 1. Mocked /time
+    let p_time = parse("main>n;now-ms");
+    assert_eq!(
+        interpreter::run_with_caps(&p_time, Some("main"), vec![], sandbox.clone()).unwrap(),
+        Value::Number(1_700_000_000_000.0)
+    );
+
+    // 2. Mocked /rand
+    let p_rnd = parse("main>n;rnd");
+    assert_eq!(
+        interpreter::run_with_caps(&p_rnd, Some("main"), vec![], sandbox.clone()).unwrap(),
+        Value::Number(0.5)
+    );
+
+    // 3. Mocked /fs read succeeds even under deny-all sandbox
+    let p_rd = parse("main>R t t;rd \"/mem/in.txt\"");
+    match interpreter::run_with_caps(&p_rd, Some("main"), vec![], sandbox.clone()).unwrap() {
+        Value::Ok(inner) => assert_eq!(inner.to_string(), "mock-file-body"),
+        other => panic!("expected Ok(mock-file-body), got {other:?}"),
+    }
+
+    // 4. Unmocked /fs read fails closed under deny-all sandbox
+    let p_rd_unmocked = parse("main>R t t;rd \"/etc/passwd\"");
+    match interpreter::run_with_caps(&p_rd_unmocked, Some("main"), vec![], sandbox.clone()).unwrap()
+    {
+        Value::Err(_) => {}
+        other => panic!("expected Err under sandbox for unmocked path, got {other:?}"),
+    }
+
+    // 5. Mocked /http get succeeds even under deny-all sandbox
+    let p_http = parse("main>R t t;get \"https://mock.test/ok\"");
+    match interpreter::run_with_caps(&p_http, Some("main"), vec![], sandbox.clone()).unwrap() {
+        Value::Ok(inner) => assert_eq!(inner.to_string(), "mock-http-body"),
+        other => panic!("expected Ok(mock-http-body), got {other:?}"),
+    }
+}
