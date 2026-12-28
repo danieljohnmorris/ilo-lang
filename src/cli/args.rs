@@ -161,6 +161,9 @@ pub enum Cmd {
 
     /// Opt-in static contract & effect prover (`ilo prove <file> [--smt2] [--json]`).
     Prove(ProveArgs),
+
+    /// Export whole-program static witness facts (`ilo facts <file> [--json] [--compact]`).
+    Facts(FactsArgs),
 }
 
 // ── Prove ─────────────────────────────────────────────────────────────────────
@@ -189,6 +192,18 @@ pub struct ProveArgs {
     /// Disable automatic `sat(req)` vacuity check when Z3 is active.
     #[arg(long = "no-check-vacuous")]
     pub no_check_vacuous: bool,
+}
+
+// ── Facts ─────────────────────────────────────────────────────────────────────
+
+#[derive(Args, Debug)]
+pub struct FactsArgs {
+    /// Source file to analyze.
+    pub source: String,
+
+    /// Enable strict verification mode.
+    #[arg(long)]
+    pub strict: bool,
 }
 
 // ── Diff ──────────────────────────────────────────────────────────────────────
