@@ -3887,6 +3887,15 @@ fn wr_run(env: &mut Env, args: Vec<Value>) -> Result<Value> {
             ));
         }
     };
+    if crate::effect_mock::is_active() {
+        let content = match &args[1] {
+            Value::Text(s) => (**s).clone(),
+            other => format!("{other}"),
+        };
+        if crate::effect_mock::fs_write(path.as_str(), content) {
+            return Ok(Value::Ok(Box::new(Value::Text(path))));
+        }
+    }
     if let Err(msg) = env.caps.check_write(path.as_str()) {
         return Ok(Value::Err(Box::new(Value::Text(Arc::new(msg)))));
     }
@@ -5565,6 +5574,9 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
         return Ok(Value::Number(std::f64::consts::E));
     }
     if builtin == Some(Builtin::Now) && args.is_empty() {
+        if let Some(ms) = crate::effect_mock::time_now_ms() {
+            return Ok(Value::Number(ms as f64 / 1000.0));
+        }
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -5572,6 +5584,9 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
         return Ok(Value::Number(ts));
     }
     if builtin == Some(Builtin::NowMs) && args.is_empty() {
+        if let Some(ms) = crate::effect_mock::time_now_ms() {
+            return Ok(Value::Number(ms as f64));
+        }
         // Unix epoch in milliseconds as f64. Paired with `now` (seconds)
         // for perf-bisection workloads where seconds is too coarse to
         // see a sub-second phase delta. f64 keeps integer precision
@@ -5771,6 +5786,9 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
     }
     if builtin == Some(Builtin::Rnd) {
         if args.is_empty() {
+            if let Some(v) = crate::effect_mock::rand_next() {
+                return Ok(Value::Number(v));
+            }
             return Ok(Value::Number(crate::rng::f64()));
         }
         if args.len() == 2 {
@@ -5783,6 +5801,11 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
                             "ILO-R009",
                             format!("rnd: lower bound {} > upper bound {}", lo, hi),
                         ));
+                    }
+                    if let Some(v) = crate::effect_mock::rand_next() {
+                        let span = (hi - lo) as f64;
+                        let mapped = (lo as f64 + (v.clamp(0.0, 1.0) * span)).round();
+                        return Ok(Value::Number(mapped));
                     }
                     Ok(Value::Number(crate::rng::i64_range(lo, hi) as f64))
                 }
@@ -6980,6 +7003,9 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
                 ));
             }
         };
+        if let Some(body) = crate::effect_mock::http_get(url.as_str()) {
+            return Ok(Value::Ok(Box::new(Value::Text(Arc::new(body)))));
+        }
         if let Err(msg) = env.caps.check_net(url.as_str()) {
             return Ok(Value::Err(Box::new(Value::Text(Arc::new(msg)))));
         }
@@ -7060,6 +7086,9 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
                 ));
             }
         };
+        if let Some(body) = crate::effect_mock::http_get(url.as_str()) {
+            return Ok(Value::Ok(Box::new(Value::Text(Arc::new(body)))));
+        }
         if let Err(msg) = env.caps.check_net(url.as_str()) {
             return Ok(Value::Err(Box::new(Value::Text(Arc::new(msg)))));
         }
@@ -7146,6 +7175,9 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
                 ));
             }
         };
+        if let Some(body) = crate::effect_mock::http_get(url.as_str()) {
+            return Ok(Value::Ok(Box::new(Value::Text(Arc::new(body)))));
+        }
         if let Err(msg) = env.caps.check_net(url.as_str()) {
             return Ok(Value::Err(Box::new(Value::Text(Arc::new(msg)))));
         }
@@ -7199,6 +7231,9 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
                 ));
             }
         };
+        if let Some(body) = crate::effect_mock::http_get(url.as_str()) {
+            return Ok(Value::Ok(Box::new(Value::Text(Arc::new(body)))));
+        }
         if let Err(msg) = env.caps.check_net(url.as_str()) {
             return Ok(Value::Err(Box::new(Value::Text(Arc::new(msg)))));
         }
@@ -7246,6 +7281,9 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
                 ));
             }
         };
+        if let Some(body) = crate::effect_mock::http_get(url.as_str()) {
+            return Ok(Value::Ok(Box::new(Value::Text(Arc::new(body)))));
+        }
         if let Err(msg) = env.caps.check_net(url.as_str()) {
             return Ok(Value::Err(Box::new(Value::Text(Arc::new(msg)))));
         }
@@ -7306,6 +7344,9 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
                 ));
             }
         };
+        if let Some(body) = crate::effect_mock::http_get(url.as_str()) {
+            return Ok(Value::Ok(Box::new(Value::Text(Arc::new(body)))));
+        }
         if let Err(msg) = env.caps.check_net(url.as_str()) {
             return Ok(Value::Err(Box::new(Value::Text(Arc::new(msg)))));
         }
@@ -8234,6 +8275,9 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
                 ));
             }
         };
+        if let Some(content) = crate::effect_mock::fs_read(path.as_str()) {
+            return Ok(Value::Ok(Box::new(Value::Text(Arc::new(content)))));
+        }
         if let Err(msg) = env.caps.check_read(path.as_str()) {
             return Ok(Value::Err(Box::new(Value::Text(Arc::new(msg)))));
         }
