@@ -851,7 +851,9 @@ reuse "org/pkg2""#;
 
     #[test]
     fn load_github_token_from_env() {
-        let _guard = GITHUB_TOKEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = GITHUB_TOKEN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Temporarily set the env var and verify it is returned.
         unsafe { std::env::set_var("GITHUB_TOKEN", "tok_from_env") };
         let tok = load_github_token();
@@ -861,7 +863,9 @@ reuse "org/pkg2""#;
 
     #[test]
     fn load_github_token_empty_env_ignored() {
-        let _guard = GITHUB_TOKEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = GITHUB_TOKEN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe { std::env::set_var("GITHUB_TOKEN", "") };
         // With an empty env var and no credentials file (temp dir), should be None.
         // The function returns None or a file-based token; either way "" is not returned.
