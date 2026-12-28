@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::ast::{Decl, Program};
 use crate::graph::{self, compute_def_sig_hash, compute_fn_hash};
 use crate::interval::ContractObligation;
-use crate::verify::{self, FnEffects};
+use crate::verify;
 
 /// Per-function static witness record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +35,10 @@ pub struct FactsReport {
     pub schema_version: u32,
     pub ok: bool,
     pub file: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub functions: Vec<FunctionFact>,
 }
 
@@ -43,20 +47,54 @@ pub fn extract_facts(file: &str, program: &Program, strict: bool) -> FactsReport
     let verify_result = verify::verify_with_effects_strict(program, true, strict);
     let pg = graph::build_graph(program);
 
-    let mut fx_map = std::collections::HashMap::<String, &FnEffects>::new();
-    for fx in &verify_result.effects {
-        fx_map.insert(fx.name.clone(), fx);
+    // Map each function name to its declared side-effect sigils (e.g. `/fs`, `/http`, `/io`).
+    let mut declared_sigils = std::collections::HashMap::<String, Vec<String>>::new();
+    for decl in &program.declarations {
+        if let Decl::Function {
+            name,
+            effect_sigils,
+            ..
+        } = decl
+        {
+            let sigils: Vec<String> = effect_sigils.iter().map(|s| s.to_string()).collect();
+            declared_sigils.insert(name.clone(), sigils);
+        }
     }
 
+    // Compute transitive side-effect sigils for each function over the call graph.
     let mut functions = Vec::new();
     for decl in &program.declarations {
         if let Decl::Function { name, .. } = decl {
             let fn_hash = compute_fn_hash(decl);
             let def_sig_hash = compute_def_sig_hash(decl);
-            let (effects_inferred, effects_declared) = fx_map
-                .get(name)
-                .map(|fx| (fx.inferred.clone(), fx.declared.clone()))
-                .unwrap_or_default();
+            let direct = declared_sigils.get(name).cloned().unwrap_or_default();
+            let effects_declared = if direct.is_empty() {
+                None
+            } else {
+                Some(direct.clone())
+            };
+
+            let mut inferred = std::collections::BTreeSet::<String>::new();
+            let mut visited = std::collections::HashSet::<String>::new();
+            let mut stack = vec![name.clone()];
+            while let Some(curr) = stack.pop() {
+                if !visited.insert(curr.clone()) {
+                    continue;
+                }
+                if let Some(sigils) = declared_sigils.get(&curr) {
+                    for s in sigils {
+                        inferred.insert(s.clone());
+                    }
+                }
+                if let Some(node) = pg.functions.get(&curr) {
+                    for callee in &node.calls {
+                        if !visited.contains(callee) {
+                            stack.push(callee.clone());
+                        }
+                    }
+                }
+            }
+            let effects_inferred: Vec<String> = inferred.into_iter().collect();
             let (calls, called_by) = pg
                 .functions
                 .get(name)
@@ -87,10 +125,20 @@ pub fn extract_facts(file: &str, program: &Program, strict: bool) -> FactsReport
         }
     }
 
+    let errors: Vec<String> = verify_result.errors.iter().map(|e| e.to_string()).collect();
+    let warnings: Vec<String> = verify_result
+        .warnings
+        .iter()
+        .map(|w| w.to_string())
+        .collect();
+    let ok = errors.is_empty() && (!strict || warnings.is_empty());
+
     FactsReport {
         schema_version: 1,
-        ok: verify_result.errors.is_empty(),
+        ok,
         file: file.to_string(),
+        errors,
+        warnings,
         functions,
     }
 }

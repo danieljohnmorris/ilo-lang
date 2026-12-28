@@ -832,9 +832,15 @@ fn graph_cmd(args: &[String]) -> i32 {
 
     // Emit a graph payload with `schemaVersion: 1` injected at the top level.
     // Graph queries serialise to JSON objects with disjoint key sets from
+    let compact_flag = args.iter().any(|a| a == "--compact");
+    let no_compact_flag = args.iter().any(|a| a == "--no-compact");
     // `schemaVersion`, so flattening is strictly additive: old consumers that
     // ignore the new field keep working, new consumers can route on it.
-    fn emit_with_schema_version<T: serde::Serialize>(payload: &T) -> i32 {
+    fn emit_with_schema_version<T: serde::Serialize>(
+        payload: &T,
+        compact_flag: bool,
+        no_compact_flag: bool,
+    ) -> i32 {
         let mut v = match serde_json::to_value(payload) {
             Ok(v) => v,
             Err(e) => {
@@ -848,7 +854,7 @@ fn graph_cmd(args: &[String]) -> i32 {
                 serde_json::Value::Number(1.into()),
             );
         }
-        let compact = ilo::output_mode::resolve_compact_json(false, false);
+        let compact = ilo::output_mode::resolve_compact_json(compact_flag, no_compact_flag);
         println!("{}", ilo::output_mode::format_json(&v, compact));
         0
     }
@@ -856,7 +862,7 @@ fn graph_cmd(args: &[String]) -> i32 {
     if let Some(ref name) = fn_name {
         if reverse {
             match graph::query_reverse(&program, &pg, name) {
-                Some(r) => emit_with_schema_version(&r),
+                Some(r) => emit_with_schema_version(&r, compact_flag, no_compact_flag),
                 None => {
                     eprintln!("function '{}' not found", name);
                     1
@@ -864,7 +870,7 @@ fn graph_cmd(args: &[String]) -> i32 {
             }
         } else if let Some(b) = budget {
             match graph::query_budget(&program, &pg, name, b) {
-                Some(q) => emit_with_schema_version(&q),
+                Some(q) => emit_with_schema_version(&q, compact_flag, no_compact_flag),
                 None => {
                     eprintln!("function '{}' not found", name);
                     1
@@ -872,7 +878,7 @@ fn graph_cmd(args: &[String]) -> i32 {
             }
         } else if subgraph {
             match graph::query_subgraph(&program, &pg, name) {
-                Some(q) => emit_with_schema_version(&q),
+                Some(q) => emit_with_schema_version(&q, compact_flag, no_compact_flag),
                 None => {
                     eprintln!("function '{}' not found", name);
                     1
@@ -880,7 +886,7 @@ fn graph_cmd(args: &[String]) -> i32 {
             }
         } else {
             match graph::query_fn(&program, &pg, name) {
-                Some(q) => emit_with_schema_version(&q),
+                Some(q) => emit_with_schema_version(&q, compact_flag, no_compact_flag),
                 None => {
                     eprintln!("function '{}' not found", name);
                     1
@@ -889,7 +895,7 @@ fn graph_cmd(args: &[String]) -> i32 {
         }
     } else {
         // Full graph output.
-        emit_with_schema_version(&pg)
+        emit_with_schema_version(&pg, compact_flag, no_compact_flag)
     }
 }
 
@@ -5903,31 +5909,47 @@ fn facts_cmd(fa: cli::args::FactsArgs, as_json: bool, compact: bool) -> i32 {
             return 1;
         }
     };
-    let tokens = match lexer::lex(&source) {
-        Ok(t) => t,
-        Err(e) => {
-            if as_json {
-                let p = serde_json::json!({"schemaVersion": 1, "ok": false, "error": format!("lex error: {e}")});
-                println!("{}", ilo::output_mode::format_json(&p, compact));
-            } else {
-                eprintln!("error: lex error: {e}");
+    let (mut program, parse_errors) = if fa.source.ends_with(".iloc") {
+        match ilo::clear::parse_clear(&source) {
+            Ok(p) => (p, Vec::new()),
+            Err(msg) => {
+                if as_json {
+                    let p =
+                        serde_json::json!({"schemaVersion": 1, "ok": false, "parse_errors": [msg]});
+                    println!("{}", ilo::output_mode::format_json(&p, compact));
+                } else {
+                    eprintln!("parse error: {msg}");
+                }
+                return 1;
             }
-            return 1;
         }
+    } else {
+        let tokens = match lexer::lex(&source) {
+            Ok(t) => t,
+            Err(e) => {
+                if as_json {
+                    let p = serde_json::json!({"schemaVersion": 1, "ok": false, "error": format!("lex error: {e}")});
+                    println!("{}", ilo::output_mode::format_json(&p, compact));
+                } else {
+                    eprintln!("error: lex error: {e}");
+                }
+                return 1;
+            }
+        };
+        let spans: Vec<(lexer::Token, ast::Span)> = tokens
+            .into_iter()
+            .map(|(t, r)| {
+                (
+                    t,
+                    ast::Span {
+                        start: r.start,
+                        end: r.end,
+                    },
+                )
+            })
+            .collect();
+        parser::parse(spans)
     };
-    let spans: Vec<(lexer::Token, ast::Span)> = tokens
-        .into_iter()
-        .map(|(t, r)| {
-            (
-                t,
-                ast::Span {
-                    start: r.start,
-                    end: r.end,
-                },
-            )
-        })
-        .collect();
-    let (mut program, parse_errors) = parser::parse(spans);
     if !parse_errors.is_empty() {
         if as_json {
             let msgs: Vec<String> = parse_errors.iter().map(|e| format!("{e:?}")).collect();
@@ -5943,6 +5965,41 @@ fn facts_cmd(fa: cli::args::FactsArgs, as_json: bool, compact: bool) -> i32 {
     ast::resolve_aliases(&mut program);
     ast::desugar_dot_var_index(&mut program);
     program.source = Some(source);
+
+    // Resolve imports relative to the file's parent directory.
+    {
+        let base_dir: Option<std::path::PathBuf> = std::path::Path::new(&fa.source)
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let mut import_diagnostics: Vec<Diagnostic> = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        if let Ok(canonical_file) = std::path::Path::new(&fa.source).canonicalize() {
+            visited.insert(canonical_file);
+        }
+        program.declarations = resolve_imports(
+            program.declarations,
+            base_dir.as_deref(),
+            &mut visited,
+            &mut import_diagnostics,
+            BuildTarget::default(),
+        );
+        if !import_diagnostics.is_empty() {
+            if as_json {
+                let msgs: Vec<String> = import_diagnostics
+                    .iter()
+                    .map(|d| d.message.clone())
+                    .collect();
+                let p = serde_json::json!({"schemaVersion": 1, "ok": false, "errors": msgs});
+                println!("{}", ilo::output_mode::format_json(&p, compact));
+            } else {
+                for d in &import_diagnostics {
+                    eprintln!("import error: {}", d.message);
+                }
+            }
+            return 1;
+        }
+    }
 
     let report = ilo::facts::extract_facts(&fa.source, &program, fa.strict);
     if as_json {

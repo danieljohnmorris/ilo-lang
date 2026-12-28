@@ -86,6 +86,9 @@ fn ilo_prove_compact_flag_emits_single_line_json() {
 
 #[test]
 fn ilo_prove_no_check_vacuous_skips_vacuity_gate() {
+    if !ilo::smt::z3_available() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vac.@");
     std::fs::write(&path, "bad x:I64>I64 req & (>x 0) (<x 0) ens >ret 100;x\n").unwrap();
@@ -95,7 +98,7 @@ fn ilo_prove_no_check_vacuous_skips_vacuity_gate() {
             "prove",
             path.to_str().unwrap(),
             "--solver",
-            "none",
+            "z3",
             "--no-check-vacuous",
             "--json",
         ])
