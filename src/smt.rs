@@ -588,12 +588,14 @@ impl<'a> FnSmtBuilder<'a> {
                             })
                         }
                         BinOp::Divide => {
-                            if !is_numeric_literal(right) {
-                                self.uses_nonlinear_int = true;
-                            }
+                            // `ilo` division is always IEEE-754 f64 division (e.g. `/ 7 2 == 3.5`).
+                            self.uses_fp = true;
                             Some(SmtVal {
-                                expr: format!("(div {} {})", l.expr, r.expr),
-                                sort: SmtSort::Int,
+                                expr: format!(
+                                    "(fp.div RNE ((_ to_fp 11 53) RNE {}) ((_ to_fp 11 53) RNE {}))",
+                                    l.expr, r.expr
+                                ),
+                                sort: SmtSort::Float64,
                             })
                         }
                         BinOp::Equals => Some(SmtVal {
@@ -879,8 +881,7 @@ impl<'a> FnSmtBuilder<'a> {
 
             match &spanned.node {
                 Stmt::Let { name, value } => {
-                    if let Some(val) =
-                        self.translate_expr(value, Some(&path_cond), stmt_line, ret_hint)
+                    if let Some(val) = self.translate_expr(value, Some(&path_cond), stmt_line, None)
                     {
                         let sym = self.fresh_const(&smt_ident(name), val.sort);
                         self.assumptions
