@@ -4239,6 +4239,7 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
             &f.source,
             f.write && !f.dry_run && !f.plan,
             cli.global.output_mode(),
+            ilo::output_mode::resolve_compact_json(cli.global.compact, cli.global.no_compact),
         ),
         Some(cli::Cmd::Mcp) => mcp_cmd(),
         Some(cli::Cmd::Receipt(r)) => match r.cmd {
@@ -5028,7 +5029,7 @@ fn run_check_internal_opts(source_arg: &str, strict: bool) -> (Vec<Diagnostic>, 
 }
 
 /// Apply structured fix_plan edits from diagnostics to source files.
-fn fix_cmd(source_arg: &str, write: bool, mode: OutputMode) -> i32 {
+fn fix_cmd(source_arg: &str, write: bool, mode: OutputMode, compact: bool) -> i32 {
     if !std::path::Path::new(source_arg).is_file() {
         eprintln!(
             "Error: {} is not a file. ilo fix requires a file path.",
@@ -5045,10 +5046,13 @@ fn fix_cmd(source_arg: &str, write: bool, mode: OutputMode) -> i32 {
 
     if fixable.is_empty() {
         if mode == OutputMode::Json {
-            println!(
-                "{{\"schemaVersion\":1,\"fixesApplied\":0,\"remaining\":{},\"write\":false}}",
-                diags.len()
-            );
+            let payload = serde_json::json!({
+                "schemaVersion": 1,
+                "fixesApplied": 0,
+                "remaining": diags.len(),
+                "write": false,
+            });
+            println!("{}", ilo::output_mode::format_json(&payload, compact));
         } else {
             eprintln!("No fixable diagnostics found.");
             if !diags.is_empty() {
@@ -5167,10 +5171,13 @@ fn fix_cmd(source_arg: &str, write: bool, mode: OutputMode) -> i32 {
         .count();
 
     if mode == OutputMode::Json {
-        println!(
-            "{{\"schemaVersion\":1,\"fixesApplied\":{},\"remaining\":{},\"write\":{}}}",
-            fixes_applied, remaining, write
-        );
+        let payload = serde_json::json!({
+            "schemaVersion": 1,
+            "fixesApplied": fixes_applied,
+            "remaining": remaining,
+            "write": write,
+        });
+        println!("{}", ilo::output_mode::format_json(&payload, compact));
     } else {
         let action = if write { "Applied" } else { "Would apply" };
         eprintln!("{} {} fix(es).", action, fixes_applied);
