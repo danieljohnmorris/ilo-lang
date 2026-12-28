@@ -1,14 +1,16 @@
 //! Tier 3 opt-in SMT-LIB2 verification-condition generator and Z3 hybrid prover.
 //!
-//! Translates `ilo` functions (`req`, `ens`, `let`, `if`/guard path conditions,
-//! arithmetic, comparisons, boolean ops, `abs`/`min`/`max`/`clamp`/`len`, and
-//! callee `ens` summaries) into real SMT-LIB2 (`QF_LRA` / `QF_NRA`) verification
-//! conditions.
-//!
-//! Used by `ilo prove <file> [--smt2] [--solver auto|none|z3] [--timeout-ms N]`
-//! and the `ilo_prove` MCP tool.
+//! Soundness model:
+//! - `Type::Number` (`n`, IEEE-754 `f64`) is translated to SMT-LIB2 `Float64` (`QF_FP`)
+//!   so floating-point rounding/NaN/infinity are modeled faithfully.
+//! - `Type::I64`, `Type::U64`, `Type::U32` are translated to exact `Int` (`QF_LIA`/`QF_NIA`)
+//!   with exact range constraints (no silent f64 rounding).
+//! - `Type::Bool` is translated to `Bool`.
+//! - Functions containing unsupported control flow (loops, `match`, destructuring,
+//!   reassignment inside unmodeled blocks) fail closed to `"runtime-checked"` rather
+//!   than proving against stale variable bindings.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -17,6 +19,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::{BinOp, Decl, Expr, Literal, Param, Program, Spanned, Stmt, Type, UnaryOp};
 use crate::interval::{ContractObligation, format_contract_expr};
+
+/// Maximum number of sequential Z3 solver invocations per `prove_program` call.
+const MAX_Z3_OBLIGATIONS: usize = 32;
+
+/// Hard wall-clock cap for all Z3 calls combined in a single `prove_program` invocation.
+const MAX_TOTAL_Z3_MS: u64 = 15_000;
+
+/// Maximum recursive depth when inlining callee contract summaries.
+const MAX_CONTRACT_CALL_DEPTH: usize = 4;
 
 /// External SMT solver selection mode for `ilo prove`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,6 +60,30 @@ impl SolverMode {
             Self::Z3 => "z3",
         }
     }
+}
+
+/// SMT-LIB2 sort tracked for every translated expression and binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SmtSort {
+    Float64,
+    Int,
+    Bool,
+}
+
+impl SmtSort {
+    fn as_smt(self) -> &'static str {
+        match self {
+            SmtSort::Float64 => "Float64",
+            SmtSort::Int => "Int",
+            SmtSort::Bool => "Bool",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SmtVal {
+    expr: String,
+    sort: SmtSort,
 }
 
 /// Enriched obligation record returned by `ilo prove` and `ilo_prove` MCP.
@@ -90,20 +125,31 @@ pub enum SmtOutcome {
     Unknown(String),
 }
 
-/// A generated SMT-LIB2 verification condition for a single obligation.
+/// A generated SMT-LIB2 verification condition for a single obligation site.
 #[derive(Debug, Clone)]
 pub struct VerificationCondition {
     pub function: String,
     pub kind: String,
     pub target: Option<String>,
     pub expr: String,
-    pub smt2: String,
+    pub line: usize,
+    /// Complete standalone SMT-LIB2 script (without trailing `(exit)` so multiple VCs
+    /// can be concatenated with `(reset)` and a single final `(exit)`).
+    pub smt2_body: String,
     pub param_map: Vec<(String, String)>, // (smt_name, original_ilo_name)
+}
+
+impl VerificationCondition {
+    /// Full standalone SMT-LIB2 script suitable for piping a single VC to `z3 -in`.
+    pub fn standalone_script(&self) -> String {
+        format!("{}\n(exit)", self.smt2_body)
+    }
 }
 
 #[derive(Clone)]
 struct FnSigInfo<'a> {
     params: &'a [Param],
+    return_type: &'a Type,
     precondition: Option<&'a Expr>,
     postcondition: Option<&'a Expr>,
 }
@@ -117,6 +163,14 @@ pub fn z3_available() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+fn line_for_offset(source: Option<&str>, byte_offset: usize) -> usize {
+    let Some(src) = source else {
+        return 1;
+    };
+    let clamped = byte_offset.min(src.len());
+    src[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
 }
 
 /// Sanitize an `ilo` identifier for SMT-LIB2.
@@ -133,29 +187,35 @@ fn smt_ident(name: &str) -> String {
     out
 }
 
-fn smt_sort(ty: &Type) -> Option<&'static str> {
+fn smt_sort_for_type(ty: &Type) -> Option<SmtSort> {
     match ty {
-        Type::Number | Type::U32 | Type::U64 | Type::I64 => Some("Real"),
-        Type::Bool => Some("Bool"),
+        Type::Number => Some(SmtSort::Float64),
+        Type::U32 | Type::U64 | Type::I64 => Some(SmtSort::Int),
+        Type::Bool => Some(SmtSort::Bool),
         _ => None,
     }
 }
 
-fn format_real(n: f64) -> Option<String> {
+fn format_fp64(n: f64) -> Option<String> {
     if !n.is_finite() {
         return None;
     }
-    if n < 0.0 {
-        let abs = -n;
-        if abs.fract() == 0.0 {
-            Some(format!("(- {:.1})", abs))
-        } else {
-            Some(format!("(- {})", abs))
-        }
-    } else if n.fract() == 0.0 {
-        Some(format!("{:.1}", n))
+    let bits = n.to_bits();
+    let sign = (bits >> 63) & 1;
+    let exp = (bits >> 52) & 0x7ff;
+    let sig = bits & 0x000f_ffff_ffff_ffff;
+    Some(format!("(fp #b{sign} #b{exp:011b} #x{sig:013x})"))
+}
+
+fn format_int_lit(n: f64) -> Option<String> {
+    if !n.is_finite() || n.fract() != 0.0 || n.abs() > 9_007_199_254_740_992.0 {
+        return None;
+    }
+    let i = n as i64;
+    if i < 0 {
+        Some(format!("(- {})", i.unsigned_abs()))
     } else {
-        Some(format!("{}", n))
+        Some(i.to_string())
     }
 }
 
@@ -170,16 +230,36 @@ fn is_numeric_literal(expr: &Expr) -> bool {
     }
 }
 
+/// Result of walking a statement block in the symbolic translator.
+struct WalkOutcome {
+    /// Early-return sites `(line, path_cond, return_value)`.
+    early_returns: Vec<(usize, String, SmtVal)>,
+    /// Fallthrough tail value if the block did not definitely return.
+    fallthrough_val: Option<(usize, SmtVal)>,
+    /// True only if every control-flow path through this block executes `Stmt::Return`
+    /// or a braceless early-return guard that unconditionally returns.
+    definitely_returns: bool,
+}
+
 /// Symbolic translation context for a single function.
 struct FnSmtBuilder<'a> {
     fn_name: String,
+    source: Option<&'a str>,
     fn_sigs: &'a HashMap<String, FnSigInfo<'a>>,
     declarations: Vec<String>,
     assumptions: Vec<String>,
     param_map: Vec<(String, String)>,
-    env: HashMap<String, String>,
+    env: HashMap<String, SmtVal>,
     fresh_counter: usize,
-    uses_nonlinear: bool,
+    uses_fp: bool,
+    uses_int: bool,
+    uses_nonlinear_int: bool,
+    /// Set to true if the function contains any unsupported statement (loops, match,
+    /// destructuring, etc.) so we fail closed instead of proving against stale state.
+    unsound: bool,
+    /// Active contract functions on the translation call stack (prevents infinite recursion).
+    active_contracts: HashSet<String>,
+    contract_depth: usize,
     call_vcs: Vec<VerificationCondition>,
 }
 
@@ -188,46 +268,93 @@ impl<'a> FnSmtBuilder<'a> {
         fn_name: &str,
         params: &[Param],
         precondition: Option<&Expr>,
+        source: Option<&'a str>,
         fn_sigs: &'a HashMap<String, FnSigInfo<'a>>,
     ) -> Self {
         let mut builder = Self {
             fn_name: fn_name.to_string(),
+            source,
             fn_sigs,
             declarations: Vec::new(),
             assumptions: Vec::new(),
             param_map: Vec::new(),
             env: HashMap::new(),
             fresh_counter: 0,
-            uses_nonlinear: false,
+            uses_fp: false,
+            uses_int: false,
+            uses_nonlinear_int: false,
+            unsound: false,
+            active_contracts: HashSet::new(),
+            contract_depth: 0,
             call_vcs: Vec::new(),
         };
 
         for p in params {
-            if let Some(sort) = smt_sort(&p.ty) {
+            if let Some(sort) = smt_sort_for_type(&p.ty) {
                 let sym = smt_ident(&p.name);
+                match sort {
+                    SmtSort::Float64 => builder.uses_fp = true,
+                    SmtSort::Int => builder.uses_int = true,
+                    SmtSort::Bool => {}
+                }
                 builder
                     .declarations
-                    .push(format!("(declare-const {} {})", sym, sort));
+                    .push(format!("(declare-const {} {})", sym, sort.as_smt()));
+                // Constrain integer subtypes to their declared domain.
+                match p.ty {
+                    Type::U32 => {
+                        builder
+                            .assumptions
+                            .push(format!("(assert (and (>= {sym} 0) (<= {sym} 4294967295)))"));
+                    }
+                    Type::U64 => {
+                        builder.assumptions.push(format!("(assert (>= {sym} 0))"));
+                    }
+                    _ => {}
+                }
                 builder.param_map.push((sym.clone(), p.name.clone()));
-                builder.env.insert(p.name.clone(), sym);
+                builder
+                    .env
+                    .insert(p.name.clone(), SmtVal { expr: sym, sort });
             }
         }
 
-        if let Some(req) = precondition
-            && let Some(req_smt) = builder.translate_expr(req, None)
-        {
-            builder.assumptions.push(format!("(assert {})", req_smt));
+        if let Some(req) = precondition {
+            builder.active_contracts.insert(fn_name.to_string());
+            if let Some(req_val) = builder.translate_expr(req, None, 1, None)
+                && req_val.sort == SmtSort::Bool
+            {
+                builder
+                    .assumptions
+                    .push(format!("(assert {})", req_val.expr));
+            }
+            builder.active_contracts.remove(fn_name);
         }
 
         builder
     }
 
-    fn fresh_const(&mut self, prefix: &str, sort: &str) -> String {
+    fn fresh_const(&mut self, prefix: &str, sort: SmtSort) -> SmtVal {
         self.fresh_counter += 1;
         let name = format!("__{}_{}", prefix, self.fresh_counter);
+        match sort {
+            SmtSort::Float64 => self.uses_fp = true,
+            SmtSort::Int => self.uses_int = true,
+            SmtSort::Bool => {}
+        }
         self.declarations
-            .push(format!("(declare-const {} {})", name, sort));
-        name
+            .push(format!("(declare-const {} {})", name, sort.as_smt()));
+        SmtVal { expr: name, sort }
+    }
+
+    fn select_logic(&self) -> &'static str {
+        match (self.uses_fp, self.uses_int, self.uses_nonlinear_int) {
+            (true, false, _) => "QF_FP",
+            (false, true, false) => "QF_LIA",
+            (false, true, true) => "QF_NIA",
+            (false, false, _) => "QF_LIA",
+            (true, true, _) => "ALL",
+        }
     }
 
     fn render_vc(
@@ -235,17 +362,14 @@ impl<'a> FnSmtBuilder<'a> {
         kind: &str,
         target: Option<String>,
         expr_text: String,
+        line: usize,
         goal_smt: &str,
     ) -> VerificationCondition {
-        let logic = if self.uses_nonlinear {
-            "QF_NRA"
-        } else {
-            "QF_LRA"
-        };
+        let logic = self.select_logic();
         let mut lines = Vec::new();
         lines.push(format!(
-            "; ilo prove VC: fn={} kind={} expr={}",
-            self.fn_name, kind, expr_text
+            "; ilo prove VC: fn={} kind={} line={} expr={}",
+            self.fn_name, kind, line, expr_text
         ));
         lines.push(format!("(set-logic {})", logic));
         for d in &self.declarations {
@@ -258,64 +382,267 @@ impl<'a> FnSmtBuilder<'a> {
         lines.push(format!("(assert (not {}))", goal_smt));
         lines.push("(check-sat)".to_string());
         lines.push("(get-model)".to_string());
-        lines.push("(exit)".to_string());
 
         VerificationCondition {
             function: self.fn_name.clone(),
             kind: kind.to_string(),
             target,
             expr: expr_text,
-            smt2: lines.join("\n"),
+            line,
+            smt2_body: lines.join("\n"),
             param_map: self.param_map.clone(),
         }
     }
 
+    fn coerce_literal_for_sort(&mut self, expr: &Expr, target_sort: SmtSort) -> Option<SmtVal> {
+        if let Expr::Literal(Literal::Number(n)) = expr {
+            return match target_sort {
+                SmtSort::Float64 => {
+                    self.uses_fp = true;
+                    Some(SmtVal {
+                        expr: format_fp64(*n)?,
+                        sort: SmtSort::Float64,
+                    })
+                }
+                SmtSort::Int => {
+                    self.uses_int = true;
+                    Some(SmtVal {
+                        expr: format_int_lit(*n)?,
+                        sort: SmtSort::Int,
+                    })
+                }
+                SmtSort::Bool => None,
+            };
+        }
+        if let Expr::UnaryOp {
+            op: UnaryOp::Negate,
+            operand,
+        } = expr
+            && let Expr::Literal(Literal::Number(n)) = operand.as_ref()
+        {
+            return self.coerce_literal_for_sort(&Expr::Literal(Literal::Number(-*n)), target_sort);
+        }
+        None
+    }
+
     /// Translate an expression in the current symbolic environment.
-    /// If `path_cond` is `Some`, call-site `req` obligations encountered in the
-    /// expression are recorded as VCs under `path_cond`.
-    fn translate_expr(&mut self, expr: &Expr, path_cond: Option<&str>) -> Option<String> {
+    /// `expected_num_sort` hints whether a bare numeric literal should be `Int` or `Float64`.
+    fn translate_expr(
+        &mut self,
+        expr: &Expr,
+        path_cond: Option<&str>,
+        line: usize,
+        expected_num_sort: Option<SmtSort>,
+    ) -> Option<SmtVal> {
         match expr {
-            Expr::Literal(Literal::Number(n)) => format_real(*n),
-            Expr::Literal(Literal::Bool(b)) => Some(if *b { "true" } else { "false" }.to_string()),
+            Expr::Literal(Literal::Number(n)) => {
+                let sort = expected_num_sort.unwrap_or(SmtSort::Float64);
+                match sort {
+                    SmtSort::Float64 => {
+                        self.uses_fp = true;
+                        Some(SmtVal {
+                            expr: format_fp64(*n)?,
+                            sort: SmtSort::Float64,
+                        })
+                    }
+                    SmtSort::Int => {
+                        self.uses_int = true;
+                        Some(SmtVal {
+                            expr: format_int_lit(*n)?,
+                            sort: SmtSort::Int,
+                        })
+                    }
+                    SmtSort::Bool => None,
+                }
+            }
+            Expr::Literal(Literal::Bool(b)) => Some(SmtVal {
+                expr: if *b { "true" } else { "false" }.to_string(),
+                sort: SmtSort::Bool,
+            }),
             Expr::Literal(Literal::Text(_)) | Expr::Literal(Literal::Nil) => None,
 
             Expr::Ref(name) => self.env.get(name).cloned(),
 
-            Expr::UnaryOp { op, operand } => {
-                let inner = self.translate_expr(operand, path_cond)?;
-                match op {
-                    UnaryOp::Negate => Some(format!("(- {})", inner)),
-                    UnaryOp::Not => Some(format!("(not {})", inner)),
+            Expr::UnaryOp { op, operand } => match op {
+                UnaryOp::Not => {
+                    let inner = self.translate_expr(operand, path_cond, line, None)?;
+                    if inner.sort != SmtSort::Bool {
+                        return None;
+                    }
+                    Some(SmtVal {
+                        expr: format!("(not {})", inner.expr),
+                        sort: SmtSort::Bool,
+                    })
                 }
-            }
+                UnaryOp::Negate => {
+                    let inner = self.translate_expr(operand, path_cond, line, expected_num_sort)?;
+                    match inner.sort {
+                        SmtSort::Float64 => Some(SmtVal {
+                            expr: format!("(fp.neg {})", inner.expr),
+                            sort: SmtSort::Float64,
+                        }),
+                        SmtSort::Int => Some(SmtVal {
+                            expr: format!("(- {})", inner.expr),
+                            sort: SmtSort::Int,
+                        }),
+                        SmtSort::Bool => None,
+                    }
+                }
+            },
 
             Expr::BinOp { op, left, right } => {
-                let l = self.translate_expr(left, path_cond)?;
-                let r = self.translate_expr(right, path_cond)?;
                 match op {
-                    BinOp::Add => Some(format!("(+ {} {})", l, r)),
-                    BinOp::Subtract => Some(format!("(- {} {})", l, r)),
-                    BinOp::Multiply => {
-                        if !is_numeric_literal(left) && !is_numeric_literal(right) {
-                            self.uses_nonlinear = true;
+                    BinOp::And | BinOp::Or => {
+                        let l = self.translate_expr(left, path_cond, line, None)?;
+                        let r = self.translate_expr(right, path_cond, line, None)?;
+                        if l.sort != SmtSort::Bool || r.sort != SmtSort::Bool {
+                            return None;
                         }
-                        Some(format!("(* {} {})", l, r))
+                        let sym = if matches!(op, BinOp::And) {
+                            "and"
+                        } else {
+                            "or"
+                        };
+                        return Some(SmtVal {
+                            expr: format!("({sym} {} {})", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        });
                     }
-                    BinOp::Divide => {
-                        if !is_numeric_literal(right) {
-                            self.uses_nonlinear = true;
+                    BinOp::Append => return None,
+                    _ => {}
+                }
+
+                // Resolve operand sorts, coercing bare numeric literals to match the non-literal side.
+                let (l, r) = if is_numeric_literal(left) && !is_numeric_literal(right) {
+                    let rv = self.translate_expr(right, path_cond, line, expected_num_sort)?;
+                    let lv = self
+                        .coerce_literal_for_sort(left, rv.sort)
+                        .or_else(|| self.translate_expr(left, path_cond, line, Some(rv.sort)))?;
+                    (lv, rv)
+                } else if !is_numeric_literal(left) && is_numeric_literal(right) {
+                    let lv = self.translate_expr(left, path_cond, line, expected_num_sort)?;
+                    let rv = self
+                        .coerce_literal_for_sort(right, lv.sort)
+                        .or_else(|| self.translate_expr(right, path_cond, line, Some(lv.sort)))?;
+                    (lv, rv)
+                } else {
+                    let lv = self.translate_expr(left, path_cond, line, expected_num_sort)?;
+                    let rv = self.translate_expr(right, path_cond, line, Some(lv.sort))?;
+                    (lv, rv)
+                };
+
+                if l.sort != r.sort {
+                    return None;
+                }
+
+                match l.sort {
+                    SmtSort::Bool => match op {
+                        BinOp::Equals => Some(SmtVal {
+                            expr: format!("(= {} {})", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        BinOp::NotEquals => Some(SmtVal {
+                            expr: format!("(not (= {} {}))", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        _ => None,
+                    },
+                    SmtSort::Int => match op {
+                        BinOp::Add => Some(SmtVal {
+                            expr: format!("(+ {} {})", l.expr, r.expr),
+                            sort: SmtSort::Int,
+                        }),
+                        BinOp::Subtract => Some(SmtVal {
+                            expr: format!("(- {} {})", l.expr, r.expr),
+                            sort: SmtSort::Int,
+                        }),
+                        BinOp::Multiply => {
+                            if !is_numeric_literal(left) && !is_numeric_literal(right) {
+                                self.uses_nonlinear_int = true;
+                            }
+                            Some(SmtVal {
+                                expr: format!("(* {} {})", l.expr, r.expr),
+                                sort: SmtSort::Int,
+                            })
                         }
-                        Some(format!("(/ {} {})", l, r))
-                    }
-                    BinOp::Equals => Some(format!("(= {} {})", l, r)),
-                    BinOp::NotEquals => Some(format!("(not (= {} {}))", l, r)),
-                    BinOp::GreaterThan => Some(format!("(> {} {})", l, r)),
-                    BinOp::LessThan => Some(format!("(< {} {})", l, r)),
-                    BinOp::GreaterOrEqual => Some(format!("(>= {} {})", l, r)),
-                    BinOp::LessOrEqual => Some(format!("(<= {} {})", l, r)),
-                    BinOp::And => Some(format!("(and {} {})", l, r)),
-                    BinOp::Or => Some(format!("(or {} {})", l, r)),
-                    BinOp::Append => None,
+                        BinOp::Divide => {
+                            if !is_numeric_literal(right) {
+                                self.uses_nonlinear_int = true;
+                            }
+                            Some(SmtVal {
+                                expr: format!("(div {} {})", l.expr, r.expr),
+                                sort: SmtSort::Int,
+                            })
+                        }
+                        BinOp::Equals => Some(SmtVal {
+                            expr: format!("(= {} {})", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        BinOp::NotEquals => Some(SmtVal {
+                            expr: format!("(not (= {} {}))", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        BinOp::GreaterThan => Some(SmtVal {
+                            expr: format!("(> {} {})", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        BinOp::LessThan => Some(SmtVal {
+                            expr: format!("(< {} {})", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        BinOp::GreaterOrEqual => Some(SmtVal {
+                            expr: format!("(>= {} {})", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        BinOp::LessOrEqual => Some(SmtVal {
+                            expr: format!("(<= {} {})", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        _ => None,
+                    },
+                    SmtSort::Float64 => match op {
+                        BinOp::Add => Some(SmtVal {
+                            expr: format!("(fp.add RNE {} {})", l.expr, r.expr),
+                            sort: SmtSort::Float64,
+                        }),
+                        BinOp::Subtract => Some(SmtVal {
+                            expr: format!("(fp.sub RNE {} {})", l.expr, r.expr),
+                            sort: SmtSort::Float64,
+                        }),
+                        BinOp::Multiply => Some(SmtVal {
+                            expr: format!("(fp.mul RNE {} {})", l.expr, r.expr),
+                            sort: SmtSort::Float64,
+                        }),
+                        BinOp::Divide => Some(SmtVal {
+                            expr: format!("(fp.div RNE {} {})", l.expr, r.expr),
+                            sort: SmtSort::Float64,
+                        }),
+                        BinOp::Equals => Some(SmtVal {
+                            expr: format!("(fp.eq {} {})", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        BinOp::NotEquals => Some(SmtVal {
+                            expr: format!("(not (fp.eq {} {}))", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        BinOp::GreaterThan => Some(SmtVal {
+                            expr: format!("(fp.gt {} {})", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        BinOp::LessThan => Some(SmtVal {
+                            expr: format!("(fp.lt {} {})", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        BinOp::GreaterOrEqual => Some(SmtVal {
+                            expr: format!("(fp.geq {} {})", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        BinOp::LessOrEqual => Some(SmtVal {
+                            expr: format!("(fp.leq {} {})", l.expr, r.expr),
+                            sort: SmtSort::Bool,
+                        }),
+                        _ => None,
+                    },
                 }
             }
 
@@ -324,145 +651,237 @@ impl<'a> FnSmtBuilder<'a> {
                 then_expr,
                 else_expr,
             } => {
-                let c = self.translate_expr(condition, path_cond)?;
-                let then_pc = combine_and(path_cond, &c);
-                let else_pc = combine_and(path_cond, &format!("(not {})", c));
-                let t = self.translate_expr(then_expr, Some(&then_pc))?;
-                let e = self.translate_expr(else_expr, Some(&else_pc))?;
-                Some(format!("(ite {} {} {})", c, t, e))
+                let c = self.translate_expr(condition, path_cond, line, None)?;
+                if c.sort != SmtSort::Bool {
+                    return None;
+                }
+                let then_pc = combine_and(path_cond, &c.expr);
+                let else_pc = combine_and(path_cond, &format!("(not {})", c.expr));
+                let t = self.translate_expr(then_expr, Some(&then_pc), line, expected_num_sort)?;
+                let e = self.translate_expr(else_expr, Some(&else_pc), line, Some(t.sort))?;
+                if t.sort != e.sort {
+                    return None;
+                }
+                Some(SmtVal {
+                    expr: format!("(ite {} {} {})", c.expr, t.expr, e.expr),
+                    sort: t.sort,
+                })
             }
 
             Expr::Call { function, args, .. } => {
-                // Builtin pure numeric summaries
                 match function.as_str() {
                     "abs" if args.len() == 1 => {
-                        let x = self.translate_expr(&args[0], path_cond)?;
-                        return Some(format!("(ite (< {} 0.0) (- {}) {})", x, x, x));
+                        let x =
+                            self.translate_expr(&args[0], path_cond, line, expected_num_sort)?;
+                        return match x.sort {
+                            SmtSort::Float64 => Some(SmtVal {
+                                expr: format!("(fp.abs {})", x.expr),
+                                sort: SmtSort::Float64,
+                            }),
+                            SmtSort::Int => Some(SmtVal {
+                                expr: format!("(ite (< {} 0) (- {}) {})", x.expr, x.expr, x.expr),
+                                sort: SmtSort::Int,
+                            }),
+                            SmtSort::Bool => None,
+                        };
                     }
                     "min" if args.len() == 2 => {
-                        let a = self.translate_expr(&args[0], path_cond)?;
-                        let b = self.translate_expr(&args[1], path_cond)?;
-                        return Some(format!("(ite (<= {} {}) {} {})", a, b, a, b));
+                        let a =
+                            self.translate_expr(&args[0], path_cond, line, expected_num_sort)?;
+                        let b = self.translate_expr(&args[1], path_cond, line, Some(a.sort))?;
+                        if a.sort != b.sort {
+                            return None;
+                        }
+                        return match a.sort {
+                            SmtSort::Float64 => Some(SmtVal {
+                                expr: format!("(fp.min {} {})", a.expr, b.expr),
+                                sort: SmtSort::Float64,
+                            }),
+                            SmtSort::Int => Some(SmtVal {
+                                expr: format!(
+                                    "(ite (<= {} {}) {} {})",
+                                    a.expr, b.expr, a.expr, b.expr
+                                ),
+                                sort: SmtSort::Int,
+                            }),
+                            SmtSort::Bool => None,
+                        };
                     }
                     "max" if args.len() == 2 => {
-                        let a = self.translate_expr(&args[0], path_cond)?;
-                        let b = self.translate_expr(&args[1], path_cond)?;
-                        return Some(format!("(ite (>= {} {}) {} {})", a, b, a, b));
-                    }
-                    "clamp" if args.len() == 3 => {
-                        let x = self.translate_expr(&args[0], path_cond)?;
-                        let lo = self.translate_expr(&args[1], path_cond)?;
-                        let hi = self.translate_expr(&args[2], path_cond)?;
-                        return Some(format!(
-                            "(ite (< {} {}) {} (ite (> {} {}) {} {}))",
-                            x, lo, lo, x, hi, hi, x
-                        ));
+                        let a =
+                            self.translate_expr(&args[0], path_cond, line, expected_num_sort)?;
+                        let b = self.translate_expr(&args[1], path_cond, line, Some(a.sort))?;
+                        if a.sort != b.sort {
+                            return None;
+                        }
+                        return match a.sort {
+                            SmtSort::Float64 => Some(SmtVal {
+                                expr: format!("(fp.max {} {})", a.expr, b.expr),
+                                sort: SmtSort::Float64,
+                            }),
+                            SmtSort::Int => Some(SmtVal {
+                                expr: format!(
+                                    "(ite (>= {} {}) {} {})",
+                                    a.expr, b.expr, a.expr, b.expr
+                                ),
+                                sort: SmtSort::Int,
+                            }),
+                            SmtSort::Bool => None,
+                        };
                     }
                     "len" if args.len() == 1 => {
-                        let sym = self.fresh_const("len", "Real");
-                        self.assumptions.push(format!("(assert (>= {} 0.0))", sym));
+                        let sort = expected_num_sort.unwrap_or(SmtSort::Float64);
+                        let sym = self.fresh_const("len", sort);
+                        match sort {
+                            SmtSort::Float64 => {
+                                let zero = format_fp64(0.0)?;
+                                self.assumptions
+                                    .push(format!("(assert (fp.geq {} {}))", sym.expr, zero));
+                            }
+                            SmtSort::Int => {
+                                self.assumptions
+                                    .push(format!("(assert (>= {} 0))", sym.expr));
+                            }
+                            SmtSort::Bool => return None,
+                        }
                         return Some(sym);
                     }
                     _ => {}
                 }
 
-                // User-defined callee: translate args, emit call-site `req` VC, and
-                // assume callee `ens` summary on a fresh result symbol.
-                let mut smt_args = Vec::with_capacity(args.len());
-                for a in args {
-                    smt_args.push(self.translate_expr(a, path_cond)?);
+                // Prevent infinite recursion when translating recursive contracts.
+                if self.active_contracts.contains(function)
+                    || self.contract_depth >= MAX_CONTRACT_CALL_DEPTH
+                {
+                    return None;
                 }
 
-                if let Some(sig) = self.fn_sigs.get(function) {
-                    let mut callee_env = HashMap::new();
-                    for (param, arg_smt) in sig.params.iter().zip(smt_args.iter()) {
-                        callee_env.insert(param.name.clone(), arg_smt.clone());
-                    }
+                let sig = self.fn_sigs.get(function)?.clone();
+                let mut smt_args = Vec::with_capacity(args.len());
+                for (arg_expr, param) in args.iter().zip(sig.params.iter()) {
+                    let hint = smt_sort_for_type(&param.ty);
+                    smt_args.push(self.translate_expr(arg_expr, path_cond, line, hint)?);
+                }
 
-                    // Emit call-site `req` VC if callee has a precondition.
-                    if let Some(req) = sig.precondition
-                        && let Some(req_smt) = self.translate_expr_with_env(req, &callee_env)
+                let mut callee_env = HashMap::new();
+                for (param, arg_val) in sig.params.iter().zip(smt_args.iter()) {
+                    callee_env.insert(param.name.clone(), arg_val.clone());
+                }
+
+                // Emit call-site `req` VC if callee has a precondition and we are in body context.
+                if let Some(pc_opt) = path_cond
+                    && let Some(req) = sig.precondition
+                {
+                    self.active_contracts.insert(function.clone());
+                    self.contract_depth += 1;
+                    let req_res = self.translate_expr_with_env(req, &callee_env, line);
+                    self.contract_depth -= 1;
+                    self.active_contracts.remove(function);
+
+                    if let Some(req_val) = req_res
+                        && req_val.sort == SmtSort::Bool
                     {
-                        let goal = match path_cond {
-                            Some(pc) if pc != "true" => format!("(=> {} {})", pc, req_smt),
-                            _ => req_smt,
+                        let goal = if pc_opt != "true" {
+                            format!("(=> {} {})", pc_opt, req_val.expr)
+                        } else {
+                            req_val.expr
                         };
                         let vc = self.render_vc(
                             "req",
                             Some(function.clone()),
                             format_contract_expr(req),
+                            line,
                             &goal,
                         );
                         self.call_vcs.push(vc);
                     }
-
-                    let res_sym = self.fresh_const("call", "Real");
-                    if let Some(ens) = sig.postcondition {
-                        callee_env.insert("ret".to_string(), res_sym.clone());
-                        callee_env.insert("result".to_string(), res_sym.clone());
-                        if let Some(ens_smt) = self.translate_expr_with_env(ens, &callee_env) {
-                            let assumption = match path_cond {
-                                Some(pc) if pc != "true" => {
-                                    format!("(assert (=> {} {}))", pc, ens_smt)
-                                }
-                                _ => format!("(assert {})", ens_smt),
-                            };
-                            self.assumptions.push(assumption);
-                        }
-                    }
-                    return Some(res_sym);
                 }
 
-                None
+                let ret_sort = smt_sort_for_type(sig.return_type)?;
+                let res_sym = self.fresh_const("call", ret_sort);
+                if let Some(ens) = sig.postcondition {
+                    callee_env.insert("ret".to_string(), res_sym.clone());
+                    callee_env.insert("result".to_string(), res_sym.clone());
+                    self.active_contracts.insert(function.clone());
+                    self.contract_depth += 1;
+                    let ens_res = self.translate_expr_with_env(ens, &callee_env, line);
+                    self.contract_depth -= 1;
+                    self.active_contracts.remove(function);
+
+                    if let Some(ens_val) = ens_res
+                        && ens_val.sort == SmtSort::Bool
+                    {
+                        let assumption = match path_cond {
+                            Some(pc) if pc != "true" => {
+                                format!("(assert (=> {} {}))", pc, ens_val.expr)
+                            }
+                            _ => format!("(assert {})", ens_val.expr),
+                        };
+                        self.assumptions.push(assumption);
+                    }
+                }
+                Some(res_sym)
             }
 
             _ => None,
         }
     }
 
-    /// Translate a contract expression using an explicit variable mapping (no side effects).
     fn translate_expr_with_env(
         &mut self,
         expr: &Expr,
-        custom_env: &HashMap<String, String>,
-    ) -> Option<String> {
+        custom_env: &HashMap<String, SmtVal>,
+        line: usize,
+    ) -> Option<SmtVal> {
         let saved = std::mem::replace(&mut self.env, custom_env.clone());
-        let res = self.translate_expr(expr, None);
+        let res = self.translate_expr(expr, None, line, None);
         self.env = saved;
         res
     }
 
-    /// Walk a statement list under `path_cond`, returning `(return_paths, fallthrough_expr)`.
-    /// Each return path is `(path_condition_smt, return_value_smt)`.
+    /// Walk a statement list under `path_cond`.
+    /// Tracks `definitely_returns` separately from branch tail values so braced guards
+    /// without `ret` do not erase fallthrough paths.
     fn walk_stmts(
         &mut self,
         stmts: &[Spanned<Stmt>],
         mut path_cond: String,
-    ) -> (Vec<(String, String)>, Option<String>) {
-        let mut returns = Vec::new();
-        let mut last_val: Option<String> = None;
+        ret_hint: Option<SmtSort>,
+    ) -> WalkOutcome {
+        let mut early_returns = Vec::new();
+        let mut fallthrough_val: Option<(usize, SmtVal)> = None;
 
         for (i, spanned) in stmts.iter().enumerate() {
             let is_last = i + 1 == stmts.len();
+            let stmt_line = line_for_offset(self.source, spanned.span.start);
+
             match &spanned.node {
                 Stmt::Let { name, value } => {
-                    if let Some(val_smt) = self.translate_expr(value, Some(&path_cond)) {
-                        let sym = self.fresh_const(&smt_ident(name), "Real");
+                    if let Some(val) = self.translate_expr(value, Some(&path_cond), stmt_line, None)
+                    {
+                        let sym = self.fresh_const(&smt_ident(name), val.sort);
                         self.assumptions
-                            .push(format!("(assert (= {} {}))", sym, val_smt));
+                            .push(format!("(assert (= {} {}))", sym.expr, val.expr));
                         self.env.insert(name.clone(), sym);
                     } else {
-                        // Invalidate previous binding if reassigned to untranslatable expr
                         self.env.remove(name);
                     }
-                    last_val = None;
+                    fallthrough_val = None;
                 }
 
                 Stmt::Return(expr) => {
-                    if let Some(val_smt) = self.translate_expr(expr, Some(&path_cond)) {
-                        returns.push((path_cond.clone(), val_smt));
+                    if let Some(val) =
+                        self.translate_expr(expr, Some(&path_cond), stmt_line, ret_hint)
+                    {
+                        early_returns.push((stmt_line, path_cond, val));
+                    } else {
+                        self.unsound = true;
                     }
-                    return (returns, None);
+                    return WalkOutcome {
+                        early_returns,
+                        fallthrough_val: None,
+                        definitely_returns: true,
+                    };
                 }
 
                 Stmt::Guard {
@@ -472,108 +891,161 @@ impl<'a> FnSmtBuilder<'a> {
                     else_body,
                     braceless,
                 } => {
-                    let Some(raw_cond) = self.translate_expr(condition, Some(&path_cond)) else {
-                        last_val = None;
-                        continue;
+                    let Some(raw_cond) =
+                        self.translate_expr(condition, Some(&path_cond), stmt_line, None)
+                    else {
+                        self.unsound = true;
+                        return WalkOutcome {
+                            early_returns,
+                            fallthrough_val: None,
+                            definitely_returns: false,
+                        };
                     };
+                    if raw_cond.sort != SmtSort::Bool {
+                        self.unsound = true;
+                        return WalkOutcome {
+                            early_returns,
+                            fallthrough_val: None,
+                            definitely_returns: false,
+                        };
+                    }
                     let cond_smt = if *negated {
-                        format!("(not {})", raw_cond)
+                        format!("(not {})", raw_cond.expr)
                     } else {
-                        raw_cond
+                        raw_cond.expr
                     };
                     let then_pc = combine_and(Some(&path_cond), &cond_smt);
                     let else_pc = combine_and(Some(&path_cond), &format!("(not {})", cond_smt));
 
                     if *braceless {
-                        // Early-return guard: `cond expr`
+                        // Braceless guard (`cond expr`) always early-returns on `cond`.
                         let saved_env = self.env.clone();
-                        let (mut then_rets, then_val) = self.walk_stmts(body, then_pc.clone());
-                        returns.append(&mut then_rets);
-                        if let Some(tv) = then_val {
-                            returns.push((then_pc, tv));
+                        let mut then_out = self.walk_stmts(body, then_pc.clone(), ret_hint);
+                        early_returns.append(&mut then_out.early_returns);
+                        if let Some((ln, tv)) = then_out.fallthrough_val {
+                            early_returns.push((ln, then_pc, tv));
                         }
                         self.env = saved_env;
-                        // Fallthrough is guarded by `(not cond_smt)`
                         path_cond = else_pc;
-                        last_val = None;
+                        fallthrough_val = None;
                     } else if let Some(eb) = else_body {
                         let saved_env = self.env.clone();
-                        let (mut then_rets, then_val) = self.walk_stmts(body, then_pc);
+                        let mut then_out = self.walk_stmts(body, then_pc, ret_hint);
                         let then_env = std::mem::replace(&mut self.env, saved_env.clone());
-                        let (mut else_rets, else_val) = self.walk_stmts(eb, else_pc);
+                        let mut else_out = self.walk_stmts(eb, else_pc, ret_hint);
                         let else_env = self.env.clone();
 
-                        returns.append(&mut then_rets);
-                        returns.append(&mut else_rets);
+                        early_returns.append(&mut then_out.early_returns);
+                        early_returns.append(&mut else_out.early_returns);
 
-                        // Merge any variables bound in both branches
+                        if then_out.definitely_returns && else_out.definitely_returns {
+                            return WalkOutcome {
+                                early_returns,
+                                fallthrough_val: None,
+                                definitely_returns: true,
+                            };
+                        }
+
+                        // Merge variables bound in both branches when sorts match.
                         let mut merged_env = saved_env;
                         for (k, tv) in &then_env {
-                            if let Some(ev) = else_env.get(k) {
-                                if tv == ev {
+                            if let Some(ev) = else_env.get(k)
+                                && tv.sort == ev.sort
+                            {
+                                if tv.expr == ev.expr {
                                     merged_env.insert(k.clone(), tv.clone());
                                 } else {
                                     merged_env.insert(
                                         k.clone(),
-                                        format!("(ite {} {} {})", cond_smt, tv, ev),
+                                        SmtVal {
+                                            expr: format!(
+                                                "(ite {} {} {})",
+                                                cond_smt, tv.expr, ev.expr
+                                            ),
+                                            sort: tv.sort,
+                                        },
                                     );
                                 }
+                            } else {
+                                merged_env.remove(k);
                             }
                         }
                         self.env = merged_env;
 
-                        last_val = match (then_val, else_val) {
-                            (Some(tv), Some(ev)) => {
-                                Some(format!("(ite {} {} {})", cond_smt, tv, ev))
-                            }
+                        fallthrough_val = match (then_out.fallthrough_val, else_out.fallthrough_val)
+                        {
+                            (Some((ln, tv)), Some((_, ev))) if tv.sort == ev.sort => Some((
+                                ln,
+                                SmtVal {
+                                    expr: format!("(ite {} {} {})", cond_smt, tv.expr, ev.expr),
+                                    sort: tv.sort,
+                                },
+                            )),
                             _ => None,
                         };
                     } else {
-                        // Single-branch braced guard without else
+                        // Single-branch braced guard without `else`: only narrow `path_cond`
+                        // if the `then` branch *definitely* executes `Stmt::Return`.
                         let saved_env = self.env.clone();
-                        let (mut then_rets, _then_val) = self.walk_stmts(body, then_pc);
-                        let then_has_early_return = !then_rets.is_empty();
-                        returns.append(&mut then_rets);
+                        let mut then_out = self.walk_stmts(body, then_pc, ret_hint);
+                        early_returns.append(&mut then_out.early_returns);
                         let then_env = std::mem::replace(&mut self.env, saved_env.clone());
-                        if then_has_early_return {
+
+                        if then_out.definitely_returns {
                             path_cond = else_pc;
                         } else {
-                            // Merge variables reassigned in the then-branch
+                            // Merge variables mutated in the `then` branch; drop any incompatible ones.
                             for (k, tv) in &then_env {
-                                if let Some(ov) = saved_env.get(k)
-                                    && tv != ov
-                                {
-                                    self.env.insert(
-                                        k.clone(),
-                                        format!("(ite {} {} {})", cond_smt, tv, ov),
-                                    );
+                                if let Some(ov) = saved_env.get(k) {
+                                    if tv.sort == ov.sort && tv.expr != ov.expr {
+                                        self.env.insert(
+                                            k.clone(),
+                                            SmtVal {
+                                                expr: format!(
+                                                    "(ite {} {} {})",
+                                                    cond_smt, tv.expr, ov.expr
+                                                ),
+                                                sort: tv.sort,
+                                            },
+                                        );
+                                    } else if tv.sort != ov.sort {
+                                        self.env.remove(k);
+                                    }
                                 }
                             }
                         }
-                        last_val = None;
+                        fallthrough_val = None;
                     }
                 }
 
                 Stmt::Expr(expr) => {
-                    let val = self.translate_expr(expr, Some(&path_cond));
+                    let hint = if is_last { ret_hint } else { None };
+                    let val = self.translate_expr(expr, Some(&path_cond), stmt_line, hint);
                     if is_last {
-                        last_val = val;
+                        fallthrough_val = val.map(|v| (stmt_line, v));
                     } else {
-                        last_val = None;
+                        fallthrough_val = None;
                     }
                 }
 
+                // Unsupported control flow (While, ForEach, ForRange, Match, Destructure, etc.):
+                // fail closed so we never prove against stale variable bindings.
                 _ => {
-                    last_val = None;
+                    self.unsound = true;
+                    return WalkOutcome {
+                        early_returns,
+                        fallthrough_val: None,
+                        definitely_returns: false,
+                    };
                 }
             }
         }
 
-        if let Some(val) = last_val.clone() {
-            returns.push((path_cond, val));
+        WalkOutcome {
+            early_returns,
+            fallthrough_val,
+            definitely_returns: false,
         }
-
-        (returns, last_val)
     }
 }
 
@@ -584,13 +1056,14 @@ fn combine_and(a: Option<&str>, b: &str) -> String {
     }
 }
 
-/// Generate all translatable SMT-LIB2 verification conditions for a program.
+/// Generate all sound, translatable SMT-LIB2 verification conditions for a program.
 pub fn generate_program_vcs(program: &Program) -> Vec<VerificationCondition> {
     let mut fn_sigs: HashMap<String, FnSigInfo<'_>> = HashMap::new();
     for decl in &program.declarations {
         if let Decl::Function {
             name,
             params,
+            return_type,
             precondition,
             postcondition,
             ..
@@ -600,6 +1073,7 @@ pub fn generate_program_vcs(program: &Program) -> Vec<VerificationCondition> {
                 name.clone(),
                 FnSigInfo {
                     params,
+                    return_type,
                     precondition: precondition.as_ref(),
                     postcondition: postcondition.as_ref(),
                 },
@@ -608,58 +1082,64 @@ pub fn generate_program_vcs(program: &Program) -> Vec<VerificationCondition> {
     }
 
     let mut vcs = Vec::new();
+    let source = program.source.as_deref();
 
     for decl in &program.declarations {
         if let Decl::Function {
             name,
             params,
+            return_type,
             precondition,
             postcondition,
             body,
             ..
         } = decl
         {
-            let mut builder = FnSmtBuilder::new(name, params, precondition.as_ref(), &fn_sigs);
-            let (return_paths, _) = builder.walk_stmts(body, "true".to_string());
+            let ret_hint = smt_sort_for_type(return_type);
+            let mut builder =
+                FnSmtBuilder::new(name, params, precondition.as_ref(), source, &fn_sigs);
+            let walk = builder.walk_stmts(body, "true".to_string(), ret_hint);
+
+            // Fail closed if the function body hit unsupported control flow.
+            if builder.unsound {
+                continue;
+            }
 
             // Collect call-site `req` VCs recorded while walking the body.
             vcs.append(&mut builder.call_vcs);
 
-            // Generate `ens` VC if the function has a postcondition and at least
-            // one translatable return path.
-            if let Some(ens) = postcondition
-                && !return_paths.is_empty()
-            {
-                let mut path_goals = Vec::new();
-                let mut all_ok = true;
-                for (pc, ret_smt) in &return_paths {
-                    let mut ens_env = builder.env.clone();
-                    ens_env.insert("ret".to_string(), ret_smt.clone());
-                    ens_env.insert("result".to_string(), ret_smt.clone());
-                    if let Some(ens_smt) = builder.translate_expr_with_env(ens, &ens_env) {
-                        let g = if pc == "true" {
-                            ens_smt
-                        } else {
-                            format!("(=> {} {})", pc, ens_smt)
-                        };
-                        path_goals.push(g);
-                    } else {
-                        all_ok = false;
-                        break;
-                    }
+            // Emit one `ens` VC per return site so site matching is exact.
+            if let Some(ens) = postcondition {
+                let mut all_returns = walk.early_returns;
+                if let Some((ln, val)) = walk.fallthrough_val {
+                    all_returns.push((ln, "true".to_string(), val));
                 }
-                if all_ok && !path_goals.is_empty() {
-                    let combined_goal = if path_goals.len() == 1 {
-                        path_goals.remove(0)
-                    } else {
-                        format!("(and {})", path_goals.join(" "))
-                    };
-                    vcs.push(builder.render_vc(
-                        "ens",
-                        None,
-                        format_contract_expr(ens),
-                        &combined_goal,
-                    ));
+
+                for (ret_line, pc, ret_val) in all_returns {
+                    let mut ens_env = builder.env.clone();
+                    ens_env.insert("ret".to_string(), ret_val.clone());
+                    ens_env.insert("result".to_string(), ret_val);
+
+                    builder.active_contracts.insert(name.clone());
+                    let ens_res = builder.translate_expr_with_env(ens, &ens_env, ret_line);
+                    builder.active_contracts.remove(name);
+
+                    if let Some(ens_val) = ens_res
+                        && ens_val.sort == SmtSort::Bool
+                    {
+                        let goal = if pc == "true" {
+                            ens_val.expr
+                        } else {
+                            format!("(=> {} {})", pc, ens_val.expr)
+                        };
+                        vcs.push(builder.render_vc(
+                            "ens",
+                            None,
+                            format_contract_expr(ens),
+                            ret_line,
+                            &goal,
+                        ));
+                    }
                 }
             }
         }
@@ -667,12 +1147,6 @@ pub fn generate_program_vcs(program: &Program) -> Vec<VerificationCondition> {
 
     vcs
 }
-
-/// Maximum number of sequential Z3 solver invocations per `prove_program` call.
-const MAX_Z3_OBLIGATIONS: usize = 32;
-
-/// Hard wall-clock cap for all Z3 calls combined in a single `prove_program` invocation.
-const MAX_TOTAL_Z3_MS: u64 = 15_000;
 
 /// Invoke `z3` on a single SMT-LIB2 script with a hard parent-enforced timeout in milliseconds.
 pub fn run_z3(smt2: &str, param_map: &[(String, String)], timeout_ms: u64) -> SmtOutcome {
@@ -770,7 +1244,6 @@ fn parse_z3_model(stdout: &str, param_map: &[(String, String)]) -> BTreeMap<Stri
                     let next = lines[i + 1].trim();
                     next.strip_suffix(')').unwrap_or(next).trim()
                 } else {
-                    // Single-line `(define-fun v_x () Real 0.0)`
                     rest.strip_suffix(')')
                         .and_then(|s| s.rsplit_once("()"))
                         .and_then(|(_, after_args)| {
@@ -789,27 +1262,72 @@ fn parse_z3_model(stdout: &str, param_map: &[(String, String)]) -> BTreeMap<Stri
     result
 }
 
-/// Simplify common SMT-LIB2 numeric literals like `(- 5.0)` → `-5` and `(/ 1.0 2.0)` → `0.5`.
+fn parse_bitvec_token(tok: &str) -> Option<u64> {
+    if let Some(bin) = tok.strip_prefix("#b") {
+        u64::from_str_radix(bin, 2).ok()
+    } else if let Some(hex) = tok.strip_prefix("#x") {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        None
+    }
+}
+
+/// Simplify SMT-LIB2 model values without losing precision or saturating large integers.
 fn normalize_smt_value(raw: &str) -> String {
     let s = raw.trim();
+
+    // IEEE-754 Float64 special values
+    match s {
+        "(_ +zero 11 53)" => return "0".to_string(),
+        "(_ -zero 11 53)" => return "-0".to_string(),
+        "(_ +oo 11 53)" => return "inf".to_string(),
+        "(_ -oo 11 53)" => return "-inf".to_string(),
+        "(_ NaN 11 53)" => return "NaN".to_string(),
+        _ => {}
+    }
+
+    // IEEE-754 Float64 bit-triple: `(fp #bS #bEXP #xSIG)`
+    if let Some(inner) = s.strip_prefix("(fp ").and_then(|r| r.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split_whitespace().collect();
+        if parts.len() == 3
+            && let (Some(sign), Some(exp), Some(sig)) = (
+                parse_bitvec_token(parts[0]),
+                parse_bitvec_token(parts[1]),
+                parse_bitvec_token(parts[2]),
+            )
+        {
+            let bits = (sign << 63) | ((exp & 0x7ff) << 52) | (sig & 0x000f_ffff_ffff_ffff);
+            let f = f64::from_bits(bits);
+            return format!("{f}");
+        }
+    }
+
+    // Unary minus: `(- X)`
     if let Some(inner) = s.strip_prefix("(- ").and_then(|r| r.strip_suffix(')')) {
         let norm = normalize_smt_value(inner);
         return format!("-{norm}");
     }
+
+    // Rational: `(/ A B)`
     if let Some(inner) = s.strip_prefix("(/ ").and_then(|r| r.strip_suffix(')')) {
         let parts: Vec<&str> = inner.split_whitespace().collect();
         if parts.len() == 2
             && let (Ok(a), Ok(b)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>())
             && b != 0.0
+            && (a / b).is_finite()
         {
             return format!("{}", a / b);
         }
     }
-    if let Ok(n) = s.parse::<f64>()
-        && n.fract() == 0.0
+
+    // Exact decimal with trailing `.0` — strip `.0` as string (never cast to i64!).
+    if let Some(int_part) = s.strip_suffix(".0")
+        && !int_part.is_empty()
+        && int_part.chars().all(|c| c.is_ascii_digit())
     {
-        return format!("{}", n as i64);
+        return int_part.to_string();
     }
+
     s.to_string()
 }
 
@@ -844,14 +1362,34 @@ pub fn prove_program(
     let total_deadline = Instant::now() + Duration::from_millis(MAX_TOTAL_Z3_MS);
 
     for ob in interval_obligations {
-        // Match obligation to a generated SMT-LIB2 VC.
-        let matched_idx = vcs.iter().enumerate().position(|(idx, vc)| {
-            !used_vc[idx]
-                && vc.function == ob.function
-                && vc.kind == ob.kind
-                && vc.target == ob.target
-                && vc.expr == ob.expr
-        });
+        // Match obligation strictly by (function, kind, target, line, expr).
+        let matched_idx = vcs
+            .iter()
+            .enumerate()
+            .position(|(idx, vc)| {
+                !used_vc[idx]
+                    && vc.function == ob.function
+                    && vc.kind == ob.kind
+                    && vc.target == ob.target
+                    && vc.line == ob.line
+                    && vc.expr == ob.expr
+            })
+            .or_else(|| {
+                // Fallback when line metadata wasn't attached on a single-site obligation.
+                let mut matches = vcs.iter().enumerate().filter(|(idx, vc)| {
+                    !used_vc[*idx]
+                        && vc.function == ob.function
+                        && vc.kind == ob.kind
+                        && vc.target == ob.target
+                        && vc.expr == ob.expr
+                });
+                let first = matches.next();
+                if matches.next().is_none() {
+                    first.map(|(idx, _)| idx)
+                } else {
+                    None
+                }
+            });
 
         let vc_opt = matched_idx.map(|idx| {
             used_vc[idx] = true;
@@ -869,7 +1407,7 @@ pub fn prove_program(
                 reason: ob.reason.clone(),
                 line: ob.line,
                 smt2: if include_smt2 {
-                    vc_opt.map(|v| v.smt2.clone())
+                    vc_opt.map(|v| v.smt2_body.clone())
                 } else {
                     None
                 },
@@ -894,7 +1432,11 @@ pub fn prove_program(
                 ))
             } else {
                 z3_calls += 1;
-                run_z3(&vc.smt2, &vc.param_map, timeout_ms.min(remaining_ms))
+                run_z3(
+                    &vc.standalone_script(),
+                    &vc.param_map,
+                    timeout_ms.min(remaining_ms),
+                )
             };
             match outcome {
                 SmtOutcome::Proved => {
@@ -908,7 +1450,7 @@ pub fn prove_program(
                         reason: "discharged by Z3 SMT solver".to_string(),
                         line: ob.line,
                         smt2: if include_smt2 {
-                            Some(vc.smt2.clone())
+                            Some(vc.smt2_body.clone())
                         } else {
                             None
                         },
@@ -928,7 +1470,7 @@ pub fn prove_program(
                         reason: "counterexample found by Z3 SMT solver".to_string(),
                         line: ob.line,
                         smt2: if include_smt2 {
-                            Some(vc.smt2.clone())
+                            Some(vc.smt2_body.clone())
                         } else {
                             None
                         },
@@ -947,7 +1489,7 @@ pub fn prove_program(
                         reason: format!("{} (SMT: {})", ob.reason, msg),
                         line: ob.line,
                         smt2: if include_smt2 {
-                            Some(vc.smt2.clone())
+                            Some(vc.smt2_body.clone())
                         } else {
                             None
                         },
@@ -968,7 +1510,7 @@ pub fn prove_program(
             reason: ob.reason.clone(),
             line: ob.line,
             smt2: if include_smt2 {
-                vc_opt.map(|v| v.smt2.clone())
+                vc_opt.map(|v| v.smt2_body.clone())
             } else {
                 None
             },

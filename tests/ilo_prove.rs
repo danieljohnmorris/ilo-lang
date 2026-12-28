@@ -41,10 +41,14 @@ fn ilo_prove_interval_only_passes_without_external_solver() {
 }
 
 #[test]
-fn ilo_prove_smt2_emits_real_vcs_without_placeholder_stubs() {
+fn ilo_prove_smt2_emits_real_vcs_with_reset_and_single_exit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("smt.@");
-    std::fs::write(&path, "pos x:n>n req >x 0 ens >ret 0;+x 1\nmain>n;pos 5\n").unwrap();
+    std::fs::write(
+        &path,
+        "pos x:I64>I64 req >x 0 ens >ret 0;+x 1\nmain>I64;pos 5\n",
+    )
+    .unwrap();
 
     let out = Command::new(ilo_bin())
         .args([
@@ -59,12 +63,16 @@ fn ilo_prove_smt2_emits_real_vcs_without_placeholder_stubs() {
 
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("(set-logic QF_LRA)"));
-    assert!(stdout.contains("(declare-const v_x Real)"));
-    assert!(stdout.contains("(assert (> v_x 0.0))"));
-    assert!(stdout.contains("(assert (not (> (+ v_x 1.0) 0.0)))"));
-    assert!(stdout.contains("(check-sat)"));
-    assert!(stdout.contains("(exit)"));
+    assert!(stdout.contains("(set-logic QF_LIA)"));
+    assert!(stdout.contains("(declare-const v_x Int)"));
+    assert!(stdout.contains("(assert (> v_x 0))"));
+    assert!(stdout.contains("(assert (not (> (+ v_x 1) 0)))"));
+    assert!(stdout.contains("(reset)"));
+    assert_eq!(
+        stdout.matches("(exit)").count(),
+        1,
+        "must emit exactly one trailing (exit) so Z3 checks every VC:\n{stdout}"
+    );
     assert!(
         !stdout.contains("ob_1_holds"),
         "must not emit placeholder stub booleans:\n{stdout}"
@@ -72,23 +80,23 @@ fn ilo_prove_smt2_emits_real_vcs_without_placeholder_stubs() {
 }
 
 #[test]
-fn ilo_prove_z3_discharges_nonlinear_contract_interval_cannot_prove() {
+fn ilo_prove_z3_discharges_exact_int_identity_and_catches_fp_rounding() {
     if !ilo::smt::z3_available() {
         eprintln!("skipping z3 test: z3 not installed");
         return;
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("cancel.@");
-    // Interval arithmetic loses correlation across `(a + b) - b = a` for unconstrained a, b,
-    // whereas Z3 QF_LRA discharges it statically.
-    std::fs::write(&path, "cancel a:n b:n>n ens =ret a;- (+a b) b\n").unwrap();
 
-    // First confirm interval-only leaves it unproved.
+    // 1. Exact I64 arithmetic: `(a + b) - b = a` cannot be proved by interval.rs alone,
+    //    but Z3 QF_LIA proves it soundly.
+    let int_path = dir.path().join("cancel_i64.@");
+    std::fs::write(&int_path, "cancel a:I64 b:I64>I64 ens =ret a;- (+a b) b\n").unwrap();
+
     let interval_out = Command::new(ilo_bin())
         .args([
             "prove",
-            path.to_str().unwrap(),
+            int_path.to_str().unwrap(),
             "--solver",
             "none",
             "--json",
@@ -97,26 +105,46 @@ fn ilo_prove_z3_discharges_nonlinear_contract_interval_cannot_prove() {
         .unwrap();
     assert!(!interval_out.status.success());
     let interval_json: serde_json::Value = serde_json::from_slice(&interval_out.stdout).unwrap();
-    assert_eq!(interval_json["ok"], false);
     assert_eq!(interval_json["unproved"], 1);
 
-    // Now prove with Z3 hybrid.
     let z3_out = Command::new(ilo_bin())
-        .args(["prove", path.to_str().unwrap(), "--solver", "z3", "--json"])
+        .args([
+            "prove",
+            int_path.to_str().unwrap(),
+            "--solver",
+            "z3",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(
         z3_out.status.success(),
-        "expected z3 to prove x*x >= 0\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&z3_out.stdout),
-        String::from_utf8_lossy(&z3_out.stderr)
+        "expected z3 to prove exact I64 identity\nstdout:\n{}",
+        String::from_utf8_lossy(&z3_out.stdout)
     );
     let z3_json: serde_json::Value = serde_json::from_slice(&z3_out.stdout).unwrap();
     assert_eq!(z3_json["ok"], true);
-    assert_eq!(z3_json["solver"], "z3");
     assert_eq!(z3_json["proved_smt"], 1);
-    assert_eq!(z3_json["unproved"], 0);
     assert_eq!(z3_json["obligations"][0]["status"], "proved-smt");
+
+    // 2. IEEE-754 `n` (Float64): `(a + b) - b = a` is FALSE due to rounding/NaN;
+    //    Z3 QF_FP must NOT falsely prove it and instead return a counterexample.
+    let fp_path = dir.path().join("cancel_fp.@");
+    std::fs::write(&fp_path, "cancel a:n b:n>n ens =ret a;- (+a b) b\n").unwrap();
+    let fp_out = Command::new(ilo_bin())
+        .args([
+            "prove",
+            fp_path.to_str().unwrap(),
+            "--solver",
+            "z3",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!fp_out.status.success());
+    let fp_json: serde_json::Value = serde_json::from_slice(&fp_out.stdout).unwrap();
+    assert_eq!(fp_json["ok"], false);
+    assert_eq!(fp_json["obligations"][0]["status"], "counterexample");
 }
 
 #[test]
@@ -128,8 +156,7 @@ fn ilo_prove_z3_returns_concrete_counterexample_for_buggy_contract() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("buggy.@");
-    // Buggy postcondition: x + 1 is NOT always > 0 when x is unconstrained.
-    std::fs::write(&path, "bad x:n>n ens >ret 0;+x 1\n").unwrap();
+    std::fs::write(&path, "bad x:I64>I64 ens >ret 0;+x 1\n").unwrap();
 
     let json_out = Command::new(ilo_bin())
         .args(["prove", path.to_str().unwrap(), "--solver", "z3", "--json"])
@@ -144,13 +171,12 @@ fn ilo_prove_z3_returns_concrete_counterexample_for_buggy_contract() {
         .as_object()
         .expect("counterexample map");
     assert!(ce.contains_key("x"), "counterexample must bind x: {ce:?}");
-    let x_val: f64 = ce["x"].as_str().unwrap().parse().unwrap();
+    let x_val: i64 = ce["x"].as_str().unwrap().parse().unwrap();
     assert!(
-        x_val + 1.0 <= 0.0,
+        x_val < 0,
         "counterexample x={x_val} must actually violate x+1 > 0"
     );
 
-    // Human-readable output should print the counterexample clearly.
     let human_out = Command::new(ilo_bin())
         .args(["prove", path.to_str().unwrap(), "--solver", "z3"])
         .output()
@@ -159,6 +185,66 @@ fn ilo_prove_z3_returns_concrete_counterexample_for_buggy_contract() {
     let human_stdout = String::from_utf8_lossy(&human_out.stdout);
     assert!(human_stdout.contains("[counterexample]"));
     assert!(human_stdout.contains("counterexample: x="));
+}
+
+#[test]
+fn ilo_prove_soundness_regressions_loops_recursive_contracts_and_strict() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Loop mutation must fail closed (never falsely proved using pre-loop binding).
+    let loop_path = dir.path().join("loop.@");
+    std::fs::write(&loop_path, "f>I64 ens >ret 0;v=1;@idx 0..1{v=-1};v\n").unwrap();
+    let loop_out = Command::new(ilo_bin())
+        .args([
+            "prove",
+            loop_path.to_str().unwrap(),
+            "--solver",
+            "auto",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!loop_out.status.success());
+    let loop_json: serde_json::Value = serde_json::from_slice(&loop_out.stdout).unwrap();
+    assert_eq!(loop_json["ok"], false);
+    assert_eq!(loop_json["proved_smt"], 0);
+
+    // 2. Recursive contract must not stack-overflow.
+    let rec_path = dir.path().join("rec.@");
+    std::fs::write(&rec_path, "f x:n>n ens =(f x) (f x);x\n").unwrap();
+    let rec_out = Command::new(ilo_bin())
+        .args([
+            "prove",
+            rec_path.to_str().unwrap(),
+            "--solver",
+            "none",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec_out.status.code().is_some(),
+        "recursive contract must not crash process"
+    );
+
+    // 3. `--strict` must fail on non-W030 warnings (e.g. ILO-T032 bare fmt).
+    let strict_path = dir.path().join("strict.@");
+    std::fs::write(&strict_path, "f v:n>n;fmt \"v={}\" v;v\n").unwrap();
+    let strict_out = Command::new(ilo_bin())
+        .args([
+            "prove",
+            strict_path.to_str().unwrap(),
+            "--strict",
+            "--solver",
+            "none",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!strict_out.status.success());
+    let strict_json: serde_json::Value = serde_json::from_slice(&strict_out.stdout).unwrap();
+    assert_eq!(strict_json["ok"], false);
+    assert!(strict_json["strict_warnings"].as_u64().unwrap() >= 1);
 }
 
 #[test]

@@ -5620,6 +5620,7 @@ fn diff_cmd(d: cli::args::DiffArgs, as_json: bool) -> i32 {
 fn prove_source_payload(
     label: &str,
     source: &str,
+    source_path: Option<&std::path::Path>,
     solver_mode: ilo::smt::SolverMode,
     timeout_ms: u64,
     include_smt2: bool,
@@ -5666,12 +5667,45 @@ fn prove_source_payload(
         );
     }
 
+    // Resolve `use` imports for file-backed programs before verification.
+    let mut import_errors = 0usize;
+    if let Some(path) = source_path {
+        let base_dir = path
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let mut import_diagnostics: Vec<Diagnostic> = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        if let Ok(canonical_file) = path.canonicalize() {
+            visited.insert(canonical_file);
+        }
+        program.declarations = resolve_imports(
+            program.declarations,
+            base_dir.as_deref(),
+            &mut visited,
+            &mut import_diagnostics,
+            BuildTarget::default(),
+        );
+        import_errors = import_diagnostics.len();
+    }
+
     ast::resolve_aliases(&mut program);
     ast::desugar_dot_var_index(&mut program);
     program.source = Some(source.to_string());
 
     let verify_result = verify::verify_with_effects_strict(&program, true, strict);
-    let verify_errors = verify_result.errors.len();
+    let mut verify_errors = verify_result.errors.len() + import_errors;
+    let mut strict_warnings = 0usize;
+    for w in &verify_result.warnings {
+        let diag = Diagnostic::from(w);
+        if diag.is_non_overridable() {
+            verify_errors += 1;
+        } else if strict && diag.code != Some("ILO-W030") {
+            // ILO-W030 is tracked directly via obligation status (may be discharged by SMT);
+            // all other warnings block under `--strict`, matching `ilo check --strict`.
+            strict_warnings += 1;
+        }
+    }
     let report = match ilo::smt::prove_program(
         &program,
         &verify_result.obligations,
@@ -5693,7 +5727,7 @@ fn prove_source_payload(
         }
     };
 
-    let ok = verify_errors == 0 && report.ok;
+    let ok = verify_errors == 0 && strict_warnings == 0 && report.ok;
     let effects_json: Vec<serde_json::Value> = verify_result
         .effects
         .iter()
@@ -5716,6 +5750,7 @@ fn prove_source_payload(
         "counterexamples": report.counterexamples,
         "unproved": report.unproved,
         "verify_errors": verify_errors,
+        "strict_warnings": strict_warnings,
         "obligations": report.obligations,
         "effects": effects_json,
     });
@@ -5753,6 +5788,7 @@ fn mcp_handle_prove(args: &serde_json::Value) -> serde_json::Value {
     let (payload, _, ok) = prove_source_payload(
         "<mcp>",
         source,
+        None,
         solver_mode,
         timeout_ms,
         include_smt2,
@@ -5809,6 +5845,7 @@ fn prove_cmd(p: cli::args::ProveArgs, explicit_json: bool) -> i32 {
     let (payload, report_opt, ok) = prove_source_payload(
         &p.source,
         &source,
+        Some(std::path::Path::new(&p.source)),
         solver_mode,
         p.timeout_ms,
         p.smt2,
@@ -5821,12 +5858,17 @@ fn prove_cmd(p: cli::args::ProveArgs, explicit_json: bool) -> i32 {
             let mut emitted = 0usize;
             for ob in &report.obligations {
                 if let Some(vc) = &ob.smt2 {
+                    if emitted > 0 {
+                        println!("(reset)");
+                    }
                     println!("{vc}\n");
                     emitted += 1;
                 }
             }
             if emitted == 0 {
                 println!("; no translatable SMT-LIB2 verification conditions");
+            } else {
+                println!("(exit)");
             }
         } else {
             eprintln!(
