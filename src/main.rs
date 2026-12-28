@@ -1872,6 +1872,21 @@ fn mcp_cmd() -> i32 {
                             "required": ["target_fn"]
                         }
                     }),
+                    serde_json::json!({
+                        "name": "ilo_prove",
+                        "description": "Run hybrid static contract prover (interval abstract interpreter + optional Z3 SMT solver) on ilo source code, returning proved/proved-smt/counterexample/runtime-checked obligations and effects.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "source": {"type": "string", "description": "ilo source code to prove"},
+                                "solver": {"type": "string", "enum": ["auto", "none", "z3"], "default": "auto", "description": "SMT solver mode"},
+                                "timeout_ms": {"type": "integer", "default": 2000, "minimum": 100, "maximum": 10000, "description": "Per-obligation solver timeout in milliseconds (clamped to 100..=10000)"},
+                                "smt2": {"type": "boolean", "default": false, "description": "Include generated SMT-LIB2 verification conditions"},
+                                "strict": {"type": "boolean", "default": false, "description": "Enable strict verification mode"}
+                            },
+                            "required": ["source"]
+                        }
+                    }),
                 ];
                 tools.extend(ilo::blocks::mcp_tool_schemas());
                 serde_json::json!({
@@ -1927,6 +1942,7 @@ fn mcp_handle_tool(name: &str, args: &serde_json::Value) -> serde_json::Value {
         }
         "ilo_block_list" => ilo::blocks::mcp_handle_list(args),
         "ilo_graph_slice" => mcp_handle_graph_slice(args),
+        "ilo_prove" => mcp_handle_prove(args),
         "check" => {
             let source = args.get("source").and_then(|v| v.as_str()).unwrap_or("");
             let strict = args
@@ -4203,6 +4219,7 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
         Some(cli::Cmd::Block(b)) => block_cmd(b, cli.global.explicit_json(), cli.global.max_steps),
         Some(cli::Cmd::Diff(d)) => diff_cmd(d, cli.global.explicit_json()),
         Some(cli::Cmd::Fmt(f)) => fmt_cmd(f),
+        Some(cli::Cmd::Prove(p)) => prove_cmd(p, cli.global.explicit_json()),
 
         Some(cli::Cmd::Version) => version_cmd(cli.global.explicit_json()),
         Some(cli::Cmd::Add(a)) => std::process::exit(ilo::pkg::cmd_add(&a.package)),
@@ -5633,6 +5650,7 @@ fn mcp_handle_graph_slice(args: &serde_json::Value) -> serde_json::Value {
     }
     ast::resolve_aliases(&mut program);
     ast::desugar_dot_var_index(&mut program);
+    program.source = Some(source);
 
     let g = ilo::graph::build_graph(&program);
     match ilo::graph::query_slice(&program, &g, target_fn, max_tokens) {
@@ -5908,6 +5926,337 @@ fn fmt_cmd(f: cli::args::FmtArgs) -> i32 {
         );
     }
     0
+}
+
+fn prove_source_payload(
+    label: &str,
+    source: &str,
+    source_path: Option<&std::path::Path>,
+    solver_mode: ilo::smt::SolverMode,
+    timeout_ms: u64,
+    include_smt2: bool,
+    strict: bool,
+) -> (serde_json::Value, Option<ilo::smt::ProveReport>, bool) {
+    let tokens = match lexer::lex(source) {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                serde_json::json!({
+                    "ok": false,
+                    "file": label,
+                    "error": format!("lex error: {e}"),
+                }),
+                None,
+                false,
+            );
+        }
+    };
+
+    let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
+        .into_iter()
+        .map(|(tok, r)| {
+            (
+                tok,
+                ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (mut program, parse_errors) = parser::parse(token_spans);
+    if !parse_errors.is_empty() {
+        let msgs: Vec<String> = parse_errors.iter().map(|e| format!("{e:?}")).collect();
+        return (
+            serde_json::json!({
+                "ok": false,
+                "file": label,
+                "parse_errors": msgs,
+            }),
+            None,
+            false,
+        );
+    }
+
+    // Resolve `use` imports for file-backed programs before verification.
+    let mut import_errors = 0usize;
+    if let Some(path) = source_path {
+        let base_dir = path
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let mut import_diagnostics: Vec<Diagnostic> = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        if let Ok(canonical_file) = path.canonicalize() {
+            visited.insert(canonical_file);
+        }
+        program.declarations = resolve_imports(
+            program.declarations,
+            base_dir.as_deref(),
+            &mut visited,
+            &mut import_diagnostics,
+            BuildTarget::default(),
+        );
+        import_errors = import_diagnostics.len();
+    }
+
+    ast::resolve_aliases(&mut program);
+    ast::desugar_dot_var_index(&mut program);
+    program.source = Some(source.to_string());
+
+    let verify_result = verify::verify_with_effects_strict(&program, true, strict);
+    let mut verify_errors = verify_result.errors.len() + import_errors;
+    let mut strict_warnings = 0usize;
+    for w in &verify_result.warnings {
+        let diag = Diagnostic::from(w);
+        if diag.is_non_overridable() {
+            verify_errors += 1;
+        } else if strict && diag.code != Some("ILO-W030") {
+            // ILO-W030 is tracked directly via obligation status (may be discharged by SMT);
+            // all other warnings block under `--strict`, matching `ilo check --strict`.
+            strict_warnings += 1;
+        }
+    }
+    let report = match ilo::smt::prove_program(
+        &program,
+        &verify_result.obligations,
+        solver_mode,
+        timeout_ms,
+        include_smt2,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                serde_json::json!({
+                    "ok": false,
+                    "file": label,
+                    "error": e,
+                }),
+                None,
+                false,
+            );
+        }
+    };
+
+    let ok = verify_errors == 0 && strict_warnings == 0 && report.ok;
+    let effects_json: Vec<serde_json::Value> = verify_result
+        .effects
+        .iter()
+        .map(|fx| {
+            serde_json::json!({
+                "function": fx.name,
+                "inferred": fx.inferred,
+                "declared": fx.declared,
+            })
+        })
+        .collect();
+
+    let payload = serde_json::json!({
+        "ok": ok,
+        "file": label,
+        "solver": report.solver,
+        "proved": report.proved,
+        "proved_interval": report.proved_interval,
+        "proved_smt": report.proved_smt,
+        "counterexamples": report.counterexamples,
+        "unproved": report.unproved,
+        "verify_errors": verify_errors,
+        "strict_warnings": strict_warnings,
+        "obligations": report.obligations,
+        "effects": effects_json,
+    });
+
+    (payload, Some(report), ok)
+}
+
+fn mcp_handle_prove(args: &serde_json::Value) -> serde_json::Value {
+    let source = args.get("source").and_then(|v| v.as_str()).unwrap_or("");
+    let solver_str = args
+        .get("solver")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto");
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(2000)
+        .clamp(100, 10_000);
+    let include_smt2 = args.get("smt2").and_then(|v| v.as_bool()).unwrap_or(false);
+    let strict = args
+        .get("strict")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let solver_mode = match ilo::smt::SolverMode::parse(solver_str) {
+        Ok(m) => m,
+        Err(e) => {
+            return serde_json::json!({
+                "content": [{ "type": "text", "text": serde_json::json!({"ok": false, "error": e}).to_string() }],
+                "isError": true
+            });
+        }
+    };
+
+    let (payload, _, ok) = prove_source_payload(
+        "<mcp>",
+        source,
+        None,
+        solver_mode,
+        timeout_ms,
+        include_smt2,
+        strict,
+    );
+
+    serde_json::json!({
+        "content": [{ "type": "text", "text": payload.to_string() }],
+        "isError": !ok
+    })
+}
+
+fn prove_cmd(p: cli::args::ProveArgs, explicit_json: bool) -> i32 {
+    let solver_mode = match ilo::smt::SolverMode::parse(&p.solver) {
+        Ok(m) => m,
+        Err(e) => {
+            if explicit_json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "file": p.source,
+                    "error": e,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                eprintln!("error: {e}");
+            }
+            return 1;
+        }
+    };
+
+    let source = match std::fs::read_to_string(&p.source) {
+        Ok(s) => s,
+        Err(e) => {
+            if explicit_json {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "file": p.source,
+                    "error": format!("failed to read '{}': {}", p.source, e),
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                eprintln!("error: failed to read '{}': {}", p.source, e);
+            }
+            return 1;
+        }
+    };
+
+    let (payload, report_opt, ok) = prove_source_payload(
+        &p.source,
+        &source,
+        Some(std::path::Path::new(&p.source)),
+        solver_mode,
+        p.timeout_ms,
+        p.smt2,
+        p.strict,
+    );
+
+    if p.smt2 && !explicit_json {
+        if let Some(report) = &report_opt {
+            println!("; ilo prove --smt2 for {}", p.source);
+            let mut emitted = 0usize;
+            for ob in &report.obligations {
+                if let Some(vc) = &ob.smt2 {
+                    if emitted > 0 {
+                        println!("(reset)");
+                    }
+                    println!("{vc}\n");
+                    emitted += 1;
+                }
+            }
+            if emitted == 0 {
+                println!("; no translatable SMT-LIB2 verification conditions");
+            } else {
+                println!("(exit)");
+            }
+        } else {
+            eprintln!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            );
+        }
+        return if ok { 0 } else { 1 };
+    }
+
+    if explicit_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+        return if ok { 0 } else { 1 };
+    }
+
+    let Some(report) = report_opt else {
+        eprintln!(
+            "error: {}",
+            payload
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("prove failed")
+        );
+        return 1;
+    };
+
+    let verify_errors = payload
+        .get("verify_errors")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    println!(
+        "ilo prove {} [solver={}]: {} proved ({} interval, {} smt), {} counterexample(s), {} unproved, {} verify error(s)",
+        p.source,
+        report.solver,
+        report.proved,
+        report.proved_interval,
+        report.proved_smt,
+        report.counterexamples,
+        report.unproved,
+        verify_errors
+    );
+    for ob in &report.obligations {
+        println!(
+            "  [{}] {} ({}:L{}) {} — {}",
+            ob.status, ob.function, ob.kind, ob.line, ob.expr, ob.reason
+        );
+        if let Some(ce) = &ob.counterexample
+            && !ce.is_empty()
+        {
+            let pairs: Vec<String> = ce.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            println!("      counterexample: {}", pairs.join(", "));
+        }
+    }
+    if let Some(effects) = payload.get("effects").and_then(|v| v.as_array())
+        && !effects.is_empty()
+    {
+        println!("Effects:");
+        for fx in effects {
+            let name = fx.get("function").and_then(|v| v.as_str()).unwrap_or("");
+            let inf_list: Vec<&str> = fx
+                .get("inferred")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            let inf = if inf_list.is_empty() {
+                "pure".to_string()
+            } else {
+                inf_list.join("|")
+            };
+            println!("  {name}: {inf}");
+        }
+    }
+
+    if ok { 0 } else { 1 }
 }
 
 fn receipt_verify_cmd(v: cli::args::ReceiptVerifyArgs) -> i32 {

@@ -2814,6 +2814,7 @@ ilo run program.ilo --emit python -- transpile to Python and print to stdout
 ilo program.ilo --ast            -- print parsed AST as JSON and exit
 ilo run program.@ [func] [a]    -- verb form; same dispatch as the bare positional
 ilo check program.@ [--json] [--strict]  -- run the verifier without executing (exit 0 = clean; --strict treats warnings as exit-code errors)
+ilo prove program.@ [--json] [--smt2] [--solver auto|none|z3] [--timeout-ms 2000]  -- opt-in hybrid interval + SMT-LIB2/Z3 contract prover (exit 0 = all obligations proved; emits concrete counterexamples on `sat`)
 ilo build program.@ -o out      -- AOT compile to a standalone binary (alias for `compile`)
 ilo program.@ --ast              -- print parsed AST as JSON and exit
 ilo --explain ILO-T004           -- print error explanation and exit

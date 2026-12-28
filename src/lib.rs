@@ -35,6 +35,7 @@ pub mod parser;
 pub mod pkg;
 pub mod receipt;
 pub mod runtime_guard;
+pub mod smt;
 pub mod tools;
 pub mod verify;
 pub mod vm;

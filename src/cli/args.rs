@@ -150,6 +150,33 @@ pub enum Cmd {
 
     /// Bijective dual-view formatter (`ilo fmt --clear` <-> `ilo fmt --dense`).
     Fmt(FmtArgs),
+
+    /// Opt-in static contract & effect prover (`ilo prove <file> [--smt2] [--json]`).
+    Prove(ProveArgs),
+}
+
+// ── Prove ─────────────────────────────────────────────────────────────────────
+
+#[derive(Args, Debug)]
+pub struct ProveArgs {
+    /// Source file to prove.
+    pub source: String,
+
+    /// Emit real SMT-LIB2 verification conditions (e.g. `ilo prove f.@ --smt2`).
+    #[arg(long)]
+    pub smt2: bool,
+
+    /// External SMT solver backend: `auto` (use z3 if on PATH), `none` (interval-only), or `z3`.
+    #[arg(long, default_value = "auto")]
+    pub solver: String,
+
+    /// Per-obligation SMT solver timeout in milliseconds.
+    #[arg(long = "timeout-ms", default_value_t = 2000)]
+    pub timeout_ms: u64,
+
+    /// Enable strict verification mode (promotes non-overridable & strict checks).
+    #[arg(long)]
+    pub strict: bool,
 }
 
 // ── Diff ──────────────────────────────────────────────────────────────────────

@@ -66,7 +66,8 @@ test step { ok step 5 11 }
 ```
 
 - **Doc tests:** `ilo test --doc <file.md> [--json]` verifies fenced `ilo` / `@` blocks (`ignore` / `compile_fail` supported).
-- **Zero-Docker `ilo mcp` (`ilo_sandbox_run`):** Exposes `check` (JSON), `run` (sandboxed by default), `explain`, `fix`, `skill`, and `ilo_sandbox_run` (`sandbox=true`, `strict=true`, `max_steps=100000`, `#observe`, external-key HMAC receipts bound to `stdout` + observations).
+- **Zero-Docker `ilo mcp` (`ilo_sandbox_run`, `ilo_prove`):** Exposes `check` (JSON), `run` (sandboxed by default), `explain`, `fix`, `skill`, `ilo_prove` (hybrid interval + Z3 SMT prover with counterexamples), and `ilo_sandbox_run` (`sandbox=true`, `strict=true`, `max_steps=100000`, `#observe`, external-key HMAC receipts bound to `stdout` + observations).
+- **Opt-in Tier 3 prover (`ilo prove`):** `ilo prove <file.@> [--json] [--smt2] [--solver auto|none|z3] [--timeout-ms 2000]` discharges `req`/`ens` obligations via `interval.rs` first, then translates remaining obligations to real SMT-LIB2 (`QF_LRA`/`QF_NRA`) and invokes `z3` when available (`proved-smt` or concrete `counterexample` model).
 
 ## Anti-Shortcut Rules
 
