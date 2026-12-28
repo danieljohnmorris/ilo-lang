@@ -74,26 +74,30 @@ that read `ok` / `error` keep working.
 
 ### `ilo check`
 
-One diagnostic JSON object per error / warning to **stderr** (NDJSON — one
-JSON object per line). Exit code is `0` on a clean check, `1` if any error
-fired.
-
-Each object has the shape:
+Emits a single `schemaVersion: 1` JSON envelope on **stdout** (respecting
+`--compact` / `--no-compact` / `AGENT_ENV_SIGNALS`). Exit code is `0` on a
+clean check, `1` if any error fired (or warning under `--strict`).
 
 ```json
 {
-  "severity": "error" | "warning",
-  "code": "ILO-XXXX",
-  "message": "<human-readable summary>",
-  "suggestion": "<prose hint>",
-  "labels": [{ "start": 0, "end": 3, "line": 1, "col": 1, "primary": true, "message": "" }],
-  "notes": ["in function 'f'"],
-  "fix_plan": {
-    "path": "src/foo.ilo",
-    "edits": [
-      { "line_range": [1, 1], "before": "xyzz", "after": "x" }
-    ]
-  }
+  "schemaVersion": 1,
+  "ok": true | false,
+  "diagnostics": [
+    {
+      "severity": "error" | "warning",
+      "code": "ILO-XXXX",
+      "message": "<human-readable summary>",
+      "suggestion": "<prose hint>",
+      "labels": [{ "start": 0, "end": 3, "line": 1, "col": 1, "primary": true, "message": "" }],
+      "notes": ["in function 'f'"],
+      "fix_plan": {
+        "path": "src/foo.ilo",
+        "edits": [
+          { "line_range": [1, 1], "before": "xyzz", "after": "x" }
+        ]
+      }
+    }
+  ]
 }
 ```
 

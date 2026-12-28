@@ -152,23 +152,24 @@ fn check_verb_parse_error_does_not_crash() {
     );
 }
 
-/// `ilo check <file> --json` emits diagnostics as NDJSON (one JSON object
-/// per line) on stderr.
+/// `ilo check <file> --json` emits a `schemaVersion: 1` envelope on stdout.
 #[test]
 fn check_verb_json_flag_emits_json_diagnostics() {
     let (_dir, path) = write_temp_ilo("f>n;\"hello\"");
-    let (ok, _stdout, stderr) = run_args(&["check", path.to_str().unwrap(), "--json"]);
+    let (ok, stdout, stderr) = run_args(&["check", path.to_str().unwrap(), "--json"]);
     assert!(!ok);
-    // First non-empty line should be valid JSON with at least a `code` or `message` field.
-    let first = stderr
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .expect("expected at least one diagnostic line");
-    let parsed: serde_json::Value =
-        serde_json::from_str(first).expect("check --json diagnostic should be valid JSON");
+    let env: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("check --json stdout should be valid JSON envelope: {e}\nstdout: {stdout}\nstderr: {stderr}")
+    });
+    assert_eq!(env["schemaVersion"], 1);
+    assert_eq!(env["ok"], false);
+    let diags = env["diagnostics"]
+        .as_array()
+        .expect("envelope diagnostics should be an array");
+    let first = diags.first().expect("expected at least one diagnostic");
     assert!(
-        parsed.get("code").is_some() || parsed.get("message").is_some(),
-        "diagnostic JSON should have code/message field; got: {parsed}"
+        first.get("code").is_some() || first.get("message").is_some(),
+        "diagnostic JSON should have code/message field; got: {first}"
     );
 }
 
@@ -244,26 +245,29 @@ fn check_verb_strict_elevates_t033_to_exit_failure() {
 #[test]
 fn check_verb_strict_json_keeps_warning_severity() {
     let (_dir, path) = write_temp_ilo("f>n;fmt \"x={}\" 1;42");
-    let (ok, _stdout, stderr) = run_args(&["check", path.to_str().unwrap(), "--strict", "--json"]);
+    let (ok, stdout, stderr) = run_args(&["check", path.to_str().unwrap(), "--strict", "--json"]);
     assert!(
         !ok,
-        "--strict --json should exit non-zero on warning-only file; stderr: {stderr}"
+        "--strict --json should exit non-zero on warning-only file; stdout: {stdout} stderr: {stderr}"
     );
-    let first = stderr
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .expect("expected at least one diagnostic line");
-    let parsed: serde_json::Value =
-        serde_json::from_str(first).expect("check --json diagnostic should be valid JSON");
+    let env: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("check --json stdout should be valid JSON envelope: {e}\nstdout: {stdout}\nstderr: {stderr}")
+    });
+    assert_eq!(env["schemaVersion"], 1);
+    assert_eq!(env["ok"], false);
+    let first = env["diagnostics"]
+        .as_array()
+        .and_then(|a| a.first())
+        .expect("expected at least one diagnostic");
     assert_eq!(
-        parsed.get("severity").and_then(|v| v.as_str()),
+        first.get("severity").and_then(|v| v.as_str()),
         Some("warning"),
-        "JSON severity must stay 'warning' under --strict; got: {parsed}"
+        "JSON severity must stay 'warning' under --strict; got: {first}"
     );
     assert_eq!(
-        parsed.get("code").and_then(|v| v.as_str()),
+        first.get("code").and_then(|v| v.as_str()),
         Some("ILO-T032"),
-        "expected ILO-T032 diagnostic; got: {parsed}"
+        "expected ILO-T032 diagnostic; got: {first}"
     );
 }
 

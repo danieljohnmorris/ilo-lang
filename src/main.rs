@@ -4161,6 +4161,7 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
                 &c.source,
                 mode,
                 explicit_json,
+                ilo::output_mode::resolve_compact_json(cli.global.compact, cli.global.no_compact),
                 c.strict,
                 c.show_effects,
                 c.obligations,
@@ -5205,6 +5206,7 @@ fn check_cmd(
     source_arg: &str,
     mode: OutputMode,
     explicit_json: bool,
+    compact: bool,
     strict: bool,
     show_effects: bool,
     show_obligations: bool,
@@ -5214,6 +5216,20 @@ fn check_cmd(
     cross_engine: bool,
     summary_out: Option<&str>,
 ) -> i32 {
+    let mut json_diags: Vec<Diagnostic> = Vec::new();
+    let mut emit_diag = |d: &Diagnostic| {
+        if explicit_json {
+            json_diags.push(d.clone());
+        } else {
+            report_diagnostic(d, mode);
+        }
+    };
+    let flush_envelope = |ok: bool, diags: &[Diagnostic]| {
+        if explicit_json {
+            let env = ilo::diagnostic::json::render_envelope(ok, diags);
+            println!("{}", ilo::output_mode::format_json(&env, compact));
+        }
+    };
     // Read source from file or treat as inline code.
     let (source, is_file) = if std::path::Path::new(source_arg).is_file() {
         maybe_warn_ilo_ext(source_arg);
@@ -5261,8 +5277,9 @@ fn check_cmd(
         match ilo::clear::parse_clear(&source) {
             Ok(p) => (p, Vec::new()),
             Err(msg) => {
-                let d = Diagnostic::error(msg).with_code("ILO-P001");
-                report_diagnostic(&enrich(d), mode);
+                let d = enrich(Diagnostic::error(msg).with_code("ILO-P001"));
+                emit_diag(&d);
+                flush_envelope(false, &json_diags);
                 return 1;
             }
         }
@@ -5270,7 +5287,9 @@ fn check_cmd(
         let tokens = match lexer::lex(&source) {
             Ok(t) => t,
             Err(e) => {
-                report_diagnostic(&enrich(Diagnostic::from(&e)), mode);
+                let d = enrich(Diagnostic::from(&e));
+                emit_diag(&d);
+                flush_envelope(false, &json_diags);
                 return 1;
             }
         };
@@ -5318,13 +5337,14 @@ fn check_cmd(
             BuildTarget::default(),
         );
         for d in import_diagnostics {
-            report_diagnostic(&d, mode);
+            emit_diag(&d);
             had_errors = true;
         }
     }
 
     for e in &parse_errors {
-        report_diagnostic(&enrich(Diagnostic::from(e)), mode);
+        let d = enrich(Diagnostic::from(e));
+        emit_diag(&d);
         had_errors = true;
     }
 
@@ -5340,11 +5360,12 @@ fn check_cmd(
         } else {
             had_warnings = true;
         }
-        report_diagnostic(&diag, mode);
+        emit_diag(&diag);
     }
     if !verify_result.errors.is_empty() {
         for e in &verify_result.errors {
-            report_diagnostic(&enrich(Diagnostic::from(e)), mode);
+            let d = enrich(Diagnostic::from(e));
+            emit_diag(&d);
         }
         had_errors = true;
     }
@@ -5386,7 +5407,8 @@ fn check_cmd(
             engines_verified = report.engines_verified;
             raw_observations = report.observations;
             for d in report.diagnostics {
-                report_diagnostic(&enrich(d), mode);
+                let d = enrich(d);
+                emit_diag(&d);
             }
             if report.had_errors {
                 had_errors = true;
@@ -5437,16 +5459,14 @@ fn check_cmd(
                                     interpreter::Value::Err(inner) => {
                                         let exp_val = literal_to_value(expected_lit);
                                         if inner.as_ref() != &exp_val {
-                                            report_diagnostic(
-                                                &enrich(
-                                                    Diagnostic::error(format!(
-                                                        "test '{}': {} returned ^{}, expected ^{}",
-                                                        fn_name, call_desc, inner, exp_val
-                                                    ))
-                                                    .with_code("ILO-T050"),
-                                                ),
-                                                mode,
+                                            let d = enrich(
+                                                Diagnostic::error(format!(
+                                                    "test '{}': {} returned ^{}, expected ^{}",
+                                                    fn_name, call_desc, inner, exp_val
+                                                ))
+                                                .with_code("ILO-T050"),
                                             );
+                                            emit_diag(&d);
                                             had_errors = true;
                                         } else {
                                             tests_passed += 1;
@@ -5461,18 +5481,16 @@ fn check_cmd(
                                     }
                                     _ => {
                                         // Expected error but got Ok.
-                                        report_diagnostic(
-                                            &enrich(
-                                                Diagnostic::error(format!(
-                                                    "test '{}': expected error ^{} but got {}",
-                                                    fn_name,
-                                                    format_literal(expected_lit),
-                                                    result
-                                                ))
-                                                .with_code("ILO-T050"),
-                                            ),
-                                            mode,
+                                        let d = enrich(
+                                            Diagnostic::error(format!(
+                                                "test '{}': expected error ^{} but got {}",
+                                                fn_name,
+                                                format_literal(expected_lit),
+                                                result
+                                            ))
+                                            .with_code("ILO-T050"),
                                         );
+                                        emit_diag(&d);
                                         had_errors = true;
                                     }
                                 }
@@ -5483,16 +5501,14 @@ fn check_cmd(
                                     other => other,
                                 };
                                 if actual_val != &exp_val {
-                                    report_diagnostic(
-                                        &enrich(
-                                            Diagnostic::error(format!(
-                                                "test '{}': {} returned {}, expected {}",
-                                                fn_name, call_desc, result, exp_val
-                                            ))
-                                            .with_code("ILO-T050"),
-                                        ),
-                                        mode,
+                                    let d = enrich(
+                                        Diagnostic::error(format!(
+                                            "test '{}': {} returned {}, expected {}",
+                                            fn_name, call_desc, result, exp_val
+                                        ))
+                                        .with_code("ILO-T050"),
                                     );
+                                    emit_diag(&d);
                                     had_errors = true;
                                 } else {
                                     tests_passed += 1;
@@ -5508,16 +5524,14 @@ fn check_cmd(
                         }
                         Err(e) => {
                             // Runtime error during test evaluation.
-                            report_diagnostic(
-                                &enrich(
-                                    Diagnostic::error(format!(
-                                        "test '{}': {} evaluation error: {}",
-                                        fn_name, call_desc, e
-                                    ))
-                                    .with_code("ILO-T050"),
-                                ),
-                                mode,
+                            let d = enrich(
+                                Diagnostic::error(format!(
+                                    "test '{}': {} evaluation error: {}",
+                                    fn_name, call_desc, e
+                                ))
+                                .with_code("ILO-T050"),
                             );
+                            emit_diag(&d);
                             had_errors = true;
                         }
                     }
@@ -5601,6 +5615,7 @@ fn check_cmd(
     }
 
     if had_errors || (strict && had_warnings) {
+        flush_envelope(false, &json_diags);
         return 1;
     }
 
@@ -5612,7 +5627,8 @@ fn check_cmd(
                     .to_string(),
             )
             .with_code("ILO-R702");
-            report_diagnostic(&d, mode);
+            emit_diag(&d);
+            flush_envelope(false, &json_diags);
             return 1;
         }
         let source_bytes = match std::fs::read(source_arg) {
@@ -5623,7 +5639,8 @@ fn check_cmd(
                     source_arg, e
                 ))
                 .with_code("ILO-R702");
-                report_diagnostic(&d, mode);
+                emit_diag(&d);
+                flush_envelope(false, &json_diags);
                 return 1;
             }
         };
@@ -5644,11 +5661,13 @@ fn check_cmd(
             key_path.map(std::path::Path::new),
         ) {
             let d = Diagnostic::error(e.message).with_code(e.code);
-            report_diagnostic(&d, mode);
+            emit_diag(&d);
+            flush_envelope(false, &json_diags);
             return 1;
         }
     }
 
+    flush_envelope(true, &json_diags);
     0
 }
 

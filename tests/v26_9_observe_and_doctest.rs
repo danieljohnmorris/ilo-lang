@@ -87,26 +87,28 @@ test triple { ok triple 4 12 }
 ";
     std::fs::write(&src_path, src).unwrap();
 
-    let (ok, stdout, stderr) = run_ilo(&["check", "--json", src_path.to_str().unwrap()]);
+    let (ok, stdout, stderr) =
+        run_ilo(&["check", "--json", "--compact", src_path.to_str().unwrap()]);
     assert!(
         ok,
         "ilo check --json must pass; stdout={stdout} stderr={stderr}"
     );
 
-    let lines: Vec<serde_json::Value> = stdout
+    let obs_lines: Vec<serde_json::Value> = stdout
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).expect("each observe line must be valid JSON"))
+        .map(|l| serde_json::from_str(l).expect("each stdout line must be valid JSON"))
+        .filter(|v: &serde_json::Value| v["kind"] == "observe")
         .collect();
     assert_eq!(
-        lines.len(),
+        obs_lines.len(),
         1,
-        "expected 1 shadow-test observe event; got {lines:?}"
+        "expected 1 shadow-test observe event; got {obs_lines:?}"
     );
-    assert_eq!(lines[0]["kind"], "observe");
-    assert_eq!(lines[0]["label"], "tripled");
-    assert_eq!(lines[0]["value"], 12);
-    assert_eq!(lines[0]["line"], 2);
+    assert_eq!(obs_lines[0]["kind"], "observe");
+    assert_eq!(obs_lines[0]["label"], "tripled");
+    assert_eq!(obs_lines[0]["value"], 12);
+    assert_eq!(obs_lines[0]["line"], 2);
 }
 
 // ── 3. Bare `#` remains a lex error (no syntax regression) ───────────────────
