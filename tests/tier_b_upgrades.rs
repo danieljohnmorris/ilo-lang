@@ -142,3 +142,50 @@ fn ilo_fix_json_respects_compact_and_no_compact() {
     let json_full: serde_json::Value = serde_json::from_str(&stdout_full).unwrap();
     assert_eq!(json_full["schemaVersion"], 1);
 }
+
+#[test]
+fn effect_mocks_are_deterministic_and_strictly_scoped() {
+    use ilo::effect_mock::{self, EffectMocks};
+
+    assert!(!effect_mock::is_active());
+    assert!(effect_mock::fs_read("/virtual/a.txt").is_none());
+
+    {
+        let mocks = EffectMocks::new()
+            .with_fs("/virtual/a.txt", "hello-mock")
+            .with_http("https://example.test/data", "{\"ok\":true}")
+            .with_time_ms(1_700_000_000_000)
+            .with_rand_seq([0.25, 0.75]);
+        let _guard = effect_mock::enter_effect_mocks(mocks);
+
+        assert!(effect_mock::is_active());
+        assert_eq!(
+            effect_mock::fs_read("/virtual/a.txt").as_deref(),
+            Some("hello-mock")
+        );
+        assert!(effect_mock::fs_write(
+            "/virtual/b.txt",
+            "written".to_string()
+        ));
+        assert_eq!(
+            effect_mock::fs_read("/virtual/b.txt").as_deref(),
+            Some("written")
+        );
+        assert_eq!(
+            effect_mock::http_get("https://example.test/data").as_deref(),
+            Some("{\"ok\":true}")
+        );
+        assert_eq!(effect_mock::time_now_ms(), Some(1_700_000_000_000));
+        assert_eq!(effect_mock::rand_next(), Some(0.25));
+        assert_eq!(effect_mock::rand_next(), Some(0.75));
+        assert_eq!(effect_mock::rand_next(), None);
+        assert!(effect_mock::http_get("https://unmocked.test").is_none());
+    }
+
+    // RAII guard dropped: mocks must be completely gone.
+    assert!(!effect_mock::is_active());
+    assert!(effect_mock::fs_read("/virtual/a.txt").is_none());
+    assert!(!effect_mock::fs_write("/virtual/c.txt", "nope".to_string()));
+    assert!(effect_mock::time_now_ms().is_none());
+    assert!(effect_mock::rand_next().is_none());
+}

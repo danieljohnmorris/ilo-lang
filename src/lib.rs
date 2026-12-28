@@ -13,6 +13,7 @@ pub mod cross_engine;
 pub mod diagnostic;
 pub mod diff_gate;
 pub mod doc_test;
+pub mod effect_mock;
 pub mod facts;
 pub mod graph;
 pub mod interval;
