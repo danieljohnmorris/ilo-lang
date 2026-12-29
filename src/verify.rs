@@ -1353,6 +1353,7 @@ const BUILTINS: &[(&str, &[&str], &str)] = &[
     ("jkeys", &["t", "t"], "R (L t) t"),
     ("jdmp", &["any"], "t"),
     ("prnt", &["any"], "any"),
+    ("prnt-u32-le", &["L n"], "n"),
     ("fmt", &["t"], "t"), // variadic: fmt template arg1 arg2 … — checked specially
     ("fmt2", &["n", "n"], "t"),
     ("jpar", &["t"], "R ? t"),

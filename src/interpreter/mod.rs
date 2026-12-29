@@ -8609,6 +8609,38 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
         println!("{s}");
         return Ok(v);
     }
+    if builtin == Some(Builtin::PrntU32Le) && args.len() == 1 {
+        use std::io::Write as _;
+        let list = match &args[0] {
+            Value::List(l) => l,
+            other => {
+                return Err(RuntimeError::new(
+                    "ILO-R009",
+                    format!("prnt-u32-le requires a list of numbers, got {other:?}"),
+                ));
+            }
+        };
+        let mut buf = Vec::with_capacity(list.len() * 4);
+        for item in list.iter() {
+            match item {
+                Value::Number(n) => buf.extend_from_slice(&(*n as u32).to_le_bytes()),
+                other => {
+                    return Err(RuntimeError::new(
+                        "ILO-R009",
+                        format!("prnt-u32-le element must be a number, got {other:?}"),
+                    ));
+                }
+            }
+        }
+        crate::runtime_guard::record_output(buf.len());
+        let stdout = std::io::stdout();
+        let mut handle = stdout.lock();
+        handle
+            .write_all(&buf)
+            .and_then(|()| handle.flush())
+            .map_err(|e| RuntimeError::new("ILO-R019", format!("prnt-u32-le: {e}")))?;
+        return Ok(Value::Number(buf.len() as f64));
+    }
     if builtin == Some(Builtin::Jdmp) && args.len() == 1 {
         let json_val = value_to_json(&args[0]);
         return Ok(Value::Text(Arc::new(json_val.to_string())));
