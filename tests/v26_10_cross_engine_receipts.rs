@@ -318,7 +318,7 @@ fn engine_disagreement_emits_ilo_r703_json_diff_exits_nonzero_and_refuses_receip
     let key_path = write_test_key(&key_dir, "k.key", 'c');
 
     // 1. Simulated interp vs vm divergence through real CLI binary.
-    let (ok_vm, _, stderr_vm) = run_ilo(
+    let (ok_vm, stdout_vm, stderr_vm) = run_ilo(
         &[
             "check",
             "--cross-engine",
@@ -338,11 +338,13 @@ fn engine_disagreement_emits_ilo_r703_json_diff_exits_nonzero_and_refuses_receip
         "receipt MUST NOT be written on ILO-R703 engine disagreement"
     );
 
-    let diags: Vec<serde_json::Value> = stderr_vm
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).expect("diagnostic line must be valid JSON"))
-        .collect();
+    let env: serde_json::Value = serde_json::from_str(&stdout_vm).unwrap_or_else(|e| {
+        panic!("expected schemaVersion: 1 JSON envelope on stdout: {e}\nstdout={stdout_vm}\nstderr={stderr_vm}")
+    });
+    assert_eq!(env["schemaVersion"], 1);
+    let diags = env["diagnostics"]
+        .as_array()
+        .expect("envelope diagnostics must be an array");
     let r703 = diags
         .iter()
         .find(|d| d["code"] == "ILO-R703")
@@ -366,7 +368,7 @@ fn engine_disagreement_emits_ilo_r703_json_diff_exits_nonzero_and_refuses_receip
     // 2. Simulated interp vs jit divergence (when cranelift feature is enabled).
     #[cfg(feature = "cranelift")]
     {
-        let (ok_jit, _, stderr_jit) = run_ilo(
+        let (ok_jit, stdout_jit, stderr_jit) = run_ilo(
             &[
                 "check",
                 "--cross-engine",
@@ -385,11 +387,13 @@ fn engine_disagreement_emits_ilo_r703_json_diff_exits_nonzero_and_refuses_receip
             !receipt_path.exists(),
             "receipt MUST NOT be written on JIT disagreement"
         );
-        let jit_diags: Vec<serde_json::Value> = stderr_jit
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).expect("valid JSON diagnostic"))
-            .collect();
+        let jit_env: serde_json::Value = serde_json::from_str(&stdout_jit).unwrap_or_else(|e| {
+            panic!("expected schemaVersion: 1 JSON envelope on stdout: {e}\nstdout={stdout_jit}\nstderr={stderr_jit}")
+        });
+        assert_eq!(jit_env["schemaVersion"], 1);
+        let jit_diags = jit_env["diagnostics"]
+            .as_array()
+            .expect("envelope diagnostics must be an array");
         let jit_r703 = jit_diags
             .iter()
             .find(|d| d["code"] == "ILO-R703")

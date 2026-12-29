@@ -701,6 +701,15 @@ pub fn run_sandbox(args: &Value, ilo_exe: &Path) -> SandboxRunPayload {
     };
 
     let mut diagnostics = parse_stderr_diagnostics(&String::from_utf8_lossy(&check_out.stderr));
+    let check_stdout_str = String::from_utf8_lossy(&check_out.stdout);
+    let mut check_stdout_is_envelope = false;
+    if let Ok(env) = serde_json::from_str::<Value>(&check_stdout_str)
+        && env.get("schemaVersion").and_then(|v| v.as_u64()) == Some(1)
+        && let Some(env_diags) = env.get("diagnostics").and_then(|v| v.as_array())
+    {
+        diagnostics.extend(env_diags.iter().cloned());
+        check_stdout_is_envelope = true;
+    }
     let mut observations: Vec<Value> = Vec::new();
     let mut obligations: Vec<Value> = Vec::new();
     let mut stdout_lines: Vec<String> = Vec::new();
@@ -730,28 +739,30 @@ pub fn run_sandbox(args: &Value, ilo_exe: &Path) -> SandboxRunPayload {
     }
 
     // Collect any non-observe stdout lines emitted during shadow test execution.
-    for line in String::from_utf8_lossy(&check_out.stdout).lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            if v.get("kind").and_then(|k| k.as_str()) == Some("observe") {
-                if !summary_path.exists() {
-                    observations.push(v);
-                }
+    if !check_stdout_is_envelope {
+        for line in check_stdout_str.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            if v.get("kind").and_then(|k| k.as_str()) == Some("contract_obligations") {
-                if obligations.is_empty()
-                    && let Some(arr) = v.get("obligations").and_then(|o| o.as_array())
-                {
-                    obligations.extend(arr.iter().cloned());
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                if v.get("kind").and_then(|k| k.as_str()) == Some("observe") {
+                    if !summary_path.exists() {
+                        observations.push(v);
+                    }
+                    continue;
                 }
-                continue;
+                if v.get("kind").and_then(|k| k.as_str()) == Some("contract_obligations") {
+                    if obligations.is_empty()
+                        && let Some(arr) = v.get("obligations").and_then(|o| o.as_array())
+                    {
+                        obligations.extend(arr.iter().cloned());
+                    }
+                    continue;
+                }
             }
+            stdout_lines.push(line.to_string());
         }
-        stdout_lines.push(line.to_string());
     }
 
     if !check_out.status.success() {
