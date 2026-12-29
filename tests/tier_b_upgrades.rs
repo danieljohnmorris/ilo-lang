@@ -269,3 +269,26 @@ fn interpreter_builtins_use_effect_mocks_and_fail_closed_when_unmocked() {
         other => panic!("expected Ok(mock-http-body), got {other:?}"),
     }
 }
+
+#[test]
+fn prnt_u32_le_writes_raw_little_endian_bytes_to_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bin.@");
+    std::fs::write(&path, "main>n;prnt-u32-le [0 16711680]\n").unwrap();
+
+    let out = Command::new(ilo_bin())
+        .args(["run", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00];
+    assert!(
+        out.stdout.starts_with(&expected),
+        "expected stdout to start with {expected:?}, got {:?}",
+        out.stdout
+    );
+}

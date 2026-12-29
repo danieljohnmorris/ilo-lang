@@ -148,6 +148,9 @@ pub enum Builtin {
     Wro,
     Wrl,
     Prnt,
+    /// `prnt-u32-le xs:L n>n` — write each number in `xs` to stdout as a 32-bit
+    /// little-endian unsigned integer (`u32::to_le_bytes`). Returns bytes written.
+    PrntU32Le,
     Env,
     /// `world > World` — return the current capability World value.
     /// Zero args; reads from the runtime's active `Caps`.
@@ -705,6 +708,7 @@ impl Builtin {
             "wro" => Some(Builtin::Wro),
             "wrl" => Some(Builtin::Wrl),
             "prnt" => Some(Builtin::Prnt),
+            "prnt-u32-le" => Some(Builtin::PrntU32Le),
             "env" => Some(Builtin::Env),
             "env-or" => Some(Builtin::EnvOr),
             "zgunzip" => Some(Builtin::Zgunzip),
@@ -953,6 +957,7 @@ impl Builtin {
             Builtin::Wro => "wro",
             Builtin::Wrl => "wrl",
             Builtin::Prnt => "prnt",
+            Builtin::PrntU32Le => "prnt-u32-le",
             Builtin::Env => "env",
             Builtin::EnvOr => "env-or",
             Builtin::Zgunzip => "zgunzip",
@@ -1139,6 +1144,7 @@ impl Builtin {
             | Builtin::Isdir => Some(Effect::Fs),
             // Console / env / concurrency I/O
             Builtin::Prnt
+            | Builtin::PrntU32Le
             | Builtin::Env
             | Builtin::EnvOr
             | Builtin::EnvAll
@@ -1259,6 +1265,7 @@ impl Builtin {
         Builtin::Wro,
         Builtin::Wrl,
         Builtin::Prnt,
+        Builtin::PrntU32Le,
         Builtin::Env,
         Builtin::EnvOr,
         Builtin::Zgunzip,
