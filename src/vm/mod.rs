@@ -678,6 +678,9 @@ pub(crate) fn is_tree_bridge_eligible(b: crate::builtins::Builtin, argc: usize) 
         // the standard non-Result bridge path.
         (Builtin::Fsize, 1) => true,
         (Builtin::Mtime, 1) => true,
+        // Raw little-endian u32 stdout writer — tree-bridge keeps cross-engine parity
+        // across VM, Cranelift JIT, and Cranelift AOT without a dedicated opcode.
+        (Builtin::PrntU32Le, 1) => true,
         (Builtin::Isfile, 1) => true,
         (Builtin::Isdir, 1) => true,
         // `tz-offset tz epoch` — 2-arg, no FnRef, returns R n t. Tree-bridge
