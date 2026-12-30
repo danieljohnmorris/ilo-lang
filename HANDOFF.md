@@ -1,7 +1,7 @@
 # ilo v2.0.0 Handoff
 
 Updated: 2026-12-30
-Active repo: `/Users/dan/code/future-of-agents/ilo-v26.13-work` (`main` @ `aef2bda9`, clean worktree)
+Active repo: `/Users/dan/code/future-of-agents/ilo-v26.13-work` (`main` @ `36bc7dbb`, clean worktree)
 Untouched checkout: `/Users/dan/code/future-of-agents/ilo` (`experiment/compact-spec` @ `69565d44`, 54 uncommitted files — left untouched; `bench/JOURNEY.md` and `bench/MANIFESTO-METRIC.md` are already present in `ilo-v26.13-work/bench/`).
 Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/comparators/emery-cars/ilo/`
 
@@ -23,6 +23,11 @@ Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/compa
 - **PR #848 (`7bb03736`)**: `docs(bench): record Phase 3 emery-cars local benchmark results and update HANDOFF`
 - **PR #849 (`f9b8ed50`)**: `perf(cranelift): inline native math IR, flow-sensitive typing, and leaf inlining`
 - **PR #850 (`aef2bda9`)**: `feat(rust-backend): add i64 specialization, prnt-u32-le fusion, and general types/HOFs` (interval-bounded `i64` specialization using `i128` analysis, zero-alloc row-buffer fusion, records/Option/Result/Match/Maps/text+list+fs builtins/HOF closures, runtime `O_NOFOLLOW` fs capability gating)
+- **PR #851 (`3174b8d4`)**: `docs(bench): record PR #849/#850 speedup benchmarks and update HANDOFF`
+- **PR #852 (`3034e80a`)**: `fix(parser,verify,diag): resolve Exp J authoring traps (builtin shadowing, =name slips, infix &/|, nested ?h)`
+- **PR #853 (`7e471898`)**: `chore: remove stale Zero v1 compat files and doc references`
+- **PR #854 (`f49a756f`)**: `feat(rust-backend,fmt): add rdin/rdinl/slc/fmt2/default-on-err to --rs and fix dense call-arg parens`
+- **PR #855 (`36bc7dbb`)**: `feat(clear,fmt,rust-backend): expose ilo -ai --clear, fix dense fmt, and support untyped brace lambdas + flat in --rs`
 
 ## Benchmarks
 
@@ -37,6 +42,14 @@ Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/compa
 - **`qwen4` Phase 3A Dual-View A/B** — saved in `bench/results/phase3a-qwen4-2026-12-29.md`:
   - **`ilo-dense`**: **5/10 `pass@1`** (`T5=21–49` tokens, `2.5s–7.4s` on 4/5 passing tasks)
   - **`ilo-clear`**: 0/10 `pass@1`
+- **Experiment J v3 (unseen seeds `1001`–`1002`, 4 kernel workloads, structured `ilo check --json` + `fix_plan` repair + repeat-code early-stop)** — full log in `research/agent-language-lab/RESULTS.md` (`48/48` independent verification checks passing):
+  - **`agy_helium` (`ilo_clear`)**: **4/4 (100%) first-pass verified** (`0` repairs, `297 ms` tool ms vs Python `1,100 ms`).
+  - **`spark3` & `spark1_nemochonk`**: `ilo_clear` beat dense `.@` `4–5×` on tokens per verified success (`2/4` vs `1/4`); repeat-code early-stop cut `spark4_ilo` dense `ilo` token spend by `42%`.
+- **`iloBench v2` (6 real-world domains × 11 installed languages + prompt ablation + native AOT/`--rs`)** — harness in `bench/ilobench_v2/`, full report in `bench/results/ilobench-v2-report.md`:
+  - **11-language matrix (`agy_helium`, 66 jobs, `65/66` verified)**: `ilo` (`10.65 ms`) and `ilo_clear` (`10.87 ms`) are the **#1 fastest check+exec loop** (beating Bash `15.2 ms`, Ruby `18.1 ms`, Node `56.1 ms`, Python `66.5 ms`, Go `137.1 ms`, TypeScript `137.1 ms`, Rust `191.4 ms`, Zig `4,791 ms`). Dense `ilo` (`379` median `o200k_base` tokens) is smaller than TypeScript (`390`), PHP (`392`), Rust (`416`), Go (`560`), and Zig (`826`).
+  - **Prompt ablation (`zero` / `minimal` / `full ai.txt`)**: `full ai.txt` (~1,200 tok) beats `minimal` (~200 tok) on both pass rate and total generation cost (`3/3` first-pass, `0` repairs, `3.1×` fewer emitted tokens on `agy_helium`). Zero-prompt dense `.@` is `0/6` across Helium & Hydrogen.
+  - **Official `ilo -ai --clear` spec (`clear-spec.md`, PR #855)**: across all 6 domains (`agy_helium`), maintained **6/6 verified** while cutting avg repairs `-45%` (`1.83 → 1.00`), emitted tokens `T5` `-44%` (`4,472 → 2,511`), reasoning tokens `T6` `-31%` (`5,181 → 3,574`), source `o200k_base` `-27%` (`651 → 473`), and VM exec `-22%` (`5.27 → 4.13 ms`).
+  - **Native speed across all 6 domains (`n=9` median, exact stdout verified)**: **`ilo build --rs`** compiled **6/6 domains** at **`2.14 ms` median** — outright beating hand-generated **Rust (`2.52 ms`)**, **Zig (`2.32 ms`)**, and **Go (`2.95 ms`)**; standalone **Cranelift AOT (`ilo build`)** hit **`5.55 ms` median** (`3.5×` faster than Python `19.72 ms`).
 
 ## Ecosystem / Playground
 
