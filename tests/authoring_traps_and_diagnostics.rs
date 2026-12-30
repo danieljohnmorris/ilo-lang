@@ -44,15 +44,23 @@ sum-plus-one xs:L n>n
   sum = sum xs
   >= sum 100 sum
   + sum 1
+brace-let-len x:n>n
+  len = >x 0{+len [1 2] 1}{0}
+  len
+list-shadow>L n
+  sum = 7
+  [sum 5]
 add2 x:n y:n>n; + x y
 main>t
   a = checked-add 2 3
   b = checked-add 2147483647 1
   c = checked-add -2147483648 -1
   d = sum-plus-one [10 20 30]
+  f = brace-let-len 1
+  g = sum (list-shadow)
   sum = 7
   e = add2 sum 5
-  cat [a b c (str d) (str e)] "|"
+  cat [a b c (str d) (str e) (str f) (str g)] "|"
 "#;
     let (ok, json) = check_json("sum_shadow", src);
     assert!(ok, "expected sum shadowing to pass check: {json}");
@@ -69,7 +77,7 @@ main>t
     );
     assert_eq!(
         String::from_utf8_lossy(&run.stdout).trim(),
-        "5|ERR:overflow|ERR:underflow|61|12"
+        "5|ERR:overflow|ERR:underflow|61|12|3|12"
     );
 }
 

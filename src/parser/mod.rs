@@ -3148,7 +3148,6 @@ statement boundary; bind the chain to a local first. For example, split \
             ));
         }
         let value = self.parse_expr()?;
-        self.add_local_binding(&name);
 
         // ILO-469: record glued-`==` misparse sites for verify to hint on.
         if glued_double_eq {
@@ -3157,7 +3156,7 @@ statement boundary; bind the chain to a local first. For example, split \
 
         // Check if this is a ternary assignment: v=cond{then}{else}
         // or a conditional assignment: v=cond{body}
-        if self.peek() == Some(&Token::LBrace) && is_guard_eligible_condition(&value) {
+        let stmt = if self.peek() == Some(&Token::LBrace) && is_guard_eligible_condition(&value) {
             let then_body = self.parse_brace_body()?;
             if self.peek() == Some(&Token::LBrace) {
                 // Two brace blocks: v=cond{then}{else}
@@ -3165,29 +3164,37 @@ statement boundary; bind the chain to a local first. For example, split \
                 let else_body = self.parse_brace_body()?;
                 let then_expr = body_to_expr(then_body);
                 let else_expr = body_to_expr(else_body);
-                Ok(Stmt::Let {
-                    name,
+                Stmt::Let {
+                    name: name.clone(),
                     value: Expr::Ternary {
                         condition: Box::new(value),
                         then_expr: Box::new(then_expr),
                         else_expr: Box::new(else_expr),
                     },
-                })
+                }
             } else {
                 // Single brace block: v=cond{body} (conditional assignment)
                 // Desugar to: Guard { condition, body: [Let { name, value: last_expr }] }
                 let body_with_let = wrap_body_as_let(&name, then_body);
-                Ok(Stmt::Guard {
+                Stmt::Guard {
                     condition: value,
                     negated: false,
                     body: body_with_let,
                     else_body: None,
                     braceless: false,
-                })
+                }
             }
         } else {
-            Ok(Stmt::Let { name, value })
-        }
+            Stmt::Let {
+                name: name.clone(),
+                value,
+            }
+        };
+        // Register local binding only AFTER the full RHS (including any
+        // brace-form branches) has been parsed, so `len=>x 0{+len [1 2] 1}{0}`
+        // still resolves the inner `len` as the builtin call.
+        self.add_local_binding(&name);
+        Ok(stmt)
     }
 
     /// Lookahead: does the `{` at current position look like a map-literal
@@ -3260,6 +3267,7 @@ statement boundary; bind the chain to a local first. For example, split \
         // the bare-bool prefix ternary `?h a b` (no trailing `{`) keeps its
         // existing prefix-ternary semantics: only fires when a `{` follows.
         let subject = if let Some(Expr::Ref(name)) = &subject
+            && !self.is_local_binding(name)
             && let Some(&arity) = self.fn_arity.get(name)
             && arity > 0
             && self.looks_like_call_match_subject(arity)
@@ -4752,6 +4760,7 @@ statement boundary; bind the chain to a local first. For example, split \
         // inline without forcing the agent to rebind `r=fn args` first.
         let subject = if let Some(boxed) = &subject
             && let Expr::Ref(name) = boxed.as_ref()
+            && !self.is_local_binding(name)
             && let Some(&arity) = self.fn_arity.get(name)
             && arity > 0
             && self.looks_like_call_match_subject(arity)
@@ -5603,6 +5612,9 @@ or write `({fmt_name} \"...\" ...)` so its args are grouped."
             // calls. Mirroring `parse_call_arg`'s `for i in 0..arity` keeps
             // each list element to a single capped call.
             if self.ctx.no_whitespace_call {
+                if self.is_local_binding(&name) {
+                    return Ok(atom);
+                }
                 let arity = self.fn_arity.get(&name).copied().unwrap_or(0);
                 if arity == 0 || !self.can_start_operand() {
                     // Diagnostic-only fix for list-literal call traps: variadic
