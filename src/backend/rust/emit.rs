@@ -5013,6 +5013,20 @@ impl<'a> FnEmitter<'a> {
                                 RustTy::List(inner),
                             ))
                         }
+                        RustTy::ListUnknown => {
+                            let inner = match expected {
+                                Some(RustTy::List(i)) => (**i).clone(),
+                                _ => RustTy::Num,
+                            };
+                            let inner_str = inner.rust_type_str()?;
+                            let res_var = self.fresh_tmp("flat");
+                            Ok((
+                                format!(
+                                    "{{ let __xs: Vec<Vec<{inner_str}>> = ({xs}); let mut {res_var}: Vec<{inner_str}> = Vec::new(); for __sub in __xs.iter() {{ {res_var}.extend(__sub.iter().cloned()); }} {res_var} }}"
+                                ),
+                                RustTy::List(Box::new(inner)),
+                            ))
+                        }
                         _ => Err(unsupported("flat_non_nested_list")),
                     },
                     RustTy::ListUnknown => {
@@ -5085,28 +5099,48 @@ impl<'a> FnEmitter<'a> {
                 Ok((code, RustTy::List(Box::new(sig.ret))))
             }
             ("flt", 2) => {
-                let (fname, sig, cap_lets, cap_args, xs_code, elem_ty) =
+                let (fname, sig, cap_lets, cap_args, xs_code, elem_ty, xs_needs_ty) =
                     if self.hof_needs_item_types(&args[0], 1) {
-                        let (xs_code, xs_ty) = self.emit_expr(&args[1], false)?;
-                        let RustTy::List(inner) = xs_ty else {
-                            return Err(unsupported("flt_non_list"));
+                        let (xs_code, xs_ty) = self.emit_expr_hint(&args[1], false, expected)?;
+                        let (elem_ty, xs_needs_ty) = match xs_ty {
+                            RustTy::List(inner) => (*inner, false),
+                            RustTy::ListUnknown => match expected {
+                                Some(RustTy::List(inner)) => ((**inner).clone(), true),
+                                _ => return Err(unsupported("flt_non_list")),
+                            },
+                            _ => return Err(unsupported("flt_non_list")),
                         };
-                        let elem_ty = *inner;
                         let (fname, sig, cap_lets, cap_args) =
                             self.resolve_hof_callback(&args[0], 1, &[Some(elem_ty.clone())])?;
-                        (fname, sig, cap_lets, cap_args, xs_code, elem_ty)
+                        (
+                            fname,
+                            sig,
+                            cap_lets,
+                            cap_args,
+                            xs_code,
+                            elem_ty,
+                            xs_needs_ty,
+                        )
                     } else {
                         let (fname, sig, cap_lets, cap_args) =
                             self.resolve_hof_callback(&args[0], 1, &[])?;
                         let elem_hint = RustTy::List(Box::new(sig.params[0].1.clone()));
                         let (xs_code, xs_ty) =
                             self.emit_expr_hint(&args[1], false, Some(&elem_hint))?;
-                        let elem_ty = match xs_ty {
-                            RustTy::List(inner) => *inner,
-                            RustTy::ListUnknown => sig.params[0].1.clone(),
+                        let (elem_ty, xs_needs_ty) = match xs_ty {
+                            RustTy::List(inner) => (*inner, false),
+                            RustTy::ListUnknown => (sig.params[0].1.clone(), true),
                             _ => return Err(unsupported("flt_non_list")),
                         };
-                        (fname, sig, cap_lets, cap_args, xs_code, elem_ty)
+                        (
+                            fname,
+                            sig,
+                            cap_lets,
+                            cap_args,
+                            xs_code,
+                            elem_ty,
+                            xs_needs_ty,
+                        )
                     };
                 if sig.ret != RustTy::Bool {
                     return Err(unsupported("flt_non_bool_predicate"));
@@ -5125,8 +5159,15 @@ impl<'a> FnEmitter<'a> {
                 call_args.push(item_expr);
                 call_args.extend(cap_args);
                 let elem_str = elem_ty.rust_type_str()?;
+                let xs_bind = if xs_needs_ty {
+                    format!(
+                        "let __xs_owned: Vec<{elem_str}> = ({xs_code}); let __xs = &__xs_owned;"
+                    )
+                } else {
+                    format!("let __xs = &({xs_code});")
+                };
                 let code = format!(
-                    "{{ {cap_lets}let __xs = &({xs_code}); let mut {res_var}: Vec<{elem_str}> = Vec::new(); for {item_var} in __xs.iter() {{ let {item_var} = (*{item_var}).clone(); if {fname}({}) {{ {res_var}.push({item_var}); }} }} {res_var} }}",
+                    "{{ {cap_lets}{xs_bind} let mut {res_var}: Vec<{elem_str}> = Vec::new(); for {item_var} in __xs.iter() {{ let {item_var} = (*{item_var}).clone(); if {fname}({}) {{ {res_var}.push({item_var}); }} }} {res_var} }}",
                     call_args.join(", ")
                 );
                 Ok((code, RustTy::List(Box::new(elem_ty))))

@@ -289,6 +289,27 @@ fn clear_to_dense_preserves_nested_call_argument_parens() {
         String::from_utf8_lossy(&ops_chk.stdout)
     );
 
+    // Nested `rnd()` in argument position must keep `()` when formatted dense
+    let rnd_iloc = td.path().join("rnd_arg.iloc");
+    std::fs::write(&rnd_iloc, "fn main() -> num /rand { abs(rnd()) }\n").unwrap();
+    let rnd_dense = Command::new(ilo_bin())
+        .args(["fmt", "--dense", rnd_iloc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(rnd_dense.status.success());
+    let rnd_dense_src = String::from_utf8_lossy(&rnd_dense.stdout);
+    let rnd_dense_path = td.path().join("rnd_arg.@");
+    std::fs::write(&rnd_dense_path, rnd_dense_src.as_ref()).unwrap();
+    let rnd_chk = Command::new(ilo_bin())
+        .args(["check", "--json", rnd_dense_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        rnd_chk.status.success(),
+        "re-checking dense rnd() failed:\n{rnd_dense_src}\n{}",
+        String::from_utf8_lossy(&rnd_chk.stdout)
+    );
+
     // `ilo -ai --clear` and `ilo help clear` return the clear spec
     for args in [&["-ai", "--clear"][..], &["help", "clear"][..]] {
         let spec_out = Command::new(ilo_bin()).args(args).output().unwrap();

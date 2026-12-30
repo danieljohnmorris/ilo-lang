@@ -840,6 +840,7 @@ cmp-rev a:t b:t m:(M t n)>b
   ra = mget-or m a 0
   rb = mget-or m b 0
   | (> ra rb) (& (= ra rb) (< a b))
+empty-flt>L n; flt {x> > x 0} []
 main>t
   raw = [" a " "bb" " " "ccc"]
   trimmed = map {item> trm item} raw
@@ -849,9 +850,11 @@ main>t
   lens = map {item> len item} long
   total = fld {acc x> + acc x} lens 0
   nested = flat [["x" "y"] ["z"]]
+  empty-nested = len (flat [[]])
+  empty-f = len (empty-flt())
   m = mset (mset mmap "alpha" 10) "beta" 10
   ord = cmp-rev "alpha" "beta" m
-  cat [(cat long ",") (str total) (cat nested "") (?ord "true" "false")] "|"
+  cat [(cat long ",") (str total) (cat nested "") (?ord "true" "false") (str empty-nested) (str empty-f)] "|"
 "#;
     assert_vm_and_rs_eq("brace_lambdas_flat_mget_or", src, &[]);
 }

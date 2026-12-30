@@ -942,21 +942,24 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
                 UnwrapMode::PipePropagate => "", // implicit — injected by >> desugaring
             };
             if args.is_empty() {
-                let is_zero_arg_builtin = matches!(
+                // Exact set of 0-arg builtins parsed bare in `parse_call_arg`
+                // (`src/parser/mod.rs`). Everything else (including `rnd()`, `mmap()`,
+                // `args()`, and user 0-arg fns) keeps `()` so argument-position calls
+                // round-trip unambiguously.
+                let is_bare_zero_arg_builtin = matches!(
                     function.as_str(),
-                    "rdin"
+                    "now"
+                        | "now-ms"
+                        | "env-all"
+                        | "rdin"
                         | "rdinl"
-                        | "mmap"
-                        | "now"
                         | "pi"
                         | "tau"
                         | "e"
-                        | "args"
-                        | "env-all"
-                        | "rnd"
                         | "world"
+                        | "world-no-net"
                 );
-                if is_zero_arg_builtin {
+                if is_bare_zero_arg_builtin {
                     format!("{}{}", function, bang)
                 } else {
                     format!("{}{}()", function, bang)
