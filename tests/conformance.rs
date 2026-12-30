@@ -5,14 +5,12 @@
 //!
 //!   - Cranelift native    (`ilo build file.ilo` → run the produced binary)
 //!   - Python              (`ilo build file.ilo --py` → run via `python3`)
-//!   - WASM Component      (`ilo build file.ilo --wasm` → run via `wasmtime`)
-//!   - Zero                (`ilo build file.ilo --0bin` → run the binary)
 //!
 //! Each backend can declare a per-example skip with an inline marker, e.g.
 //!
-//!   -- conformance-skip-wasm: uses raw socket builtin not in wasi:net
+//!   -- conformance-skip-python: uses host builtin not lowered to Python
 //!
-//! For backends with intentionally narrow walkers (WASM, Zero in 0.13.0) we
+//! For backends with intentionally narrow walkers we
 //! treat `BackendError::UnsupportedFeature` (exit 1 with a recognisable
 //! message) as a soft skip — not a failure. The goal is honest reporting,
 //! not artificial coverage.
@@ -165,35 +163,13 @@ fn parse_run(raw: &str) -> (String, Vec<String>) {
 /// Look at backend stderr and decide whether the failure is a
 /// "backend doesn't support this surface yet" soft skip vs a hard fail.
 ///
-/// Gates on the enumerated *unsupported* subset of the `ILO-B###`
-/// namespace only. We deliberately don't match against stdout (program
-/// output, never diagnostics) or against free-form prose like
-/// `"only lowers"` / `"Stage 5d"`; a future example whose program text
-/// happens to print that phrase would otherwise get silently
-/// reclassified.
-///
-/// The set:
-///   - `ILO-B201` — WASM builtin not supported on this target
-///   - `ILO-B202` — HIR construct unsupported by WASM backend
-///   - `ILO-B205` — WASM entry function not found
-///   - `ILO-B301` — Zero rejected the emitted source
-///   - `ILO-B302` — HIR construct unsupported by Zero backend
-///   - `ILO-B305` — Zero entry function not found
-///
-/// Explicitly excluded so a real backend regression doesn't get
-/// silently reclassified as "unsupported":
-///   - `ILO-B203` — wasm-tools subprocess failure (hard backend bug)
-///   - `ILO-B204` — WASM IO failure (hard backend bug)
-///   - `ILO-B303` — `zero` missing on PATH (gated separately as Skip)
-///   - `ILO-B304` — Zero IO failure (hard backend bug)
-///
-/// If you add a new `ILO-B###` code, audit it here: does it represent
-/// "this corpus is beyond what the backend lowers" (add it) or "the
-/// backend itself broke" (don't)?
+/// Matches the exact `Display` format of `BackendError::UnsupportedFeature`
+/// (`backend '<name>' does not support feature '<feat>'`) so a real backend
+/// regression (`CodegenFailed` / `Io`) doesn't get silently reclassified.
 fn is_unsupported(stderr: &str, _stdout: &str) -> bool {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        regex::Regex::new(r"\bILO-B(?:201|202|205|301|302|305)\b")
+        regex::Regex::new(r"backend '[^']+' does not support feature '[^']+'")
             .expect("valid backend-error regex")
     });
     stderr.lines().any(|l| re.is_match(l))
@@ -295,7 +271,7 @@ fn tempfile_path(prefix: &str, suffix: &str) -> PathBuf {
 }
 
 #[test]
-#[ignore = "conformance suite is heavy (4 backends * 200+ examples); run with --ignored"]
+#[ignore = "conformance suite is heavy (2 backends * 200+ examples); run with --ignored"]
 fn cross_backend_conformance() {
     let cases = collect_cases();
     assert!(!cases.is_empty(), "no conformance cases discovered");
@@ -305,15 +281,9 @@ fn cross_backend_conformance() {
         stats.insert(*b, Stats::default());
     }
 
-    // In 0.13.0 Cranelift is the production backend and must not regress:
-    // any Fail there is a hard failure. The narrow HIR walkers in WASM and
-    // Zero v1, plus Python's missing __main__ dispatcher, mean those three
-    // get soft-fail treatment for Outcome::Fail (we still hard-fail on
-    // Outcome::Fail for Cranelift, and on Outcome::Unsupported nowhere —
-    // unsupported is by definition a documented skip).
-    //
-    // Set ILO_STRICT_CONFORMANCE=1 to promote every backend's Fail to a
-    // hard failure (intended for 0.14 once the walkers cover the corpus).
+    // Cranelift is the production backend and must not regress: any Fail
+    // there is a hard failure. Python gets soft-fail treatment for
+    // Outcome::Fail unless ILO_STRICT_CONFORMANCE=1 is set.
     let strict = std::env::var("ILO_STRICT_CONFORMANCE")
         .map(|v| !v.is_empty() && v != "0")
         .unwrap_or(false);
@@ -342,12 +312,10 @@ fn cross_backend_conformance() {
                         case.path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
                         msg
                     );
-                    // Cranelift is the production backend in 0.13.0 — any
-                    // fail there is a regression and gets pushed onto
-                    // hard_failures, which panics at the end. WASM / Zero /
-                    // Python failures stay soft-fail in 0.13.0 because the
-                    // walkers are intentionally narrow; flip
-                    // ILO_STRICT_CONFORMANCE=1 to hard-fail those too.
+                    // Cranelift is the production backend — any fail there is
+                    // a regression and gets pushed onto hard_failures, which
+                    // panics at the end. Python failures stay soft-fail unless
+                    // ILO_STRICT_CONFORMANCE=1 is set.
                     let is_hard = strict || *backend == Backend::Cranelift;
                     if is_hard {
                         hard_failures.push(line);
@@ -380,9 +348,9 @@ fn cross_backend_conformance() {
     }
     eprintln!();
 
-    // 0.13.0 gates on Cranelift fails (production backend); WASM / Zero /
-    // Python stay soft-fail unless ILO_STRICT_CONFORMANCE=1. The summary
-    // table above gives the per-backend coverage diff between releases.
+    // Gate on Cranelift fails (production backend); Python stays soft-fail
+    // unless ILO_STRICT_CONFORMANCE=1. The summary table above gives the
+    // per-backend coverage diff between releases.
     if !hard_failures.is_empty() {
         let mut msg = String::from("conformance hard-failures:\n");
         for line in &hard_failures {
@@ -391,4 +359,28 @@ fn cross_backend_conformance() {
         }
         panic!("{msg}");
     }
+}
+
+#[test]
+fn is_unsupported_matches_backend_unsupported_feature_display() {
+    let err = ilo::backend::BackendError::UnsupportedFeature {
+        feature: "mcp_tool".into(),
+        backend: "python",
+    };
+    assert!(is_unsupported(&err.to_string(), ""));
+    assert!(is_unsupported(&format!("error: {err}\n"), ""));
+}
+
+#[test]
+fn is_unsupported_rejects_codegen_and_unrelated_errors() {
+    let err = ilo::backend::BackendError::CodegenFailed {
+        code: "ILO-B001",
+        message: "internal codegen bug".into(),
+        span: None,
+    };
+    assert!(!is_unsupported(&err.to_string(), ""));
+    assert!(!is_unsupported(
+        "some unrelated stderr",
+        "backend 'python' does not support feature 'x'"
+    ));
 }
