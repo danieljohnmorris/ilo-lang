@@ -263,6 +263,19 @@ main>R t t /fs
         String::from_utf8_lossy(&denied.stderr)
     );
 
+    let read_only = Command::new(&bin_path)
+        .env_remove("ILO_SANDBOX")
+        .env("ILO_ALLOW_READ", dir.path())
+        .env_remove("ILO_ALLOW_WRITE")
+        .output()
+        .expect("run read-only");
+    assert_eq!(read_only.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&read_only.stderr).contains("capability denied"),
+        "setting ILO_ALLOW_READ alone must deny writes by default, got: {}",
+        String::from_utf8_lossy(&read_only.stderr)
+    );
+
     let allowed = Command::new(&bin_path)
         .env("ILO_SANDBOX", "1")
         .env("ILO_ALLOW_READ", dir.path())

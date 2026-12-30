@@ -739,11 +739,13 @@ fn __ilo_check_fs_cap(path: &str, write: bool) -> Result<(), String> {
     let sandbox = std::env::var("ILO_SANDBOX")
         .ok()
         .is_some_and(|v| !v.is_empty() && v != "0");
-    let allow_var = if write { "ILO_ALLOW_WRITE" } else { "ILO_ALLOW_READ" };
-    let allow_raw = std::env::var(allow_var).ok();
-    if !sandbox && allow_raw.is_none() {
+    let any_allow_set = std::env::var_os("ILO_ALLOW_READ").is_some()
+        || std::env::var_os("ILO_ALLOW_WRITE").is_some();
+    if !sandbox && !any_allow_set {
         return Ok(());
     }
+    let allow_var = if write { "ILO_ALLOW_WRITE" } else { "ILO_ALLOW_READ" };
+    let allow_raw = std::env::var(allow_var).ok();
     let prefixes: Vec<std::path::PathBuf> = allow_raw
         .unwrap_or_default()
         .split([':', ','])
