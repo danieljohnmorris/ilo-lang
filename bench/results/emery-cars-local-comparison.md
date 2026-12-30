@@ -1,7 +1,7 @@
 # Local `emery-cars` Sculpted Voxel-Car Benchmark (`ilo` v2.0.0)
 
 Date: 2026-12-30  
-Commit: `2794ee95` (`main`, PRs #844–#847 merged)  
+Commit: `aef2bda9` (`main`, PRs #844–#850 merged)  
 Host: Apple Silicon macOS (`rustc 1.100.0`, `--edition 2024 -C opt-level=3 -C codegen-units=1`)  
 Source: `/Users/dan/code/future-of-agents/comparators/emery-cars/ilo/car.@` *(local only — NOT committed or pushed to `crmne/emery-cars`)*
 
@@ -47,27 +47,36 @@ Measured using `emery-cars/count.py` rules (non-blank, non-comment lines; `tikto
   - `ilo run (VM)`: `target/release/ilo run car.@`
 - **Prior baseline (`120.04 ms` median)**: `ilo build` Cranelift AOT binary on commit `9afbfc0e` (PR #845, using `OP_CALL_BUILTIN_TREE` tree-bridge for `prnt-u32-le`, prior to native buffered `OP_PRNT_U32_LE` and `ilo build --rs` in PR #847 / `2794ee95`). Speedup ratios below divide `120.04 ms` by the new warm-boost median.
 
-### Compiled Binaries & Ruby (warm-boost interleaved, `n=15`)
+### Compiled Binaries & Ruby (interleaved, `n=15`)
 
 | Target | Min | Median | Mean | Speedup vs Before (`120.04 ms`) |
 |---|---:|---:|---:|---:|
-| Emery (`car1`, `rustc -O3`) | 4.88 ms | **5.48 ms** | 5.92 ms | — |
-| Rust (`car1`, `rustc -O3`) | 5.54 ms | **6.21 ms** | 6.88 ms | — |
-| **`ilo build --rs`** (`rustc -O3`) | **5.94 ms** *(4.69 ms idle)* | **6.71 ms** *(5.03 ms idle)* | 7.25 ms | **17.9× faster** |
-| **`ilo build`** (Cranelift AOT) | **26.25 ms** | **29.26 ms** | 30.71 ms | **4.1× faster** |
-| Ruby (`car1`, `ruby --disable-gems`) | 50.39 ms | **54.96 ms** | 60.49 ms | — |
+| **`ilo build --rs`** (`rustc -O3`, `i64` spec + row-buffer fusion) | **3.68 ms** | **3.84 ms** | **3.89 ms** | **31.3× faster** |
+| Emery (`car1`, `rustc -O3`) | 3.81 ms | **3.95 ms** | 4.01 ms | — |
+| Rust (`car1`, `rustc -O3`) | 4.27 ms | **4.57 ms** | 4.53 ms | — |
+| **`ilo build`** (Cranelift AOT, native IR + inlining) | **11.62 ms** | **12.15 ms** | **12.19 ms** | **9.9× faster** |
+| Ruby (`car1`, `ruby --disable-gems`) | 41.89 ms | **42.40 ms** | 42.46 ms | — |
 
 ### Full 7-Engine Interleaved Run (including JIT & VM, `n=15`)
 
 | Target | Output Bytes | SHA-256 (prefix) | Min | Median | Mean |
 |---|---:|---|---:|---:|---:|
-| Emery (`car1`) | 885,248 | `43270b7c64f47ceb` | 4.93 ms | 6.39 ms | 7.33 ms |
-| Rust (`car1`) | 885,248 | `0039f518409babfb` | 5.59 ms | 7.07 ms | 7.54 ms |
-| **`ilo build --rs`** | 885,248 | `e2f41573e993ec7a` | 6.45 ms | 7.52 ms | 10.62 ms |
-| **`ilo build` (Cranelift AOT)** | 885,248 | `e2f41573e993ec7a` | 27.21 ms | 31.22 ms | 38.20 ms |
-| Ruby (`car1`) | 885,248 | `9366c471f8179301` | 52.90 ms | 66.31 ms | 69.94 ms |
-| **`ilo run --jit`** | 885,248 | `e2f41573e993ec7a` | 88.43 ms | 119.87 ms | 121.94 ms |
-| **`ilo run` (VM)** | 885,248 | `e2f41573e993ec7a` | 212.17 ms | 288.84 ms | 287.89 ms |
+| **`ilo build --rs`** | 885,248 | `e2f41573e993ec7a` | **3.87 ms** | **4.07 ms** | **4.07 ms** |
+| Emery (`car1`) | 885,248 | `43270b7c64f47ceb` | 4.03 ms | 4.20 ms | 4.26 ms |
+| Rust (`car1`) | 885,248 | `0039f518409babfb` | 4.41 ms | 4.75 ms | 4.69 ms |
+| **`ilo build` (Cranelift AOT)** | 885,248 | `e2f41573e993ec7a` | **12.19 ms** | **12.43 ms** | **12.50 ms** |
+| **`ilo run --jit`** | 885,248 | `e2f41573e993ec7a` | **37.73 ms** | **38.16 ms** | **38.25 ms** |
+| Ruby (`car1`) | 885,248 | `9366c471f8179301` | 42.22 ms | 42.58 ms | 42.58 ms |
+| **`ilo run` (VM)** | 885,248 | `e2f41573e993ec7a` | **170.03 ms** | **171.00 ms** | **171.17 ms** |
+
+### Speedup Progression Across PRs
+
+| Engine | Baseline (`9afbfc0e`, PR #845) | After PR #847 (`2794ee95`) | After PR #849 + #850 (`aef2bda9`) | Total Speedup |
+|---|---:|---:|---:|---:|
+| `ilo build --rs` | — | 6.71 ms med | **3.84 ms med** | **1.75× over PR #847** (beats Emery `3.95 ms` & Rust `4.57 ms`) |
+| `ilo build` (Cranelift AOT) | 120.04 ms med | 29.26 ms med | **12.15 ms med** *(~6.8 ms macOS dyld + ~5.4 ms compute)* | **9.9× faster** |
+| `ilo run --jit` | — | 119.87 ms med | **38.16 ms med** | **3.1× faster** (faster than Ruby `42.58 ms`) |
+| `ilo run` (VM) | — | 288.84 ms med | **171.00 ms med** | **1.7× faster** |
 
 ## Visuals
 

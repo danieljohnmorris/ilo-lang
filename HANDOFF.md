@@ -1,7 +1,7 @@
 # ilo v2.0.0 Handoff
 
 Updated: 2026-12-30
-Active repo: `/Users/dan/code/future-of-agents/ilo-v26.13-work` (`main` @ `2794ee95`, clean worktree)
+Active repo: `/Users/dan/code/future-of-agents/ilo-v26.13-work` (`main` @ `aef2bda9`, clean worktree)
 Untouched checkout: `/Users/dan/code/future-of-agents/ilo` (`experiment/compact-spec` @ `69565d44`, 54 uncommitted files — left untouched; `bench/JOURNEY.md` and `bench/MANIFESTO-METRIC.md` are already present in `ilo-v26.13-work/bench/`).
 Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/comparators/emery-cars/ilo/`
 
@@ -20,15 +20,19 @@ Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/compa
 - **PR #845 (`9afbfc0e`)**: `fix(vm): enable prnt-u32-le in VM, Cranelift JIT, and AOT via tree-bridge`
 - **PR #846 (`003c82e7`)**: `feat(phase1): add // floor-div, top-level val scalar constants, and within builtin`
 - **PR #847 (`2794ee95`)**: `feat(phase2): Rust transpiler backend (--rs/--emit-rs) and native buffered OP_PRNT_U32_LE` (plus Cranelift `within` fusion fix)
+- **PR #848 (`7bb03736`)**: `docs(bench): record Phase 3 emery-cars local benchmark results and update HANDOFF`
+- **PR #849 (`f9b8ed50`)**: `perf(cranelift): inline native math IR, flow-sensitive typing, and leaf inlining`
+- **PR #850 (`aef2bda9`)**: `feat(rust-backend): add i64 specialization, prnt-u32-le fusion, and general types/HOFs` (interval-bounded `i128` specialization, zero-alloc row-buffer fusion, records/Option/Result/Match/Maps/text+list+fs builtins/HOF closures, runtime `O_NOFOLLOW` fs capability gating)
 
 ## Benchmarks
 
 - **Sculpted Voxel-Car (`emery-cars` local comparison)** — full report in `bench/results/emery-cars-local-comparison.md`:
   - **Tokens (`emery-cars/count.py` rules)**: `ilo/car.@` = **`2,465 o200k_base`** (`2,449 cl100k_base`, 104 code lines) — decisively beats Emery (`2,887` mean / `2,954` `car1`), Ruby (`3,211` / `3,227`), Rattle (`3,734`), Blood (`3,740`), and Rust (`3,873` / `4,028`) with byte-identical `885,248`-byte sculpted supercar geometry (`sha256=e2f41573e993ec7a...`).
-  - **Runtime (`n=15` warm-boost interleaved)**:
-    - `ilo build --rs`: **`5.94 ms` min / `6.71 ms` med** (`4.69 ms` min / `5.03 ms` med idle) — matches hand-written Rust (`6.21 ms` med) & Emery (`5.48 ms` med), ~8.2× faster than Ruby (`54.96 ms`).
-    - `ilo build` (Cranelift AOT): **`26.25 ms` min / `29.26 ms` med** (down from `120.04 ms` — 4.1× faster, ~1.9× faster than Ruby).
-    - `ilo run --jit`: `88.43 ms` min / `119.87 ms` med; `ilo run` (VM): `212.17 ms` min / `288.84 ms` med.
+  - **Runtime (`n=15` interleaved, same host)**:
+    - `ilo build --rs`: **`3.68 ms` min / `3.84 ms` med** — **outright beats both Emery (`3.95 ms` med) and hand-written Rust (`4.57 ms` med)**, ~11.0× faster than Ruby (`42.40 ms`), **31.3× faster** than baseline `120.04 ms`.
+    - `ilo build` (Cranelift AOT, zero `rustc`): **`11.62 ms` min / `12.15 ms` med** (down from `120.04 ms` → `29.26 ms` → **`12.15 ms`**, **9.9× faster** overall, ~3.5× faster than Ruby).
+    - `ilo run --jit`: **`37.73 ms` min / `38.16 ms` med** (down from `119.87 ms` — **3.1× faster**, now faster than Ruby `42.58 ms`!).
+    - `ilo run` (VM): **`170.03 ms` min / `171.00 ms` med** (down from `288.84 ms` — **1.7× faster**).
   - **Visuals**: `/Users/dan/code/future-of-agents/comparators/emery-cars/ilo/{compare_final.png,compare_build.gif}` re-rendered from live binaries.
 - **`qwen4` Phase 3A Dual-View A/B** — saved in `bench/results/phase3a-qwen4-2026-12-29.md`:
   - **`ilo-dense`**: **5/10 `pass@1`** (`T5=21–49` tokens, `2.5s–7.4s` on 4/5 passing tasks)
