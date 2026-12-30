@@ -4,7 +4,7 @@ FUNCTIONS: f x:n y:t>type;body. Params: name:type. Return: >type. Body: semicolo
 
 TYPES: n=number(f64) t=text(string) b=bool _=any. L n=list R n t=result O n=optional M t n=map. Type after : in params, after > in return.
 
-OPERATORS: Prefix preferred: +a b *a b -a b /a b >a b =a b !b. Nest outer-first: +*a b c=(a*b)+c. Infix available: a + b. Append: +=. Pipe: >>. Nil-coalesce: ?? x default (O only). Result unwrap: default-on-err r d (R only). Negate: !.
+OPERATORS: Prefix preferred: +a b *a b -a b /a b //a b (floor div) >a b =a b !b. Hex/bin/oct literals: 0xff 0b101 0o77. Top-level constants: val a=1;b=0xff. Nest outer-first: +*a b c=(a*b)+c. Infix available: a + b. Append: +=. Pipe: >>. Nil-coalesce: ?? x default (O only). Result unwrap: default-on-err r d (R only). Negate: !.
 
 SPACING: Every token needs whitespace. 90"A" fails, write 90 "A". )2 fails, write ) 2. }rs fails, write } rs. This is the most common error.
 
@@ -18,7 +18,7 @@ MAPS: mmap (empty). mset m k v. mget m k (nil on miss). mget-or m k default. mha
 
 STRINGS: spl s sep. cat xs sep (join list). + a b (concat text). len s. has s sub. trm s. upr s. lwr s. num s (text to R n t). str x (to text).
 
-MATH: abs min max mod fmod flr cel rou. rou x digits rounds to N dp. clamp x lo hi. pow b e. sqrt. Constants: pi tau e.
+MATH: abs min max mod fmod flr cel rou. rou x digits rounds to N dp. clamp x lo hi. btw v lo hi (lo<=v<=hi). pow b e. sqrt. Constants: pi tau e.
 
 CONTROL FLOW: Ternary: ?h cond then else. Match: ?x{"lit":body;42:body;~v:ok-bind;^e:err-bind;_:else}. Loop: @x xs{body}. Early return: guard cond val (exits function). ret val (exits from any depth). Break: brk. Continue: cnt. Cleanup: defer expr (runs when the enclosing block exits — normal, ret, brk, cnt or error), errdefer expr (error exit only). Both are block-scoped and fire once per block entry, LIFO within a block; reserved, cannot be binding names.
 
