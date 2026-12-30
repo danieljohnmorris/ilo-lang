@@ -262,10 +262,12 @@ pub fn emit_program(program: &Program, entry: &str) -> Result<String, BackendErr
                     }
                 }
                 let direct_io = effect_sigils.contains(&Effect::Io) || body_calls_io_builtin(body);
-                // Lifted inline capturing lambdas (`__lit_N`) carry `Type::Any` on
-                // their trailing capture parameters because the parser lifts them
-                // before typechecking; monomorphize them at their `MakeClosure` site.
-                if name.starts_with("__lit_") && params.iter().any(|p| p.ty == Type::Any) {
+                // Lifted inline lambdas (`__lit_N`) may carry `Type::Any` on
+                // untyped brace-lambda parameters, return types, or trailing
+                // capture parameters; monomorphize them at their HOF call site.
+                if name.starts_with("__lit_")
+                    && (params.iter().any(|p| p.ty == Type::Any) || *return_type == Type::Any)
+                {
                     lambda_decls.insert(
                         name.clone(),
                         LambdaDecl {
@@ -1159,6 +1161,24 @@ fn stmt_has_early_return(stmt: &Stmt) -> bool {
     }
 }
 
+fn body_has_return(body: &[Spanned<Stmt>]) -> bool {
+    body.iter().any(|s| stmt_has_return(&s.node))
+}
+
+fn stmt_has_return(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return(_) => true,
+        Stmt::Guard {
+            body, else_body, ..
+        } => body_has_return(body) || else_body.as_ref().is_some_and(|eb| body_has_return(eb)),
+        Stmt::ForEach { body, .. } | Stmt::ForRange { body, .. } | Stmt::While { body, .. } => {
+            body_has_return(body)
+        }
+        Stmt::Match { arms, .. } => arms.iter().any(|a| body_has_return(&a.body)),
+        _ => false,
+    }
+}
+
 fn body_calls_io_builtin(body: &[Spanned<Stmt>]) -> bool {
     let io_set: HashSet<String> = ["prnt", "prnt-u32-le"]
         .into_iter()
@@ -1859,6 +1879,12 @@ impl<'a> FnEmitter<'a> {
                         }
                         "tl" | "lst" | "rev" | "srt" | "unq" | "slc" if !args.is_empty() => {
                             self.infer_quick_expr_ty(&args[0], local_env)
+                        }
+                        "flat" if args.len() == 1 => {
+                            match self.infer_quick_expr_ty(&args[0], local_env) {
+                                Some(RustTy::List(inner)) => Some(*inner),
+                                _ => None,
+                            }
                         }
                         "take" | "drop" if args.len() == 2 => {
                             self.infer_quick_expr_ty(&args[1], local_env)
@@ -3929,12 +3955,24 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    fn hof_needs_item_types(&self, fn_arg: &Expr, item_arity: usize) -> bool {
+        let fname = match fn_arg {
+            Expr::Ref(n) => n.as_str(),
+            Expr::MakeClosure { fn_name, .. } => fn_name.as_str(),
+            _ => return false,
+        };
+        self.lambda_decls
+            .get(fname)
+            .is_some_and(|ld| ld.params.iter().take(item_arity).any(|p| p.ty == Type::Any))
+    }
+
     /// Resolve a HOF callback (`Expr::Ref(fn_name)` or `Expr::MakeClosure { fn_name, captures }`)
     /// into `(callee_rust_ident, callee_sig, pre_capture_lets, extra_capture_args)`.
     fn resolve_hof_callback(
         &mut self,
         fn_arg: &Expr,
         item_arity: usize,
+        item_types: &[Option<RustTy>],
     ) -> Result<(String, FnSig, String, Vec<String>), BackendError> {
         let (fname, captures): (&str, &[Expr]) = match fn_arg {
             Expr::Ref(n) => (n.as_str(), &[]),
@@ -3942,7 +3980,7 @@ impl<'a> FnEmitter<'a> {
             _ => return Err(unsupported("hof_dynamic_callback")),
         };
 
-        // Monomorphize lifted capturing lambda (`__lit_N`) using concrete capture types.
+        // Monomorphize lifted lambda (`__lit_N`) using concrete item + capture types.
         if let Some(ld) = self.lambda_decls.get(fname) {
             if ld.params.len() != item_arity + captures.len() {
                 return Err(unsupported(format!(
@@ -3955,8 +3993,16 @@ impl<'a> FnEmitter<'a> {
                 return Err(unsupported(format!("hof_io_in_pure_fn:{fname}")));
             }
             let mut r_params = Vec::with_capacity(ld.params.len());
-            for p in &ld.params[..item_arity] {
-                r_params.push((p.name.clone(), RustTy::from_ast(&p.ty, self.record_names)?));
+            for (i, p) in ld.params[..item_arity].iter().enumerate() {
+                let pty = if p.ty == Type::Any {
+                    item_types
+                        .get(i)
+                        .and_then(|t| t.clone())
+                        .ok_or_else(|| unsupported(format!("hof_untyped_param:{fname}")))?
+                } else {
+                    RustTy::from_ast(&p.ty, self.record_names)?
+                };
+                r_params.push((p.name.clone(), pty));
             }
             let mut lets = String::new();
             let mut cap_args = Vec::with_capacity(captures.len());
@@ -3979,26 +4025,76 @@ impl<'a> FnEmitter<'a> {
                 }
                 r_params.push((p.name.clone(), concrete_ty));
             }
-            let ret_ty = RustTy::from_ast(ld.return_type, self.record_names)?;
-            let local_fn = self.fresh_tmp("lam");
             let empty_ints: HashSet<String> = HashSet::new();
-            let mut sub = FnEmitter {
-                fn_sigs: self.fn_sigs,
-                lambda_decls: self.lambda_decls,
-                records: self.records,
-                record_names: self.record_names,
-                io_fns: self.io_fns,
-                int_locals: &empty_ints,
-                program_uses_atan2: self.program_uses_atan2,
-                fn_ret: ret_ty.clone(),
-                uses_io: ld.uses_io,
-                scopes: vec![HashMap::new()],
-                tmp_counter: 0,
+            let (ret_ty, body_code) = if *ld.return_type == Type::Any {
+                let Some((last_stmt, prefix)) = ld.body.split_last() else {
+                    return Err(unsupported(format!("hof_empty_untyped_lambda:{fname}")));
+                };
+                if body_has_return(prefix) {
+                    return Err(unsupported(format!(
+                        "hof_untyped_lambda_early_return:{fname}"
+                    )));
+                }
+                let tail_expr = match &last_stmt.node {
+                    Stmt::Expr(e) | Stmt::Return(e) => e,
+                    _ => return Err(unsupported(format!("hof_untyped_lambda_tail:{fname}"))),
+                };
+                let mut sub = FnEmitter {
+                    fn_sigs: self.fn_sigs,
+                    lambda_decls: self.lambda_decls,
+                    records: self.records,
+                    record_names: self.record_names,
+                    io_fns: self.io_fns,
+                    int_locals: &empty_ints,
+                    program_uses_atan2: self.program_uses_atan2,
+                    fn_ret: RustTy::Num,
+                    uses_io: ld.uses_io,
+                    scopes: vec![HashMap::new()],
+                    tmp_counter: 0,
+                };
+                for (pname, pty) in &r_params {
+                    sub.scopes[0].insert(pname.clone(), pty.clone());
+                }
+                let prefix_code = if prefix.is_empty() {
+                    String::new()
+                } else {
+                    sub.emit_stmts(prefix, TailMode::Discard, 0)?
+                };
+                let (tail_code, tail_ty) = sub.emit_expr(tail_expr, true)?;
+                if matches!(
+                    tail_ty,
+                    RustTy::ListUnknown | RustTy::NilUnknown | RustTy::MapUnknown
+                ) {
+                    return Err(unsupported(format!("hof_untyped_lambda_return:{fname}")));
+                }
+                let body = if prefix_code.is_empty() {
+                    format!("return {tail_code};")
+                } else {
+                    format!("{prefix_code}\nreturn {tail_code};")
+                };
+                (tail_ty, body)
+            } else {
+                let ret_ty = RustTy::from_ast(ld.return_type, self.record_names)?;
+                let mut sub = FnEmitter {
+                    fn_sigs: self.fn_sigs,
+                    lambda_decls: self.lambda_decls,
+                    records: self.records,
+                    record_names: self.record_names,
+                    io_fns: self.io_fns,
+                    int_locals: &empty_ints,
+                    program_uses_atan2: self.program_uses_atan2,
+                    fn_ret: ret_ty.clone(),
+                    uses_io: ld.uses_io,
+                    scopes: vec![HashMap::new()],
+                    tmp_counter: 0,
+                };
+                for (pname, pty) in &r_params {
+                    sub.scopes[0].insert(pname.clone(), pty.clone());
+                }
+                let body = sub.emit_stmts(ld.body, TailMode::Return, 0)?;
+                (ret_ty, body)
             };
-            for (pname, pty) in &r_params {
-                sub.scopes[0].insert(pname.clone(), pty.clone());
-            }
-            let body_code = sub.emit_stmts(ld.body, TailMode::Return, 0)?;
+            let local_fn = self.fresh_tmp("lam");
             let mut param_strs = Vec::new();
             if ld.uses_io {
                 param_strs.push("__ilo_out: &mut __IloOut<'_>".to_string());
@@ -4479,7 +4575,7 @@ impl<'a> FnEmitter<'a> {
             }
             ("mget-or", 3) => {
                 let (m, mty) = self.emit_expr(&args[0], false)?;
-                let (k, kty) = self.emit_expr(&args[1], false)?;
+                let (k, kty) = self.emit_expr(&args[1], true)?;
                 match mty {
                     RustTy::Map(ek, ev) => {
                         let kc = coerce_expr(k, &kty, &ek)?;
@@ -4902,6 +4998,39 @@ impl<'a> FnEmitter<'a> {
                     _ => Err(unsupported("unq_non_list")),
                 }
             }
+            ("flat", 1) => {
+                let list_hint = expected.map(|t| RustTy::List(Box::new(t.clone())));
+                let (xs, xst) = self.emit_expr_hint(&args[0], false, list_hint.as_ref())?;
+                match xst {
+                    RustTy::List(outer_inner) => match *outer_inner {
+                        RustTy::List(inner) => {
+                            let inner_str = inner.rust_type_str()?;
+                            let res_var = self.fresh_tmp("flat");
+                            Ok((
+                                format!(
+                                    "{{ let mut {res_var}: Vec<{inner_str}> = Vec::new(); for __sub in (&({xs})).iter() {{ {res_var}.extend(__sub.iter().cloned()); }} {res_var} }}"
+                                ),
+                                RustTy::List(inner),
+                            ))
+                        }
+                        _ => Err(unsupported("flat_non_nested_list")),
+                    },
+                    RustTy::ListUnknown => {
+                        let inner = match expected {
+                            Some(RustTy::List(i)) => (**i).clone(),
+                            _ => RustTy::Num,
+                        };
+                        let inner_str = inner.rust_type_str()?;
+                        Ok((
+                            format!(
+                                "{{ let __xs: Vec<Vec<{inner_str}>> = ({xs}); let mut __flat: Vec<{inner_str}> = Vec::new(); for __sub in __xs.iter() {{ __flat.extend(__sub.iter().cloned()); }} __flat }}"
+                            ),
+                            RustTy::List(Box::new(inner)),
+                        ))
+                    }
+                    _ => Err(unsupported("flat_non_list")),
+                }
+            }
             ("range" | "rng", 2) => {
                 let a = self.emit_f64_arg(&args[0])?;
                 let b = self.emit_f64_arg(&args[1])?;
@@ -4912,14 +5041,29 @@ impl<'a> FnEmitter<'a> {
             }
             // ── Higher-order functions (`map`, `flt`, `fld`, `flatmap`) ──
             ("map", 2) => {
-                let (fname, sig, cap_lets, cap_args) = self.resolve_hof_callback(&args[0], 1)?;
-                let elem_hint = RustTy::List(Box::new(sig.params[0].1.clone()));
-                let (xs_code, xs_ty) = self.emit_expr_hint(&args[1], false, Some(&elem_hint))?;
-                let elem_ty = match xs_ty {
-                    RustTy::List(inner) => *inner,
-                    RustTy::ListUnknown => sig.params[0].1.clone(),
-                    _ => return Err(unsupported("map_non_list")),
-                };
+                let (fname, sig, cap_lets, cap_args, xs_code, elem_ty) =
+                    if self.hof_needs_item_types(&args[0], 1) {
+                        let (xs_code, xs_ty) = self.emit_expr(&args[1], false)?;
+                        let RustTy::List(inner) = xs_ty else {
+                            return Err(unsupported("map_non_list"));
+                        };
+                        let elem_ty = *inner;
+                        let (fname, sig, cap_lets, cap_args) =
+                            self.resolve_hof_callback(&args[0], 1, &[Some(elem_ty.clone())])?;
+                        (fname, sig, cap_lets, cap_args, xs_code, elem_ty)
+                    } else {
+                        let (fname, sig, cap_lets, cap_args) =
+                            self.resolve_hof_callback(&args[0], 1, &[])?;
+                        let elem_hint = RustTy::List(Box::new(sig.params[0].1.clone()));
+                        let (xs_code, xs_ty) =
+                            self.emit_expr_hint(&args[1], false, Some(&elem_hint))?;
+                        let elem_ty = match xs_ty {
+                            RustTy::List(inner) => *inner,
+                            RustTy::ListUnknown => sig.params[0].1.clone(),
+                            _ => return Err(unsupported("map_non_list")),
+                        };
+                        (fname, sig, cap_lets, cap_args, xs_code, elem_ty)
+                    };
                 let item_var = self.fresh_tmp("item");
                 let res_var = self.fresh_tmp("mapped");
                 let mut call_args = Vec::new();
@@ -4941,17 +5085,32 @@ impl<'a> FnEmitter<'a> {
                 Ok((code, RustTy::List(Box::new(sig.ret))))
             }
             ("flt", 2) => {
-                let (fname, sig, cap_lets, cap_args) = self.resolve_hof_callback(&args[0], 1)?;
+                let (fname, sig, cap_lets, cap_args, xs_code, elem_ty) =
+                    if self.hof_needs_item_types(&args[0], 1) {
+                        let (xs_code, xs_ty) = self.emit_expr(&args[1], false)?;
+                        let RustTy::List(inner) = xs_ty else {
+                            return Err(unsupported("flt_non_list"));
+                        };
+                        let elem_ty = *inner;
+                        let (fname, sig, cap_lets, cap_args) =
+                            self.resolve_hof_callback(&args[0], 1, &[Some(elem_ty.clone())])?;
+                        (fname, sig, cap_lets, cap_args, xs_code, elem_ty)
+                    } else {
+                        let (fname, sig, cap_lets, cap_args) =
+                            self.resolve_hof_callback(&args[0], 1, &[])?;
+                        let elem_hint = RustTy::List(Box::new(sig.params[0].1.clone()));
+                        let (xs_code, xs_ty) =
+                            self.emit_expr_hint(&args[1], false, Some(&elem_hint))?;
+                        let elem_ty = match xs_ty {
+                            RustTy::List(inner) => *inner,
+                            RustTy::ListUnknown => sig.params[0].1.clone(),
+                            _ => return Err(unsupported("flt_non_list")),
+                        };
+                        (fname, sig, cap_lets, cap_args, xs_code, elem_ty)
+                    };
                 if sig.ret != RustTy::Bool {
                     return Err(unsupported("flt_non_bool_predicate"));
                 }
-                let elem_hint = RustTy::List(Box::new(sig.params[0].1.clone()));
-                let (xs_code, xs_ty) = self.emit_expr_hint(&args[1], false, Some(&elem_hint))?;
-                let elem_ty = match xs_ty {
-                    RustTy::List(inner) => *inner,
-                    RustTy::ListUnknown => sig.params[0].1.clone(),
-                    _ => return Err(unsupported("flt_non_list")),
-                };
                 let item_var = self.fresh_tmp("item");
                 let res_var = self.fresh_tmp("filtered");
                 let mut call_args = Vec::new();
@@ -4973,18 +5132,75 @@ impl<'a> FnEmitter<'a> {
                 Ok((code, RustTy::List(Box::new(elem_ty))))
             }
             ("fld", 3) => {
-                let (fname, sig, cap_lets, cap_args) = self.resolve_hof_callback(&args[0], 2)?;
-                let acc_ty = sig.params[0].1.clone();
-                let item_param_ty = sig.params[1].1.clone();
-                let list_hint = RustTy::List(Box::new(item_param_ty.clone()));
-                let (xs_code, xs_ty) = self.emit_expr_hint(&args[1], false, Some(&list_hint))?;
-                let elem_ty = match xs_ty {
-                    RustTy::List(inner) => *inner,
-                    RustTy::ListUnknown => item_param_ty.clone(),
-                    _ => return Err(unsupported("fld_non_list")),
+                let (
+                    fname,
+                    sig,
+                    cap_lets,
+                    cap_args,
+                    xs_code,
+                    elem_ty,
+                    init_coerced,
+                    acc_ty,
+                    item_param_ty,
+                ) = if self.hof_needs_item_types(&args[0], 2) {
+                    let (xs_code, xs_ty) = self.emit_expr(&args[1], false)?;
+                    let RustTy::List(inner) = xs_ty else {
+                        return Err(unsupported("fld_non_list"));
+                    };
+                    let elem_ty = *inner;
+                    let (init_code, init_ty) = self.emit_expr_hint(&args[2], true, expected)?;
+                    let acc_hint = if matches!(
+                        init_ty,
+                        RustTy::ListUnknown | RustTy::NilUnknown | RustTy::MapUnknown
+                    ) {
+                        expected.cloned()
+                    } else {
+                        Some(init_ty.clone())
+                    };
+                    let (fname, sig, cap_lets, cap_args) =
+                        self.resolve_hof_callback(&args[0], 2, &[acc_hint, Some(elem_ty.clone())])?;
+                    let acc_ty = sig.params[0].1.clone();
+                    let item_param_ty = sig.params[1].1.clone();
+                    let init_coerced = coerce_expr(init_code, &init_ty, &acc_ty)?;
+                    (
+                        fname,
+                        sig,
+                        cap_lets,
+                        cap_args,
+                        xs_code,
+                        elem_ty,
+                        init_coerced,
+                        acc_ty,
+                        item_param_ty,
+                    )
+                } else {
+                    let (fname, sig, cap_lets, cap_args) =
+                        self.resolve_hof_callback(&args[0], 2, &[])?;
+                    let acc_ty = sig.params[0].1.clone();
+                    let item_param_ty = sig.params[1].1.clone();
+                    let list_hint = RustTy::List(Box::new(item_param_ty.clone()));
+                    let (xs_code, xs_ty) =
+                        self.emit_expr_hint(&args[1], false, Some(&list_hint))?;
+                    let elem_ty = match xs_ty {
+                        RustTy::List(inner) => *inner,
+                        RustTy::ListUnknown => item_param_ty.clone(),
+                        _ => return Err(unsupported("fld_non_list")),
+                    };
+                    let (init_code, init_ty) =
+                        self.emit_expr_hint(&args[2], true, Some(&acc_ty))?;
+                    let init_coerced = coerce_expr(init_code, &init_ty, &acc_ty)?;
+                    (
+                        fname,
+                        sig,
+                        cap_lets,
+                        cap_args,
+                        xs_code,
+                        elem_ty,
+                        init_coerced,
+                        acc_ty,
+                        item_param_ty,
+                    )
                 };
-                let (init_code, init_ty) = self.emit_expr_hint(&args[2], true, Some(&acc_ty))?;
-                let init_coerced = coerce_expr(init_code, &init_ty, &acc_ty)?;
                 let acc_var = self.fresh_tmp("acc");
                 let item_var = self.fresh_tmp("item");
                 let mut call_args = Vec::new();
@@ -5011,16 +5227,31 @@ impl<'a> FnEmitter<'a> {
                 Ok((code, acc_ty))
             }
             ("flatmap", 2) => {
-                let (fname, sig, cap_lets, cap_args) = self.resolve_hof_callback(&args[0], 1)?;
+                let (fname, sig, cap_lets, cap_args, xs_code, elem_ty) =
+                    if self.hof_needs_item_types(&args[0], 1) {
+                        let (xs_code, xs_ty) = self.emit_expr(&args[1], false)?;
+                        let RustTy::List(inner) = xs_ty else {
+                            return Err(unsupported("flatmap_non_list"));
+                        };
+                        let elem_ty = *inner;
+                        let (fname, sig, cap_lets, cap_args) =
+                            self.resolve_hof_callback(&args[0], 1, &[Some(elem_ty.clone())])?;
+                        (fname, sig, cap_lets, cap_args, xs_code, elem_ty)
+                    } else {
+                        let (fname, sig, cap_lets, cap_args) =
+                            self.resolve_hof_callback(&args[0], 1, &[])?;
+                        let elem_hint = RustTy::List(Box::new(sig.params[0].1.clone()));
+                        let (xs_code, xs_ty) =
+                            self.emit_expr_hint(&args[1], false, Some(&elem_hint))?;
+                        let elem_ty = match xs_ty {
+                            RustTy::List(inner) => *inner,
+                            RustTy::ListUnknown => sig.params[0].1.clone(),
+                            _ => return Err(unsupported("flatmap_non_list")),
+                        };
+                        (fname, sig, cap_lets, cap_args, xs_code, elem_ty)
+                    };
                 let RustTy::List(out_inner) = sig.ret.clone() else {
                     return Err(unsupported("flatmap_non_list_return"));
-                };
-                let elem_hint = RustTy::List(Box::new(sig.params[0].1.clone()));
-                let (xs_code, xs_ty) = self.emit_expr_hint(&args[1], false, Some(&elem_hint))?;
-                let elem_ty = match xs_ty {
-                    RustTy::List(inner) => *inner,
-                    RustTy::ListUnknown => sig.params[0].1.clone(),
-                    _ => return Err(unsupported("flatmap_non_list")),
                 };
                 let item_var = self.fresh_tmp("item");
                 let res_var = self.fresh_tmp("flat");

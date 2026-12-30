@@ -257,4 +257,46 @@ fn clear_to_dense_preserves_nested_call_argument_parens() {
         String::from_utf8_lossy(&chk.stdout),
         String::from_utf8_lossy(&chk.stderr)
     );
+
+    // Chained `&&`, subtraction starting with numeric literal, `regex_sub`, and 0-arg `rdinl()`
+    let clear_ops = r#"fn check_ops(x: num, s: text) -> text /io {
+  let lines = unwrap_or(rdinl(), []);
+  let ok = x >= 0.3 && x <= 0.68 && (0.68 - x) >= 0.0;
+  let cleaned = regex_sub("&", "&amp;", s);
+  if ok && len(lines) >= 0 {
+    return cleaned;
+  }
+  return s;
+}
+"#;
+    let ops_iloc = td.path().join("ops.iloc");
+    std::fs::write(&ops_iloc, clear_ops).unwrap();
+    let ops_dense = Command::new(ilo_bin())
+        .args(["fmt", "--dense", ops_iloc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(ops_dense.status.success());
+    let ops_dense_src = String::from_utf8_lossy(&ops_dense.stdout);
+    let ops_dense_path = td.path().join("ops.@");
+    std::fs::write(&ops_dense_path, ops_dense_src.as_ref()).unwrap();
+    let ops_chk = Command::new(ilo_bin())
+        .args(["check", "--json", ops_dense_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        ops_chk.status.success(),
+        "re-checking ops dense output failed:\n{ops_dense_src}\n{}",
+        String::from_utf8_lossy(&ops_chk.stdout)
+    );
+
+    // `ilo -ai --clear` and `ilo help clear` return the clear spec
+    for args in [&["-ai", "--clear"][..], &["help", "clear"][..]] {
+        let spec_out = Command::new(ilo_bin()).args(args).output().unwrap();
+        assert!(spec_out.status.success());
+        let text = String::from_utf8_lossy(&spec_out.stdout);
+        assert!(
+            text.contains("ilo-clear Compact Reference") && text.contains("rdinl()"),
+            "unexpected spec output for {args:?}: {text}"
+        );
+    }
 }

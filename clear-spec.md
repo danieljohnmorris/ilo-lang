@@ -13,7 +13,7 @@
 - Comments: `// ...` or `-- ...`. Identifiers use lowercase `snake_case`.
 
 ## Operators & Control Flow
-- Standard infix precedence: `||`, `&&`, `== != < <= > >=`, `+ -`, `* / %`, unary `! -`, nil-coalesce `opt ?? default`.
+- Standard infix precedence: `||`, `&&`, `== != < <= > >=`, `+ -`, `* / %`, unary `! -`, nil-coalesce `opt ?? default`. Note: `//` starts a comment (for integer floor division use `floor_num(a / b)`). No bitwise operators (`mod(a, b)` + `floor_num(a / b)` instead).
 - Variables: `let x = 10;` and rebind `x = x + 1;`. List append: `xs += item;` (appends & rebinds `xs`).
 - If / else: `if cond { ... } else if cond2 { ... } else { ... }`. Expression ternary: `if cond { a } else { b }`.
 - Loops: `for x in xs { ... }`, `for i in 0..n { ... }`, `for i in 0..n by 2 { ... }`, `while cond { ... }`, `break;`, `continue;`.
@@ -23,12 +23,12 @@
 - Lambdas: `|x| x * 2` or `|acc, x| acc + x` (closures capture outer bindings automatically).
 
 ## Canonical Builtins (single name per operation, no aliases)
-- I/O & format: `print(x)`, `format("x={} y={:.2f}", a, b)`, `to_str(x)`, `parse_num(s)` -> `Result<num, text>`.
-- Strings: `split(s, sep)`, `join(xs, sep)`, `trim(s)`, `upper(s)`, `lower(s)`, `contains(s, sub)`, `len(s)`, `slice(s, start, end)` (end `-1` = to end), `replace(s, old, new)`.
+- I/O & format: `print(x)`, `format("x={} y={:.2f}", a, b)`, `fmt2(x, decimals)`, `to_str(x)`, `parse_num(s)` -> `Result<num, text>`, `rdin()` -> `Result<text, text>` (all stdin), `rdinl()` -> `Result<List<text>, text>` (stdin lines).
+- Strings: `split(s, sep)`, `join(xs, sep)`, `trim(s)`, `upper(s)`, `lower(s)`, `contains(s, sub)`, `len(s)`, `slice(s, start, end)` (end `-1` = to end), `regex_sub(pat, repl, s)` (or `join(split(s, old), new)` for literal replace).
 - Lists: `[1, 2, 3]`, `len(xs)`, `xs[i]` or `at(xs, i)` (negative from end), `range(start, end)`, `map(|x| ..., xs)`, `filter(|x| ..., xs)`, `fold(|acc, x| ..., xs, init)`, `sum(xs)`, `sort(xs)`, `rsort(xs)`, `reverse(xs)`, `unique(xs)`, `take(n, xs)`, `slice(xs, a, b)`, `zip(xs, ys)`, `flat_list(xss)`, `avg_list(xs)`.
 - Maps: `map_new()`, `map_set(m, k, v)` (returns updated map — rebind `m = map_set(m, k, v);`), `map_get(m, k)` -> `Option<V>`, `map_get_or(m, k, def)`, `map_has(m, k)`, `map_del(m, k)`, `map_keys(m)`, `map_vals(m)`, `map_pairs(m)`.
 - JSON: `json_parse(s)`, `json_list(s)`, `json_path(s, "a.b.0")`, `json_keys(s, "")`.
-- Math: `abs(x)`, `min(a, b)`, `max(a, b)`, `mod(a, b)`, `floor_num(x)`, `ceil_num(x)`, `round_dp(x, n)`, `clamp(x, lo, hi)`, `pow(b, e)`, `sqrt(x)`, constants `math_pi`, `math_tau`, `math_e`.
+- Math: `abs(x)`, `min(a, b)`, `max(a, b)`, `mod(a, b)`, `floor_num(x)`, `ceil_num(x)`, `round_dp(x, n)`, `clamp(x, lo, hi)`, `within(v, lo, hi)`, `pow(b, e)`, `sqrt(x)`, constants `math_pi`, `math_tau`, `math_e`.
 - Files & env: `read_file(p)`, `read_lines(p)`, `write_file(p, s)`, `env_get(k)`, `env_or(k, def)`.
 
 ## Example

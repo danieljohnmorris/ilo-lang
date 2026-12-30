@@ -942,7 +942,25 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
                 UnwrapMode::PipePropagate => "", // implicit — injected by >> desugaring
             };
             if args.is_empty() {
-                format!("{}{}()", function, bang)
+                let is_zero_arg_builtin = matches!(
+                    function.as_str(),
+                    "rdin"
+                        | "rdinl"
+                        | "mmap"
+                        | "now"
+                        | "pi"
+                        | "tau"
+                        | "e"
+                        | "args"
+                        | "env-all"
+                        | "rnd"
+                        | "world"
+                );
+                if is_zero_arg_builtin {
+                    format!("{}{}", function, bang)
+                } else {
+                    format!("{}{}()", function, bang)
+                }
             } else {
                 let args_str: Vec<String> = args
                     .iter()
@@ -969,12 +987,35 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
         }
         Expr::BinOp { op, left, right } => match mode {
             FmtMode::Dense => {
-                format!(
-                    "{}{} {}",
-                    fmt_binop(op),
-                    fmt_expr(left, mode),
-                    fmt_expr(right, mode)
-                )
+                let op_s = fmt_binop(op);
+                let mut left_s = fmt_expr(left, mode);
+                let right_s = fmt_expr(right, mode);
+                // Nested `&` / `|` cannot appear directly adjacent even with a space
+                // because the parser treats consecutive `Amp Amp` / `Pipe Pipe` as
+                // C-style `&&` / `||` slips (`ILO-P003`). Parenthesize the inner left.
+                if matches!(
+                    (op, left.as_ref()),
+                    (BinOp::And, Expr::BinOp { op: BinOp::And, .. })
+                        | (BinOp::Or, Expr::BinOp { op: BinOp::Or, .. })
+                ) {
+                    left_s = format!("({left_s})");
+                }
+                let needs_space = matches!(
+                    (op_s, left_s.as_bytes().first()),
+                    ("&", Some(b'&'))
+                        | ("|", Some(b'|'))
+                        | ("/", Some(b'/'))
+                        | ("-", Some(b'-' | b'0'..=b'9'))
+                        | ("=", Some(b'='))
+                        | ("<", Some(b'='))
+                        | (">", Some(b'=' | b'>'))
+                        | ("+", Some(b'='))
+                );
+                if needs_space {
+                    format!("{op_s} {left_s} {right_s}")
+                } else {
+                    format!("{op_s}{left_s} {right_s}")
+                }
             }
             FmtMode::Expanded => {
                 format!(

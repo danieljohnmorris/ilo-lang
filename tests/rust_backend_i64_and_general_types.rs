@@ -832,3 +832,26 @@ main>t /io
         String::from_utf8_lossy(&allow_run.stdout)
     );
 }
+
+#[test]
+fn rust_backend_untyped_brace_lambdas_flat_and_mget_or_key_reuse() {
+    let src = r#"
+cmp-rev a:t b:t m:(M t n)>b
+  ra = mget-or m a 0
+  rb = mget-or m b 0
+  | (> ra rb) (& (= ra rb) (< a b))
+main>t
+  raw = [" a " "bb" " " "ccc"]
+  trimmed = map {item> trm item} raw
+  nonempty = flt {item> > (len item) 0} trimmed
+  minlen = 2
+  long = flt {item> >= (len item) minlen} nonempty
+  lens = map {item> len item} long
+  total = fld {acc x> + acc x} lens 0
+  nested = flat [["x" "y"] ["z"]]
+  m = mset (mset mmap "alpha" 10) "beta" 10
+  ord = cmp-rev "alpha" "beta" m
+  cat [(cat long ",") (str total) (cat nested "") (?ord "true" "false")] "|"
+"#;
+    assert_vm_and_rs_eq("brace_lambdas_flat_mget_or", src, &[]);
+}

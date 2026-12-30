@@ -26,6 +26,11 @@ fn compact_spec() -> &'static str {
     include_str!("../ai.txt")
 }
 
+/// Compact `ilo-clear` (.iloc) spec for LLM consumption (`ilo -ai --clear` / `ilo help clear`).
+fn clear_spec() -> &'static str {
+    include_str!("../clear-spec.md")
+}
+
 // ── Modular agent skills ──────────────────────────────────────────────────────
 //
 // Eight skill modules carved out of the monolithic compact spec so agents can
@@ -4020,9 +4025,13 @@ fn main() {
         }
     }
 
-    // Special-case: `ilo -ai` (hidden alias for compact spec)
+    // Special-case: `ilo -ai` / `ilo -ai --clear` (compact spec for LLM consumption)
     if raw_args.get(1).map(|s| s.as_str()) == Some("-ai") {
-        print!("{}", compact_spec());
+        if raw_args.iter().skip(2).any(|a| a == "--clear") {
+            print!("{}", clear_spec());
+        } else {
+            print!("{}", compact_spec());
+        }
         std::process::exit(0);
     }
 
@@ -4301,6 +4310,7 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
                         print!("{}", compact_spec());
                     }
                 }
+                Some("clear") => print!("{}", clear_spec()),
                 _ => print_help(),
             }
             0
@@ -4571,15 +4581,25 @@ fn dispatch_bare_args(raw_args: Vec<String>, global: &cli::Global) -> i32 {
     }
 
     if args[1] == "-ai" {
-        print!("{}", compact_spec());
+        if args.iter().skip(2).any(|a| a == "--clear") {
+            print!("{}", clear_spec());
+        } else {
+            print!("{}", compact_spec());
+        }
         return 0;
     }
 
     if args[1] == "help" || args[1] == "--help" || args[1] == "-h" {
         if args.len() > 2 && args[2] == "lang" {
             print!("{}", include_str!("../SPEC.md"));
+        } else if args.len() > 2 && args[2] == "clear" {
+            print!("{}", clear_spec());
         } else if args.len() > 2 && args[2] == "ai" {
-            print!("{}", compact_spec());
+            if args.iter().skip(3).any(|a| a == "--clear") {
+                print!("{}", clear_spec());
+            } else {
+                print!("{}", compact_spec());
+            }
         } else {
             print_help();
         }
