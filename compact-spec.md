@@ -4,7 +4,7 @@ FUNCTIONS: f x:n y:t>type;body. Params: name:type. Return: >type. Body: semicolo
 
 TYPES: n=number(f64) t=text(string) b=bool _=any. L n=list R n t=result O n=optional M t n=map. Type after : in params, after > in return.
 
-OPERATORS: Prefix preferred: +a b *a b -a b /a b //a b (floor div) >a b =a b !b. Hex/bin/oct literals: 0xff 0b101 0o77. Top-level constants: val a=1;b=0xff. Nest outer-first: +*a b c=(a*b)+c. Infix available: a + b. Append: +=. Pipe: >>. Nil-coalesce: ?? x default (O only). Result unwrap: default-on-err r d (R only). Negate: !.
+OPERATORS: Prefix preferred: +a b *a b -a b /a b //a b (floor div) >a b =a b !b & c1 c2 (prefix AND) | c1 c2 (prefix OR). Assignment is `name=expr` (never `=name expr`; leading `=` is equality). No bitwise ops (`band`/`bor`) — use `mod` and `//`. Hex/bin/oct literals: 0xff 0b101 0o77. Top-level constants: val a=1;b=0xff. Nest outer-first: +*a b c=(a*b)+c. Infix available: a + b. Append: +=. Pipe: >>. Nil-coalesce: ?? x default (O only). Result unwrap: default-on-err r d (R only). Negate: !.
 
 SPACING: Every token needs whitespace. 90"A" fails, write 90 "A". )2 fails, write ) 2. }rs fails, write } rs. This is the most common error.
 
