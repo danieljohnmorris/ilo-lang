@@ -4,6 +4,7 @@
 //! [`Artefact`] and [`BackendError`] types. Active backends:
 //! - [`cranelift::CraneliftBackend`] (AOT native binary)
 //! - [`python::PythonBackend`] (Python transpile via `ilo build --py`)
+//! - [`rust::RustBackend`] (Rust transpile + `rustc -O3` via `ilo build --rs`)
 
 use crate::ast::Span;
 use std::io;
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 
 pub mod cranelift;
 pub mod python;
+pub mod rust;
 
 /// A pluggable codegen backend.
 pub trait Backend {

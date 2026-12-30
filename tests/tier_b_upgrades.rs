@@ -415,3 +415,232 @@ main>n
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "-2");
     }
 }
+
+#[test]
+fn rust_backend_and_native_prnt_u32_le_byte_identical_across_all_engines() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("voxel_mini.@");
+    let src = "\
+val red=0xe31927;blu=0x102030;hi=0xff8800
+sq x:n>n;*x x
+cell x:n y:n>n
+  q=// (- x 3) 2
+  within q -1 1{
+    =(mod (+ x y) 2) 0 red
+    ret blu
+  }
+  k=0
+  wh (<k 3){k=+ k 1}
+  ?h (> (sq y) 4) hi (+ (clamp x 0 5) k)
+main>n /io
+  @y 0..4{
+    row=[]
+    @x 0..6{row=+=row (cell x y)}
+    prnt-u32-le row
+  }
+";
+    std::fs::write(&src_path, src).unwrap();
+
+    // 1. Register VM (native OP_PRNT_U32_LE)
+    let vm_out = Command::new(ilo_bin())
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        vm_out.status.success(),
+        "vm failed: {}",
+        String::from_utf8_lossy(&vm_out.stderr)
+    );
+    assert_eq!(vm_out.stdout.len(), 4 * 6 * 4, "expected 96 raw bytes");
+
+    // 2. Verify tree interpreter computes the exact same 24 cell values
+    let tokens = ilo::lexer::lex(src).unwrap();
+    let spans: Vec<(ilo::lexer::Token, ilo::ast::Span)> = tokens
+        .into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                ilo::ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (mut prog, errs) = ilo::parser::parse(spans);
+    assert!(errs.is_empty(), "parse errors: {errs:?}");
+    ilo::ast::resolve_aliases(&mut prog);
+    let mut expected_bytes = Vec::with_capacity(96);
+    for y in 0..4 {
+        for x in 0..6 {
+            let v = ilo::interpreter::run(
+                &prog,
+                Some("cell"),
+                vec![
+                    ilo::interpreter::Value::Number(x as f64),
+                    ilo::interpreter::Value::Number(y as f64),
+                ],
+            )
+            .unwrap();
+            let ilo::interpreter::Value::Number(n) = v else {
+                panic!("expected number from cell, got {v:?}");
+            };
+            expected_bytes.extend_from_slice(&(n as u32).to_le_bytes());
+        }
+    }
+    assert_eq!(vm_out.stdout, expected_bytes, "VM stdout != Tree oracle");
+
+    // 3. Cranelift JIT (native OP_PRNT_U32_LE)
+    let jit_out = Command::new(ilo_bin())
+        .args(["run", "--jit", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        jit_out.status.success(),
+        "jit failed: {}",
+        String::from_utf8_lossy(&jit_out.stderr)
+    );
+    assert_eq!(jit_out.stdout, expected_bytes, "JIT stdout != Tree oracle");
+
+    // 4. Rust backend (`ilo build --rs --emit-rs ... -o ... --json`)
+    let rs_src_path = dir.path().join("voxel_mini.rs");
+    let rs_bin_path = dir.path().join("voxel_mini_rs");
+    let build_rs = Command::new(ilo_bin())
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "--rs",
+            "--emit-rs",
+            rs_src_path.to_str().unwrap(),
+            "-o",
+            rs_bin_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_rs.status.success(),
+        "ilo build --rs failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&build_rs.stdout),
+        String::from_utf8_lossy(&build_rs.stderr)
+    );
+    let build_json: serde_json::Value =
+        serde_json::from_slice(&build_rs.stdout).expect("valid JSON envelope");
+    assert_eq!(build_json["ok"], true);
+    assert_eq!(build_json["backend"], "rust");
+    assert!(rs_src_path.is_file(), "--emit-rs should save .rs source");
+
+    let rs_run = Command::new(&rs_bin_path).output().unwrap();
+    assert!(
+        rs_run.status.success(),
+        "--rs binary failed: {}",
+        String::from_utf8_lossy(&rs_run.stderr)
+    );
+    assert_eq!(
+        rs_run.stdout, expected_bytes,
+        "--rs binary stdout != Tree oracle"
+    );
+
+    // 5. Cranelift AOT (`ilo build -o ...`) when libilo.a is available
+    let aot_bin_path = dir.path().join("voxel_mini_aot");
+    let build_aot = Command::new(ilo_bin())
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            aot_bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    if build_aot.status.success() {
+        let aot_run = Command::new(&aot_bin_path).output().unwrap();
+        assert!(
+            aot_run.status.success(),
+            "AOT binary failed: {}",
+            String::from_utf8_lossy(&aot_run.stderr)
+        );
+        assert_eq!(
+            aot_run.stdout, expected_bytes,
+            "Cranelift AOT stdout != Tree oracle"
+        );
+    }
+
+    // 6. Verify `--emit-rs` standalone (without `--rs`) writes source only
+    let rs_only = dir.path().join("only.rs");
+    let emit_only = Command::new(ilo_bin())
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "--emit-rs",
+            rs_only.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        emit_only.status.success(),
+        "--emit-rs failed: {}",
+        String::from_utf8_lossy(&emit_only.stderr)
+    );
+    let emitted_text = std::fs::read_to_string(&rs_only).unwrap();
+    assert!(emitted_text.contains("__ilo_prnt_u32_le"));
+}
+
+#[test]
+fn rust_backend_fails_closed_on_unsupported_constructs() {
+    let dir = tempfile::tempdir().unwrap();
+    let res_path = dir.path().join("res.@");
+    std::fs::write(&res_path, "main>R n t;~1\n").unwrap();
+    let out_bin = dir.path().join("res_bin");
+
+    let res = Command::new(ilo_bin())
+        .args([
+            "build",
+            res_path.to_str().unwrap(),
+            "--rs",
+            "-o",
+            out_bin.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !res.status.success(),
+        "Result type should fail closed in --rs"
+    );
+    assert!(
+        !out_bin.exists(),
+        "failed --rs build must not create output binary"
+    );
+    let env: serde_json::Value =
+        serde_json::from_slice(&res.stdout).expect("valid error JSON envelope");
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["error"]["kind"], "unsupported_feature");
+    assert_eq!(env["error"]["backend"], "rust");
+}
+
+#[test]
+fn prnt_u32_le_flushes_before_text_prnt_in_vm_and_jit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("interleave.@");
+    std::fs::write(
+        &path,
+        "main>n /io\n  prnt-u32-le [0x44434241]\n  prnt \"END\"\n  0\n",
+    )
+    .unwrap();
+    let expected = b"ABCDEND\n0\n";
+    for extra in [&[][..], &["--jit"][..]] {
+        let mut cmd = Command::new(ilo_bin());
+        cmd.arg("run").args(extra).arg(path.to_str().unwrap());
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "engine {extra:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stdout.as_slice(),
+            expected,
+            "interleaved stdout mismatch on engine {extra:?}"
+        );
+    }
+}

@@ -1405,11 +1405,13 @@ fn compile_cmd(args: &[String]) -> i32 {
     }
 
     let mut output_path: Option<String> = None;
+    let mut emit_rs_path: Option<String> = None;
     let mut source_arg: Option<&str> = None;
     let mut func_name: Option<&str> = None;
     let mut bench_mode = false;
     let mut as_json = false;
     let mut python_mode = false;
+    let mut rust_mode = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1421,6 +1423,14 @@ fn compile_cmd(args: &[String]) -> i32 {
                 }
                 output_path = Some(args[i].clone());
             }
+            "--emit-rs" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Error: --emit-rs requires a path argument");
+                    return 1;
+                }
+                emit_rs_path = Some(args[i].clone());
+            }
             "--bench" => {
                 bench_mode = true;
             }
@@ -1429,6 +1439,9 @@ fn compile_cmd(args: &[String]) -> i32 {
             }
             "--py" => {
                 python_mode = true;
+            }
+            "--rs" => {
+                rust_mode = true;
             }
             _ if source_arg.is_none() => {
                 source_arg = Some(&args[i]);
@@ -1442,6 +1455,14 @@ fn compile_cmd(args: &[String]) -> i32 {
 
     if python_mode && bench_mode {
         eprintln!("Error: --py and --bench are mutually exclusive");
+        return 1;
+    }
+    if python_mode && (rust_mode || emit_rs_path.is_some()) {
+        eprintln!("Error: --py and --rs/--emit-rs are mutually exclusive");
+        return 1;
+    }
+    if (rust_mode || emit_rs_path.is_some()) && bench_mode {
+        eprintln!("Error: --rs/--emit-rs and --bench are mutually exclusive");
         return 1;
     }
 
@@ -1589,16 +1610,7 @@ fn compile_cmd(args: &[String]) -> i32 {
         };
     }
 
-    // Compile to bytecode
-    let compiled = match vm::compile(&program) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Compile error: {}", e);
-            return 1;
-        }
-    };
-
-    // Determine entry function.
+    // Determine entry function (shared by `--rs`/`--emit-rs` and Cranelift AOT).
     //
     // AOT historically picked `func_names.first()` here, which meant a file
     // like `helper>n;42\nmain>n;helper` compiled with the helper as the
@@ -1653,6 +1665,63 @@ fn compile_cmd(args: &[String]) -> i32 {
             source_arg
         );
         return 1;
+    };
+
+    // `--rs` / `--emit-rs`: transpile to Rust (and invoke `rustc -O3` when `--rs` is set).
+    if rust_mode || emit_rs_path.is_some() {
+        let start = std::time::Instant::now();
+        let config = ilo::backend::rust::RustConfig {
+            entry,
+            output_path: std::path::PathBuf::from(&output),
+            emit_rs_path: emit_rs_path.as_ref().map(std::path::PathBuf::from),
+            compile_binary: rust_mode,
+        };
+        let result = ilo::backend::rust::emit(&program, config);
+        let duration_ms = start.elapsed().as_millis();
+        return match result {
+            Ok(artefact) => {
+                let out_str = artefact.path.display().to_string();
+                if as_json {
+                    let size_bytes = std::fs::metadata(&artefact.path).map(|m| m.len()).ok();
+                    let v = serde_json::json!({
+                        "schemaVersion": 1,
+                        "ok": true,
+                        "backend": "rust",
+                        "output": out_str,
+                        "entry": entry,
+                        "sizeBytes": size_bytes,
+                        "durationMs": duration_ms,
+                    });
+                    println!("{}", v);
+                } else {
+                    eprintln!("Compiled: {}", out_str);
+                }
+                0
+            }
+            Err(e) => {
+                if as_json {
+                    let v = serde_json::json!({
+                        "schemaVersion": 1,
+                        "ok": false,
+                        "backend": "rust",
+                        "error": e.to_json(),
+                    });
+                    println!("{}", v);
+                } else {
+                    eprintln!("Rust backend error: {}", e);
+                }
+                1
+            }
+        };
+    }
+
+    // Compile to bytecode
+    let compiled = match vm::compile(&program) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Compile error: {}", e);
+            return 1;
+        }
     };
 
     // AOT compile via the backend trait surface.
@@ -1722,9 +1791,11 @@ fn print_build_help() {
     eprintln!("ilo build — compile an ilo program\n");
     eprintln!("Usage:");
     eprintln!("  ilo build <file.@>                Native binary (default; Cranelift)");
+    eprintln!("  ilo build <file.@> --rs           Native binary via Rust + rustc -O3");
     eprintln!("  ilo build <file.@> --py           Python source (.py)\n");
     eprintln!("Options:");
     eprintln!("  -o <path>          Output path (default: alongside the source)");
+    eprintln!("  --emit-rs <path>   Emit generated Rust source to <path>");
     eprintln!("  --bench            Build native benchmark harness binary");
     eprintln!("  --help / -h        Show this help");
 }
@@ -4129,6 +4200,13 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
             }
             if c.py {
                 args.push("--py".into());
+            }
+            if c.rs {
+                args.push("--rs".into());
+            }
+            if let Some(ref rs_path) = c.emit_rs {
+                args.push("--emit-rs".into());
+                args.push(rs_path.clone());
             }
             if let Some(ref f) = c.func {
                 args.push(f.clone());
@@ -7742,7 +7820,8 @@ fn program_result_should_suppress(program: &ast::Program, func_name: Option<&str
     // The bare case (`prnt "active renewed"`, `prnt 42`, etc.) has identical
     // outputs in both prints, which is the P0 #3 papercut the personas hit.
     if let ast::Stmt::Expr(ast::Expr::Call { function, args, .. }) = &last.node {
-        if function == "prnt" && !matches!(args.first(), Some(ast::Expr::Ok(_) | ast::Expr::Err(_)))
+        if (function == "prnt" || function == "prnt-u32-le")
+            && !matches!(args.first(), Some(ast::Expr::Ok(_) | ast::Expr::Err(_)))
         {
             return true;
         }
