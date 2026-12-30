@@ -5031,17 +5031,20 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             ("default-on-err", 2) => {
-                // Emit fallback first only to resolve its concrete Rust type so
-                // `Expr::Err` in `args[0]` gets an accurate `Result<OkTy, _>` hint.
+                // Infer a fallback type hint without codegen so `Expr::Err` in `args[0]`
+                // gets the right `Ok` type, while `args[1]` still receives the concrete
+                // `ok_ty` from `args[0]` (needed for `prnt []` / `[]` / `nil` fallbacks).
                 // Runtime evaluation order remains strictly left-to-right (`__r`, then `__d`).
-                let (def, dty) = self.emit_expr_hint(&args[1], true, expected)?;
-                let ok_hint = expected.cloned().or_else(|| {
-                    if matches!(dty, RustTy::ListUnknown | RustTy::NilUnknown) {
-                        None
-                    } else {
-                        Some(dty.clone())
+                let mut flat_env: HashMap<String, RustTy> = HashMap::new();
+                for sc in &self.scopes {
+                    for (k, v) in sc {
+                        flat_env.insert(k.clone(), v.clone());
                     }
-                });
+                }
+                let ok_hint = expected
+                    .cloned()
+                    .or_else(|| self.infer_quick_expr_ty(&args[1], &flat_env))
+                    .filter(|t| !matches!(t, RustTy::ListUnknown | RustTy::NilUnknown));
                 let res_hint =
                     ok_hint.map(|ok| RustTy::Result(Box::new(ok), Box::new(RustTy::Text)));
                 let (r, rty) = self.emit_expr_hint(&args[0], true, res_hint.as_ref())?;
@@ -5049,6 +5052,7 @@ impl<'a> FnEmitter<'a> {
                     RustTy::Result(ok, _) => *ok,
                     _ => return Err(unsupported("default_on_err_non_result")),
                 };
+                let (def, dty) = self.emit_expr_hint(&args[1], true, Some(&ok_ty))?;
                 let def_c = coerce_expr(def, &dty, &ok_ty)?;
                 let r_tmp = self.fresh_tmp("doe_r");
                 let d_tmp = self.fresh_tmp("doe_d");
