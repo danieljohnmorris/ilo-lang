@@ -6188,6 +6188,7 @@ impl VerifyContext {
                 if else_body.is_none()
                     && body.len() == 1
                     && let Stmt::Expr(Expr::Ref(ref name)) = body[0].node
+                    && scope_lookup(scope, name).is_none()
                     && (self.functions.contains_key(name) || is_builtin(name))
                 {
                     let body_span = body[0].span;
@@ -6230,19 +6231,30 @@ impl VerifyContext {
                     let expected = sig.return_type.clone();
                     if expected != Ty::Unknown && !compatible_ext(&body_ty, &expected, &self.types)
                     {
-                        let hint = match (&body_ty, &expected) {
-                            (Ty::Number, Ty::Text) => {
-                                Some("use 'str' to convert: str <expr>".to_string())
+                        let infix_logic_op = match &last.node {
+                            Stmt::Expr(Expr::BinOp { op: BinOp::And, .. }) => Some("&"),
+                            Stmt::Expr(Expr::BinOp { op: BinOp::Or, .. }) => Some("|"),
+                            _ => None,
+                        };
+                        let hint = if let Some(op) = infix_logic_op {
+                            Some(format!(
+                                "infix `{op}` after a guard condition is parsed as the guard's return value (bool) — boolean operators in ilo are prefix: put `{op}` before BOTH conditions, e.g. `{op} >=a 5 <b 3600 \"result\"`"
+                            ))
+                        } else {
+                            match (&body_ty, &expected) {
+                                (Ty::Number, Ty::Text) => {
+                                    Some("use 'str' to convert: str <expr>".to_string())
+                                }
+                                (Ty::Text, Ty::Number) => {
+                                    Some("use 'num' to parse text (returns R n t)".to_string())
+                                }
+                                (Ty::Number, Ty::Bool) => Some(
+                                    "guards return early — the tail value must be the function's return type. To test for non-zero, use `!=val 0`; for bool from comparison, the comparison itself already yields bool".to_string(),
+                                ),
+                                _ => Some(format!(
+                                    "the braceless-guard tail value is an early return — change it to {expected}, or adjust the function's return type"
+                                )),
                             }
-                            (Ty::Text, Ty::Number) => {
-                                Some("use 'num' to parse text (returns R n t)".to_string())
-                            }
-                            (Ty::Number, Ty::Bool) => Some(
-                                "guards return early — the tail value must be the function's return type. To test for non-zero, use `!=val 0`; for bool from comparison, the comparison itself already yields bool".to_string(),
-                            ),
-                            _ => Some(format!(
-                                "the braceless-guard tail value is an early return — change it to {expected}, or adjust the function's return type"
-                            )),
                         };
                         self.err(
                             "ILO-T008",
@@ -6442,7 +6454,46 @@ impl VerifyContext {
                 self.infer_expr(func, scope, expr, span);
                 Ty::Nil
             }
-            Stmt::Expr(expr) => self.infer_expr(func, scope, expr, span),
+            Stmt::Expr(expr) => {
+                // If a statement is `=name expr` (equality check on an undefined
+                // identifier), infer `right`, emit ILO-T004 on the statement span
+                // (so `derive_prefix_assign_fix` can rewrite single-`=` prefix
+                // slips into `name = expr`), and seed `name` into scope so
+                // subsequent references don't cascade into extra noise.
+                if let Expr::BinOp {
+                    op: BinOp::Equals,
+                    left,
+                    right,
+                } = expr
+                    && let Expr::Ref(name) = left.as_ref()
+                    && scope_lookup(scope, name).is_none()
+                    && !self.functions.contains_key(name)
+                    && !is_builtin(name)
+                    && builtin_as_fn_ty(name).is_none()
+                    && !self.variant_constructors.contains(name)
+                    && !self.parse_failed_fns.contains_key(name)
+                    && name != "nil"
+                {
+                    let rhs_ty = self.infer_expr(func, scope, right, span);
+                    let mut candidates: Vec<String> = scope
+                        .iter()
+                        .flat_map(|frame| frame.keys().cloned())
+                        .collect();
+                    candidates.extend(self.functions.keys().cloned());
+                    let hint = closest_match(name, candidates.iter())
+                        .map(|s| format!("did you mean '{s}'?"));
+                    self.err(
+                        "ILO-T004",
+                        func,
+                        format!("undefined variable '{name}'"),
+                        hint,
+                        Some(span),
+                    );
+                    scope_insert(scope, name.clone(), rhs_ty);
+                    return Ty::Bool;
+                }
+                self.infer_expr(func, scope, expr, span)
+            }
         }
     }
 

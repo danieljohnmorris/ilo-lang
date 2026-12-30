@@ -141,6 +141,12 @@ pub struct Parser {
     /// `ILO-W003` advisory by `verify` so the agent learns the shorter
     /// shape (ILO-463). Carries the call-site span and the ref name.
     h_keyword_simple_ref_sites: Vec<(Span, String)>,
+    /// Stack of lexical local binding scopes (params, `let`, destructure, loop
+    /// iterators, match bindings). Consulted by `parse_prefix_binop_operand`
+    /// and `parse_call_arg` so a local variable that shadows a builtin name
+    /// (e.g. `sum=+a b; >=sum 10 ...`) is parsed as `Expr::Ref("sum")` instead
+    /// of greedily consuming the next operand as `sum(10)`.
+    local_scopes: Vec<HashSet<String>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -209,6 +215,45 @@ impl Parser {
             parse_failed_fns: HashMap::new(),
             glued_eq_binding_sites: HashSet::new(),
             h_keyword_simple_ref_sites: Vec::new(),
+            local_scopes: vec![HashSet::new()],
+        }
+    }
+
+    fn push_local_scope(&mut self) {
+        self.local_scopes.push(HashSet::new());
+    }
+
+    fn pop_local_scope(&mut self) {
+        if self.local_scopes.len() > 1 {
+            self.local_scopes.pop();
+        }
+    }
+
+    fn add_local_binding(&mut self, name: &str) {
+        if name != "_"
+            && let Some(top) = self.local_scopes.last_mut()
+        {
+            top.insert(name.to_string());
+        }
+    }
+
+    fn is_local_binding(&self, name: &str) -> bool {
+        self.local_scopes.iter().rev().any(|s| s.contains(name))
+    }
+
+    fn bind_pattern_locals(&mut self, pat: &Pattern) {
+        match pat {
+            Pattern::Ok(n) | Pattern::Err(n) => self.add_local_binding(n),
+            Pattern::TypeIs { binding, .. } => self.add_local_binding(binding),
+            Pattern::Variant {
+                binding: Some(b), ..
+            } => self.add_local_binding(b),
+            Pattern::Or(alts) => {
+                for a in alts {
+                    self.bind_pattern_locals(a);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2171,14 +2216,20 @@ statement boundary; bind the chain to a local first. For example, split \
         // pattern (`f p:pt>n;{x}=p;...`) — that's a statement, not a wrap.
         // Also skip when it looks like an anonymous record literal `{field:val ...}`:
         // that's a return-expression, not a brace-wrapped body.
-        let body = if self.peek() == Some(&Token::LBrace)
+        self.push_local_scope();
+        for p in &params {
+            self.add_local_binding(&p.name);
+        }
+        let body_res = if self.peek() == Some(&Token::LBrace)
             && !self.is_destructure_pattern()
             && !self.is_anon_record_literal()
         {
-            self.parse_brace_body_or_record(&name)?
+            self.parse_brace_body_or_record(&name)
         } else {
-            self.parse_body_or_record(&name)?
+            self.parse_body_or_record(&name)
         };
+        self.pop_local_scope();
+        let body = body_res?;
         let end = self.prev_span();
         Ok(Decl::Function {
             name,
@@ -3097,6 +3148,7 @@ statement boundary; bind the chain to a local first. For example, split \
             ));
         }
         let value = self.parse_expr()?;
+        self.add_local_binding(&name);
 
         // ILO-469: record glued-`==` misparse sites for verify to hint on.
         if glued_double_eq {
@@ -3184,6 +3236,9 @@ statement boundary; bind the chain to a local first. For example, split \
         self.expect(&Token::RBrace)?;
         self.expect(&Token::Eq)?;
         let value = self.parse_expr()?;
+        for b in &bindings {
+            self.add_local_binding(b);
+        }
         Ok(Stmt::Destructure { bindings, value })
     }
 
@@ -3290,7 +3345,13 @@ statement boundary; bind the chain to a local first. For example, split \
             {
                 return Err(err);
             }
-            let second = self.parse_prefix_binop_operand()?;
+            let subj_is_h = matches!(subj, Expr::Ref(n) if n == "h");
+            let second_was_question = self.peek() == Some(&Token::Question);
+            let second = if subj_is_h && second_was_question {
+                self.parse_question_expr()?
+            } else {
+                self.parse_prefix_binop_operand()?
+            };
             // `?h` general prefix-ternary: when the subject ident is literally
             // `h` and a third operand follows, reinterpret `?h` as a fixed
             // prefix-ternary keyword (analogous to `?=`/`?>`/`?<` etc.) with
@@ -3299,9 +3360,7 @@ statement boundary; bind the chain to a local first. For example, split \
             // when only two operands follow. Restricting the keyword reading
             // to the literal ident `h` keeps every other bool-named subject
             // (`?ready a b`, `?ok 1 0`, …) unambiguous and unchanged.
-            if matches!(subj, Expr::Ref(n) if n == "h")
-                && (self.can_start_operand() || self.peek() == Some(&Token::Question))
-            {
+            if subj_is_h && (self.can_start_operand() || self.peek() == Some(&Token::Question)) {
                 // ILO-537: allow nested ternary in the else-branch.
                 // When the third operand starts with `?` (a nested ternary
                 // or match), parse it as a full expression instead of a
@@ -3343,6 +3402,26 @@ statement boundary; bind the chain to a local first. For example, split \
                     then_expr: Box::new(second),
                     else_expr: Box::new(third),
                 }));
+            }
+            if subj_is_h
+                && !self.is_local_binding("h")
+                && (second_was_question || is_guard_eligible_condition(&first))
+            {
+                let span = if self.at_end() {
+                    self.prev_span()
+                } else {
+                    self.peek_span()
+                };
+                return Err(ParseError {
+                    code: "ILO-P009",
+                    position: self.pos,
+                    span,
+                    message: "`?h` ternary is missing its else-branch (`?h cond then else` requires 3 operands)".into(),
+                    hint: Some(
+                        "add the third (else) operand after the then-branch, e.g. `?h cond1 (?h cond2 \"a\" \"b\") \"c\"`, or combine conditions with prefix `&`: `?h & cond1 cond2 \"a\" \"b\"`"
+                            .into(),
+                    ),
+                });
             }
             return Ok(Stmt::Expr(Expr::Ternary {
                 condition: Box::new(subj.clone()),
@@ -3749,7 +3828,11 @@ statement boundary; bind the chain to a local first. For example, split \
             first
         };
         self.expect(&Token::Colon)?;
-        let body = self.parse_arm_body()?;
+        self.push_local_scope();
+        self.bind_pattern_locals(&pattern);
+        let body_res = self.parse_arm_body();
+        self.pop_local_scope();
+        let body = body_res?;
         Ok(MatchArm { pattern, body })
     }
 
@@ -4022,7 +4105,11 @@ statement boundary; bind the chain to a local first. For example, split \
                 None
             };
             self.pop_ctx(saved_ctx);
-            let body = self.parse_brace_body()?;
+            self.push_local_scope();
+            self.add_local_binding(&binding);
+            let body_res = self.parse_brace_body();
+            self.pop_local_scope();
+            let body = body_res?;
             return Ok(Stmt::ForRange {
                 binding,
                 start: start_expr,
@@ -4032,7 +4119,11 @@ statement boundary; bind the chain to a local first. For example, split \
             });
         }
         self.pop_ctx(saved_ctx);
-        let body = self.parse_brace_body()?;
+        self.push_local_scope();
+        self.add_local_binding(&binding);
+        let body_res = self.parse_brace_body();
+        self.pop_local_scope();
+        let body = body_res?;
         Ok(Stmt::ForEach {
             binding,
             collection: start_expr,
@@ -4149,18 +4240,34 @@ statement boundary; bind the chain to a local first. For example, split \
                     .to_string(),
             ));
         }
+        let started_with_logic = match self.peek() {
+            Some(Token::Amp) => Some("&"),
+            Some(Token::Pipe) => Some("|"),
+            _ => None,
+        };
         let body_start = self.peek_span();
         let body_expr = self.parse_operand()?;
         let body_span = body_start.merge(self.prev_span());
 
         // Dangling token detection: after a braceless guard body, the next token
         // must be `;`, `}`, `)` (lambda-body terminator), or EOF. If something
-        // else follows, the user likely wrote a function call without braces:
-        // `>=sp 1000 classify sp`
+        // else follows, the user likely wrote either infix boolean chaining
+        // (`>=a 5 & <b 10 "val"`) or a function call without braces (`>=sp 1000 classify sp`).
         if !matches!(
             self.peek(),
             None | Some(Token::Semi) | Some(Token::RBrace) | Some(Token::RParen)
         ) {
+            if let Some(op) = started_with_logic {
+                return Err(self.error_hint(
+                    "ILO-P016",
+                    format!(
+                        "infix `{op}` after guard condition — boolean operators in ilo are prefix"
+                    ),
+                    format!(
+                        "put `{op}` before BOTH conditions: `{op} >=a 5 <b 3600 \"result\"` (or write two sequential guards / `?h {op} cond1 cond2 then else`)"
+                    ),
+                ));
+            }
             return Err(self.error_hint(
                 "ILO-P016",
                 "unexpected token after braceless guard body".to_string(),
@@ -4179,7 +4286,10 @@ statement boundary; bind the chain to a local first. For example, split \
 
     fn parse_brace_body(&mut self) -> Result<Vec<Spanned<Stmt>>> {
         self.expect(&Token::LBrace)?;
-        let body = self.parse_body()?;
+        self.push_local_scope();
+        let body_res = self.parse_body();
+        self.pop_local_scope();
+        let body = body_res?;
         self.expect(&Token::RBrace)?;
         Ok(body)
     }
@@ -4589,7 +4699,11 @@ statement boundary; bind the chain to a local first. For example, split \
         // nested call: `?=a b sev sc "NONE"` parses `sev sc` as `Call(sev, sc)`
         // instead of leaving `sev` as a bare Ref and orphaning `sc "NONE"`.
         // Mirrors the prefix-binop swap from #332 (`>len q 0`).
-        let then_expr = self.parse_prefix_binop_operand()?;
+        let then_expr = if self.peek() == Some(&Token::Question) {
+            self.parse_question_expr()?
+        } else {
+            self.parse_prefix_binop_operand()?
+        };
         // ILO-537: allow nested ternary in else-branch. When the else operand
         // starts with `?`, parse it as a full match/ternary expression.
         let else_expr = if self.peek() == Some(&Token::Question) {
@@ -4707,7 +4821,13 @@ statement boundary; bind the chain to a local first. For example, split \
             {
                 return Err(err);
             }
-            let second = self.parse_prefix_binop_operand()?;
+            let subj_is_h = matches!(subj.as_ref(), Expr::Ref(n) if n == "h");
+            let second_was_question = self.peek() == Some(&Token::Question);
+            let second = if subj_is_h && second_was_question {
+                self.parse_question_expr()?
+            } else {
+                self.parse_prefix_binop_operand()?
+            };
             // `?h` general prefix-ternary in expr position. See the matching
             // block in `parse_match_stmt` for the rationale: literal subject
             // ident `h` followed by three operand atoms is reinterpreted as
@@ -4715,9 +4835,7 @@ statement boundary; bind the chain to a local first. For example, split \
             // to write `x=?h cn "a" "b"` without falling back to a helper or
             // the brace form when the condition is an expression rather than
             // a bare bool ref.
-            if matches!(subj.as_ref(), Expr::Ref(n) if n == "h")
-                && (self.can_start_operand() || self.peek() == Some(&Token::Question))
-            {
+            if subj_is_h && (self.can_start_operand() || self.peek() == Some(&Token::Question)) {
                 // ILO-537: allow nested ternary in else-branch (same fix as
                 // parse_match_stmt and parse_prefix_ternary).
                 let third = if self.peek() == Some(&Token::Question) {
@@ -4735,6 +4853,26 @@ statement boundary; bind the chain to a local first. For example, split \
                     condition: Box::new(first),
                     then_expr: Box::new(second),
                     else_expr: Box::new(third),
+                });
+            }
+            if subj_is_h
+                && !self.is_local_binding("h")
+                && (second_was_question || is_guard_eligible_condition(&first))
+            {
+                let span = if self.at_end() {
+                    self.prev_span()
+                } else {
+                    self.peek_span()
+                };
+                return Err(ParseError {
+                    code: "ILO-P009",
+                    position: self.pos,
+                    span,
+                    message: "`?h` ternary is missing its else-branch (`?h cond then else` requires 3 operands)".into(),
+                    hint: Some(
+                        "add the third (else) operand after the then-branch, e.g. `?h cond1 (?h cond2 \"a\" \"b\") \"c\"`, or combine conditions with prefix `&`: `?h & cond1 cond2 \"a\" \"b\"`"
+                            .into(),
+                    ),
                 });
             }
             return Ok(Expr::Ternary {
@@ -5038,6 +5176,7 @@ or bind intermediates: `s1=+a b;s2=+s1 c;+s2 d`."
     /// (`&e f{...}` where `f` is a local — must stay `Ref(f)`).
     fn parse_prefix_binop_operand(&mut self) -> Result<Expr> {
         if let Some(Token::Ident(name)) = self.peek()
+            && !self.is_local_binding(name)
             && let Some(&arity) = self.fn_arity.get(name)
             && arity > 0
         {
@@ -5135,6 +5274,7 @@ or bind intermediates: `s1=+a b;s2=+s1 c;+s2 d`."
         // used as a nested arg of a known-arity outer.
         if !in_fn_ref_pos
             && let Some(Token::Ident(name)) = self.peek()
+            && !self.is_local_binding(name)
             && Self::is_variadic_trailing_builtin(name)
             && let Some((outer_name, outer_arity, arg_idx)) = outer_ctx
         {
@@ -5211,6 +5351,7 @@ or write `({fmt_name} \"...\" ...)` so its args are grouped."
 
         if !in_fn_ref_pos
             && let Some(Token::Ident(name)) = self.peek()
+            && !self.is_local_binding(name)
             && let Some(&arity) = self.fn_arity.get(name)
             && arity > 0
         {
@@ -5409,20 +5550,22 @@ or write `({fmt_name} \"...\" ...)` so its args are grouped."
             }
 
             // Zero-arg builtins: `rnd`/`now`/`now-ms`/`mmap`/`env-all`/`pi`/`tau`/`e`
-            // with no args → Call with empty args
-            if (name == "rnd"
-                || name == "rand"
-                || name == "now"
-                || name == "now-ms"
-                || name == "mmap"
-                || name == "env-all"
-                || name == "rdin"
-                || name == "rdinl"
-                || name == "pi"
-                || name == "tau"
-                || name == "e"
-                || name == "world"
-                || name == "world-no-net")
+            // with no args → Call with empty args (unless shadowed by a local binding
+            // such as `e = ...` or `^e: e`).
+            if !self.is_local_binding(&name)
+                && (name == "rnd"
+                    || name == "rand"
+                    || name == "now"
+                    || name == "now-ms"
+                    || name == "mmap"
+                    || name == "env-all"
+                    || name == "rdin"
+                    || name == "rdinl"
+                    || name == "pi"
+                    || name == "tau"
+                    || name == "e"
+                    || name == "world"
+                    || name == "world-no-net")
                 && !self.can_start_operand()
             {
                 return Ok(Expr::Call {
@@ -5432,14 +5575,12 @@ or write `({fmt_name} \"...\" ...)` so its args are grouped."
                 });
             }
 
-            // Zero-arg user functions: `f` with arity 0 → Call with empty args.
-            // Without this, `r=mk` where `mk` is a zero-arg user fn leaves `r`
-            // as a function reference (Ty::Fn), so `?r{~v:v;^e:e}` matches on
-            // a function value instead of the intended Result — wildcard fires
-            // and ILO-T024 demands a wildcard the user shouldn't need. This
-            // mirrors the now/now-ms precedent above and the analogous handling
-            // in parse_atom's operand position.
-            if !self.can_start_operand() && self.fn_arity.get(&name).copied() == Some(0) {
+            // Zero-arg user functions: `f` with arity 0 → Call with empty args
+            // (unless shadowed by a local binding).
+            if !self.is_local_binding(&name)
+                && !self.can_start_operand()
+                && self.fn_arity.get(&name).copied() == Some(0)
+            {
                 return Ok(Expr::Call {
                     function: name,
                     args: vec![],
@@ -6275,16 +6416,17 @@ results first: `r={first_op}a b;…r` keeps each step explicit."
             // arity-mismatch error instead of a confusing ILO-P020 from a
             // bare `x` at the next statement boundary.
             Some(Token::Ident(name))
-                if name == "now"
-                    || name == "now-ms"
-                    || name == "env-all"
-                    || name == "rdin"
-                    || name == "rdinl"
-                    || name == "pi"
-                    || name == "tau"
-                    || name == "e"
-                    || name == "world"
-                    || name == "world-no-net" =>
+                if !self.is_local_binding(name)
+                    && (name == "now"
+                        || name == "now-ms"
+                        || name == "env-all"
+                        || name == "rdin"
+                        || name == "rdinl"
+                        || name == "pi"
+                        || name == "tau"
+                        || name == "e"
+                        || name == "world"
+                        || name == "world-no-net") =>
             {
                 let name = name.clone();
                 self.advance();
@@ -6687,7 +6829,12 @@ For variable-position list indexing bind the head first: \
         // `)` as part of normal at-body-end logic — instead, parse a
         // semicolon-separated sequence that terminates on RParen.
         self.lambda_depth += 1;
+        self.push_local_scope();
+        for p in &params {
+            self.add_local_binding(&p.name);
+        }
         let body_res = self.parse_lambda_body();
+        self.pop_local_scope();
         self.lambda_depth -= 1;
         let body = body_res?;
         self.pop_ctx(saved_ctx);
@@ -6863,7 +7010,12 @@ For variable-position list indexing bind the head first: \
         // with ILO-P023 (their early-return targets the enclosing fn, not the
         // lambda — silent miscompile).
         self.lambda_depth += 1;
+        self.push_local_scope();
+        for p in &params {
+            self.add_local_binding(&p.name);
+        }
         let body = self.parse_brace_lambda_body_inner();
+        self.pop_local_scope();
         self.lambda_depth -= 1;
         let body = body?;
         let end = self.peek_span();

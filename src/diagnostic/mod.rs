@@ -254,16 +254,24 @@ impl Diagnostic {
             return self;
         };
 
-        let plan = match code {
-            "ILO-T004" | "ILO-T003" | "ILO-T005" => derive_typo_rename(&self, source),
-            "ILO-T032" => derive_fmt_prefix(&self, source),
-            "ILO-L002" => derive_underscore_hyphen(&self, source),
-            "ILO-T008" => derive_return_type_cast(&self, source),
-            "ILO-P011" => derive_reserved_rename(&self, source),
-            "ILO-T041" => derive_nil_coalesce_result(&self, source),
-            _ => None,
-        };
-        self.fix_plan = plan;
+        match code {
+            "ILO-T004" => {
+                if let Some((msg, hint, plan)) = derive_prefix_assign_fix(&self, source) {
+                    self.message = msg;
+                    self.suggestion = Some(hint);
+                    self.fix_plan = Some(plan);
+                } else {
+                    self.fix_plan = derive_typo_rename(&self, source);
+                }
+            }
+            "ILO-T003" | "ILO-T005" => self.fix_plan = derive_typo_rename(&self, source),
+            "ILO-T032" => self.fix_plan = derive_fmt_prefix(&self, source),
+            "ILO-L002" => self.fix_plan = derive_underscore_hyphen(&self, source),
+            "ILO-T008" => self.fix_plan = derive_return_type_cast(&self, source),
+            "ILO-P011" => self.fix_plan = derive_reserved_rename(&self, source),
+            "ILO-T041" => self.fix_plan = derive_nil_coalesce_result(&self, source),
+            _ => {}
+        }
         self
     }
 }
@@ -271,6 +279,58 @@ impl Diagnostic {
 // ---- Fix-plan derivation helpers ----
 
 use crate::ast::SourceMap;
+
+/// Rewrite a prefix-assignment slip `=name rhs` (parsed as equality on an
+/// undefined variable `name`) into the valid let-binding `name = rhs`.
+/// Only fires when the primary diagnostic span in `source` literally starts
+/// with single `=` (not `==`), avoiding false positives on infix `s == 5` or
+/// prefix `== s 5`.
+fn derive_prefix_assign_fix(d: &Diagnostic, source: &str) -> Option<(String, String, FixPlan)> {
+    let span = d.labels.iter().find(|l| l.is_primary).map(|l| l.span)?;
+    if span.start >= source.len() || span.end > source.len() || span.start >= span.end {
+        return None;
+    }
+    let before = &source[span.start..span.end];
+    // Must start with single `=` (not `==`).
+    let rest = before.strip_prefix('=')?;
+    if rest.starts_with('=') {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let is_ident_char = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-';
+    let name_len = rest.bytes().take_while(|&b| is_ident_char(b)).count();
+    if name_len == 0 {
+        return None;
+    }
+    let name = &rest[..name_len];
+    // Confirm the diagnostic actually flagged this undefined variable name.
+    if !d.message.contains(&format!("'{name}'")) {
+        return None;
+    }
+    let rhs = rest[name_len..].trim_start();
+    if rhs.is_empty() {
+        return None;
+    }
+    let sm = SourceMap::new(source);
+    let (line_start, _) = sm.lookup(span.start);
+    let (line_end, _) = sm.lookup(span.end.saturating_sub(1));
+    let msg = format!(
+        "prefix `={name} ...` parsed as equality check, not assignment — undefined variable '{name}'"
+    );
+    let hint = format!("assignment in ilo is `{name} = <expr>` (not `={name} <expr>`)");
+    let plan = FixPlan {
+        path: d.path.clone(),
+        edits: vec![FixEdit {
+            line_start,
+            line_end,
+            before: before.to_string(),
+            after: format!("{name} = {rhs}"),
+            safety: FixSafety::BehaviorPreserving,
+            applies: true,
+        }],
+    };
+    Some((msg, hint, plan))
+}
 
 /// Extract the suggested name from `"did you mean 'X'?"` and build an edit
 /// that replaces the primary span with X.
@@ -285,7 +345,8 @@ fn derive_typo_rename(d: &Diagnostic, source: &str) -> Option<FixPlan> {
         return None;
     }
     let before = source[span.start..span.end].to_string();
-    if before.is_empty() || after.is_empty() {
+    let is_name_char = |c: u8| c.is_ascii_alphanumeric() || c == b'-' || c == b'_';
+    if before.is_empty() || after.is_empty() || !before.bytes().all(is_name_char) {
         return None;
     }
 
