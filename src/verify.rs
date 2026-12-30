@@ -1181,7 +1181,7 @@ const BUILTINS: &[(&str, &[&str], &str)] = &[
     ("mod", &["n", "n"], "n"),
     ("fmod", &["n", "n"], "n"),
     ("clamp", &["n", "n", "n"], "n"),
-    ("btw", &["n", "n", "n"], "b"),
+    ("between", &["n", "n", "n"], "b"),
     ("pow", &["n", "n"], "n"),
     ("sqrt", &["n"], "n"),
     ("log", &["n"], "n"),

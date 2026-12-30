@@ -5306,14 +5306,14 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
             )),
         };
     }
-    if builtin == Some(Builtin::Btw) && args.len() == 3 {
+    if builtin == Some(Builtin::Between) && args.len() == 3 {
         return match (&args[0], &args[1], &args[2]) {
             (Value::Number(v), Value::Number(lo), Value::Number(hi)) => {
                 Ok(Value::Bool(*v >= *lo && *v <= *hi))
             }
             _ => Err(RuntimeError::new(
                 "ILO-R009",
-                "btw requires three numbers".to_string(),
+                "between requires three numbers".to_string(),
             )),
         };
     }
