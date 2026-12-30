@@ -1729,55 +1729,85 @@ impl<'a> FnEmitter<'a> {
             } => self
                 .infer_quick_expr_ty(then_expr, local_env)
                 .or_else(|| self.infer_quick_expr_ty(else_expr, local_env)),
-            Expr::Call { function, args, .. } => {
-                if let Some(sig) = self.fn_sigs.get(function) {
-                    return Some(sig.ret.clone());
-                }
-                match function.as_str() {
-                    "str" | "trm" | "upr" | "lwr" | "cat" | "rpl" => Some(RustTy::Text),
-                    "has" | "mhas" | "within" => Some(RustTy::Bool),
-                    "len" | "sum" | "prod" | "avg" | "abs" | "neg" | "flr" | "cel" | "rou"
-                    | "min" | "max" | "clamp" | "mod" | "sqrt" | "log" | "log10" | "log2"
-                    | "exp" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2"
-                    | "pow" | "pi" | "tau" | "e" => Some(RustTy::Num),
-                    "spl" => Some(RustTy::List(Box::new(RustTy::Text))),
-                    "range" | "rng" => Some(RustTy::List(Box::new(RustTy::Num))),
-                    "hd" | "at" if !args.is_empty() => {
-                        match self.infer_quick_expr_ty(&args[0], local_env) {
-                            Some(RustTy::List(inner)) => Some(*inner),
-                            _ => None,
+            Expr::Call {
+                function,
+                args,
+                unwrap,
+            } => {
+                let raw = if let Some(sig) = self.fn_sigs.get(function) {
+                    Some(sig.ret.clone())
+                } else {
+                    match function.as_str() {
+                        "str" | "trm" | "upr" | "lwr" | "cat" | "rpl" => Some(RustTy::Text),
+                        "has" | "mhas" | "within" => Some(RustTy::Bool),
+                        "len" | "sum" | "prod" | "avg" | "abs" | "neg" | "flr" | "cel" | "rou"
+                        | "min" | "max" | "clamp" | "mod" | "sqrt" | "log" | "log10" | "log2"
+                        | "exp" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2"
+                        | "pow" | "pi" | "tau" | "e" => Some(RustTy::Num),
+                        "spl" => Some(RustTy::List(Box::new(RustTy::Text))),
+                        "range" | "rng" => Some(RustTy::List(Box::new(RustTy::Num))),
+                        "hd" | "at" if !args.is_empty() => {
+                            match self.infer_quick_expr_ty(&args[0], local_env) {
+                                Some(RustTy::List(inner)) => Some(*inner),
+                                _ => None,
+                            }
                         }
+                        "tl" | "lst" | "rev" | "srt" | "unq" if !args.is_empty() => {
+                            self.infer_quick_expr_ty(&args[0], local_env)
+                        }
+                        "take" | "drop" if args.len() == 2 => {
+                            self.infer_quick_expr_ty(&args[1], local_env)
+                        }
+                        "num" => Some(RustTy::Result(
+                            Box::new(RustTy::Num),
+                            Box::new(RustTy::Text),
+                        )),
+                        "rd" | "wr" => Some(RustTy::Result(
+                            Box::new(RustTy::Text),
+                            Box::new(RustTy::Text),
+                        )),
+                        "mget-or" if args.len() == 3 => {
+                            self.infer_quick_expr_ty(&args[2], local_env)
+                        }
+                        _ => None,
                     }
-                    "tl" | "lst" | "rev" | "srt" | "unq" if !args.is_empty() => {
-                        self.infer_quick_expr_ty(&args[0], local_env)
-                    }
-                    "take" | "drop" if args.len() == 2 => {
-                        self.infer_quick_expr_ty(&args[1], local_env)
-                    }
-                    "num" => Some(RustTy::Result(
-                        Box::new(RustTy::Num),
-                        Box::new(RustTy::Text),
-                    )),
-                    "rd" | "wr" => Some(RustTy::Result(
-                        Box::new(RustTy::Text),
-                        Box::new(RustTy::Text),
-                    )),
-                    "mget-or" if args.len() == 3 => self.infer_quick_expr_ty(&args[2], local_env),
-                    _ => None,
+                };
+                match unwrap {
+                    UnwrapMode::None | UnwrapMode::PipePropagate => raw,
+                    UnwrapMode::Propagate | UnwrapMode::Panic => match raw {
+                        Some(RustTy::Result(ok, _)) => Some(*ok),
+                        Some(RustTy::Optional(inner)) => Some(*inner),
+                        other => other,
+                    },
                 }
             }
             Expr::With { object, .. } => self.infer_quick_expr_ty(object, local_env),
-            Expr::Field { object, field, .. } => {
-                if let Some(RustTy::Record(rname)) = self.infer_quick_expr_ty(object, local_env)
-                    && let Some(def) = self.records.get(&rname)
-                {
-                    def.fields
-                        .iter()
-                        .find(|(f, _)| f == field)
-                        .map(|(_, ty)| ty.clone())
+            Expr::Field {
+                object,
+                field,
+                safe,
+            } => {
+                let obj_ty = self.infer_quick_expr_ty(object, local_env)?;
+                let (rname, wrap_opt) = match (obj_ty, *safe) {
+                    (RustTy::Record(r), false) => (r, false),
+                    (RustTy::Optional(inner), true) => match *inner {
+                        RustTy::Record(r) => (r, true),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let fty = self
+                    .records
+                    .get(&rname)?
+                    .fields
+                    .iter()
+                    .find(|(f, _)| f == field)
+                    .map(|(_, ty)| ty.clone())?;
+                Some(if wrap_opt {
+                    RustTy::Optional(Box::new(fty))
                 } else {
-                    None
-                }
+                    fty
+                })
             }
             _ => None,
         }
@@ -4349,12 +4379,23 @@ impl<'a> FnEmitter<'a> {
                         let m_tmp = self.fresh_tmp("m");
                         let k_tmp = self.fresh_tmp("k");
                         let d_tmp = self.fresh_tmp("def");
-                        Ok((
-                            format!(
-                                "{{ let {m_tmp} = &({m}); let {k_tmp} = {k}; let {d_tmp} = {d}; {m_tmp}.get(&{k_tmp}).cloned().unwrap_or({d_tmp}) }}"
-                            ),
-                            dt,
-                        ))
+                        if matches!(&args[0], Expr::Ref(_)) {
+                            Ok((
+                                format!(
+                                    "{{ let {m_tmp} = &({m}); let {k_tmp} = {k}; let {d_tmp} = {d}; {m_tmp}.get(&{k_tmp}).cloned().unwrap_or({d_tmp}) }}"
+                                ),
+                                dt,
+                            ))
+                        } else {
+                            let k_str = kty.rust_type_str()?;
+                            let v_str = dt.rust_type_str()?;
+                            Ok((
+                                format!(
+                                    "{{ let {m_tmp}: std::collections::BTreeMap<{k_str}, {v_str}> = ({m}); let {k_tmp} = {k}; let {d_tmp} = {d}; {m_tmp}.get(&{k_tmp}).cloned().unwrap_or({d_tmp}) }}"
+                                ),
+                                dt,
+                            ))
+                        }
                     }
                     _ => Err(unsupported("mget_or_non_map")),
                 }
@@ -4396,7 +4437,17 @@ impl<'a> FnEmitter<'a> {
                         if !kty.is_ord_map_key() {
                             return Err(unsupported(format!("map_key:{kty:?}")));
                         }
-                        Ok((format!("({m}).contains_key(&({k}))"), RustTy::Bool))
+                        if matches!(&args[0], Expr::Ref(_)) {
+                            Ok((format!("({m}).contains_key(&({k}))"), RustTy::Bool))
+                        } else {
+                            let k_str = kty.rust_type_str()?;
+                            Ok((
+                                format!(
+                                    "{{ let __m: std::collections::BTreeMap<{k_str}, f64> = ({m}); __m.contains_key(&({k})) }}"
+                                ),
+                                RustTy::Bool,
+                            ))
+                        }
                     }
                     _ => Err(unsupported("mhas_non_map")),
                 }
@@ -4408,10 +4459,21 @@ impl<'a> FnEmitter<'a> {
                         format!("({m}).keys().cloned().collect::<Vec<_>>()"),
                         RustTy::List(ek),
                     )),
-                    RustTy::MapUnknown => Ok((
-                        format!("({m}).keys().cloned().collect::<Vec<_>>()"),
-                        RustTy::ListUnknown,
-                    )),
+                    RustTy::MapUnknown => {
+                        if matches!(&args[0], Expr::Ref(_)) {
+                            Ok((
+                                format!("({m}).keys().cloned().collect::<Vec<_>>()"),
+                                RustTy::ListUnknown,
+                            ))
+                        } else {
+                            Ok((
+                                format!(
+                                    "{{ let __m: std::collections::BTreeMap<String, f64> = ({m}); __m.keys().cloned().collect::<Vec<String>>() }}"
+                                ),
+                                RustTy::List(Box::new(RustTy::Text)),
+                            ))
+                        }
+                    }
                     _ => Err(unsupported("mkeys_non_map")),
                 }
             }
@@ -4422,10 +4484,21 @@ impl<'a> FnEmitter<'a> {
                         format!("({m}).values().cloned().collect::<Vec<_>>()"),
                         RustTy::List(ev),
                     )),
-                    RustTy::MapUnknown => Ok((
-                        format!("({m}).values().cloned().collect::<Vec<_>>()"),
-                        RustTy::ListUnknown,
-                    )),
+                    RustTy::MapUnknown => {
+                        if matches!(&args[0], Expr::Ref(_)) {
+                            Ok((
+                                format!("({m}).values().cloned().collect::<Vec<_>>()"),
+                                RustTy::ListUnknown,
+                            ))
+                        } else {
+                            Ok((
+                                format!(
+                                    "{{ let __m: std::collections::BTreeMap<String, f64> = ({m}); __m.values().cloned().collect::<Vec<f64>>() }}"
+                                ),
+                                RustTy::List(Box::new(RustTy::Num)),
+                            ))
+                        }
+                    }
                     _ => Err(unsupported("mvals_non_map")),
                 }
             }
@@ -4444,10 +4517,20 @@ impl<'a> FnEmitter<'a> {
                         if !kty.is_ord_map_key() {
                             return Err(unsupported(format!("map_key:{kty:?}")));
                         }
-                        Ok((
-                            format!("{{ let mut __m = {m}; __m.remove(&({k})); __m }}"),
-                            RustTy::MapUnknown,
-                        ))
+                        if matches!(&args[0], Expr::Ref(_)) {
+                            Ok((
+                                format!("{{ let mut __m = {m}; __m.remove(&({k})); __m }}"),
+                                RustTy::MapUnknown,
+                            ))
+                        } else {
+                            let k_str = kty.rust_type_str()?;
+                            Ok((
+                                format!(
+                                    "{{ let mut __m: std::collections::BTreeMap<{k_str}, f64> = ({m}); __m.remove(&({k})); __m }}"
+                                ),
+                                RustTy::Map(Box::new(kty), Box::new(RustTy::Num)),
+                            ))
+                        }
                     }
                     _ => Err(unsupported("mdel_non_map")),
                 }

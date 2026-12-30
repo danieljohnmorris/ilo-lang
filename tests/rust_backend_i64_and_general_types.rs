@@ -598,6 +598,26 @@ main>n
   ? empty 0 (len m)
 "#;
     assert_vm_and_rs_eq("mmap_mhas_before_mset", mmap_mhas_before_mset_src, &[]);
+
+    // Unwrapped `num!!` stored into an `mmap` must infer `f64`, not `Result<f64, String>`,
+    // and standalone `mhas`/`mkeys`/`mvals`/`mget-or`/`mdel` on `mmap` must compile.
+    let mmap_unwrap_and_standalone_src = r#"
+main>n
+  m = mmap
+  value = num!! "1"
+  m = mset m "k" value
+  h = ? (mhas mmap "k") 100 0
+  k = len (mkeys mmap)
+  v = len (mvals mmap)
+  d = mget-or mmap "k" 5
+  r = len (mdel mmap "k")
+  + (+ (+ (+ (len m) h) k) v) (+ d r)
+"#;
+    assert_vm_and_rs_eq(
+        "mmap_unwrap_and_standalone",
+        mmap_unwrap_and_standalone_src,
+        &[],
+    );
 }
 
 #[test]
