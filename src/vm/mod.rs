@@ -2627,6 +2627,7 @@ impl RegCompiler {
             if let Decl::Function {
                 name,
                 params,
+                return_type,
                 body,
                 span,
                 ..
@@ -2648,7 +2649,7 @@ impl RegCompiler {
                 self.reg_is_num = [false; 256];
                 self.reg_is_str = [false; 256];
                 self.reg_record_type = [u16::MAX; 256];
-                self.current_all_regs_numeric = true;
+                self.current_all_regs_numeric = *return_type == Type::Number;
                 for (i, p) in params.iter().enumerate() {
                     self.add_local(&p.name, i as u8);
                     if p.ty == Type::Number {
@@ -3443,6 +3444,7 @@ impl RegCompiler {
                     let one_ki = self.current.add_const(Value::Number(1.0));
                     let r = self.alloc_reg();
                     self.emit_abx(OP_LOADK, r, one_ki);
+                    self.reg_is_num[r as usize] = true;
                     r
                 };
 
@@ -3454,6 +3456,9 @@ impl RegCompiler {
                 // Loop counter = start
                 let counter_reg = self.alloc_reg();
                 self.emit_abc(OP_MOVE, counter_reg, start_reg, 0);
+                let counter_is_num =
+                    self.reg_is_num[start_reg as usize] && self.reg_is_num[step_reg as usize];
+                self.reg_is_num[counter_reg as usize] = counter_is_num;
                 self.add_local(binding, counter_reg);
 
                 // Loop top: check counter < end
@@ -3510,7 +3515,8 @@ impl RegCompiler {
                 }
 
                 // counter += step
-                self.emit_abc(OP_ADD, counter_reg, counter_reg, step_reg);
+                let inc_op = if counter_is_num { OP_ADD_NN } else { OP_ADD };
+                self.emit_abc(inc_op, counter_reg, counter_reg, step_reg);
 
                 // Jump back to loop top
                 self.emit_jump_to(loop_top);
@@ -6672,13 +6678,33 @@ impl RegCompiler {
                 }
 
                 // FloorDiv: divide then floor (works identically on VM, JIT, and AOT).
+                // Use OP_DIVK_N when RHS is a non-zero numeric literal so Cranelift
+                // skips the runtime zero-divisor branch and can inline pure helpers.
                 if matches!(op, BinOp::FloorDiv) {
                     let rb = self.compile_expr(left);
+                    if self.reg_is_num[rb as usize]
+                        && let Expr::Literal(Literal::Number(n)) = right.as_ref()
+                        && *n != 0.0
+                    {
+                        let ki = self.current.add_const(Value::Number(*n));
+                        if ki <= 255 {
+                            let tmp = self.alloc_reg();
+                            self.emit_abc(OP_DIVK_N, tmp, rb, ki as u8);
+                            self.reg_is_num[tmp as usize] = true;
+                            let ra = self.alloc_reg();
+                            self.emit_abc(OP_FLR, ra, tmp, 0);
+                            self.reg_is_num[ra as usize] = true;
+                            return ra;
+                        }
+                    }
                     let rc = self.compile_expr(right);
                     let both_num = self.reg_is_num[rb as usize] && self.reg_is_num[rc as usize];
                     let div_op = if both_num { OP_DIV_NN } else { OP_DIV };
                     let tmp = self.alloc_reg();
                     self.emit_abc(div_op, tmp, rb, rc);
+                    if both_num {
+                        self.reg_is_num[tmp as usize] = true;
+                    }
                     let ra = self.alloc_reg();
                     self.emit_abc(OP_FLR, ra, tmp, 0);
                     self.reg_is_num[ra as usize] = true;
@@ -7044,6 +7070,7 @@ impl RegCompiler {
                 let jump_to_else = self.emit_jmpf(cond_reg);
                 // Then branch
                 let then_reg = self.compile_expr(then_expr);
+                let then_is_num = self.reg_is_num[then_reg as usize];
                 if then_reg != result_reg {
                     self.emit_abc(OP_MOVE, result_reg, then_reg, 0);
                 }
@@ -7052,10 +7079,12 @@ impl RegCompiler {
                 // Else branch
                 self.next_reg = result_reg + 1;
                 let else_reg = self.compile_expr(else_expr);
+                let else_is_num = self.reg_is_num[else_reg as usize];
                 if else_reg != result_reg {
                     self.emit_abc(OP_MOVE, result_reg, else_reg, 0);
                 }
                 self.current.patch_jump(jump_over_else);
+                self.reg_is_num[result_reg as usize] = then_is_num && else_is_num;
                 self.next_reg = result_reg + 1;
                 result_reg
             }
@@ -22159,6 +22188,61 @@ pub(crate) fn find_block_leaders(code: &[u32]) -> Vec<usize> {
         i += 1;
     }
     leaders.into_iter().filter(|&l| l <= code.len()).collect()
+}
+
+/// Identify instruction indices that are explicit branch targets (excluding pure
+/// sequential fallthrough leaders). A block leader not in this set whose only
+/// predecessor is a straight-line or conditional fallthrough from the previous
+/// block is strictly dominated by that predecessor, so Cranelift can preserve
+/// its flow-sensitive numeric/boolean register facts across `within`/`&&` chains.
+#[cfg(feature = "cranelift")]
+pub(crate) fn find_jump_targets(code: &[u32]) -> std::collections::HashSet<usize> {
+    let mut targets = std::collections::HashSet::new();
+    let mut i = 0;
+    while i < code.len() {
+        let inst = code[i];
+        let op = (inst >> 24) as u8;
+        match op {
+            OP_JMP | OP_JMPF | OP_JMPT | OP_JMPNN => {
+                let sbx = (inst & 0xFFFF) as i16;
+                let target = (i as isize + 1 + sbx as isize) as usize;
+                targets.insert(target);
+            }
+            OP_LISTGET | OP_FOREACHPREP => {
+                targets.insert(i + 1);
+                targets.insert(i + 2);
+            }
+            OP_FOREACHNEXT => {
+                targets.insert(i + 1);
+                targets.insert(i + 2);
+                targets.insert(i + 3);
+            }
+            OP_SLC | OP_LST | OP_MSET | OP_POSTH | OP_RGXSUB | OP_CLAMP | OP_PADLC | OP_PADRC
+            | OP_WINDOW_VIEW | OP_LEN_HAS_K_COUNT => {
+                i += 2;
+                continue;
+            }
+            OP_MAKE_CLOSURE => {
+                let n = (inst & 0xFF) as usize;
+                let n_words = n.div_ceil(4);
+                i += 1 + n_words;
+                continue;
+            }
+            op if op == OP_CMPK_GE_N
+                || op == OP_CMPK_GT_N
+                || op == OP_CMPK_LT_N
+                || op == OP_CMPK_LE_N
+                || op == OP_CMPK_EQ_N
+                || op == OP_CMPK_NE_N =>
+            {
+                targets.insert(i + 1);
+                targets.insert(i + 2);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    targets
 }
 
 // ── Tests ────────────────────────────────────────────────────────────
