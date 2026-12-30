@@ -631,6 +631,12 @@ pub(crate) const OP_PANIC_UNWRAP: u8 = 164;
 // little-endian u32 into a thread-local buffered stdout sink and sets R[A] to
 // the number of bytes written.
 pub(crate) const OP_PRNT_U32_LE: u8 = 196;
+// Native CLI I/O & formatting opcodes (avoiding OP_CALL_BUILTIN_TREE so AOT
+// binaries don't pull in the tree-walk interpreter or program blob).
+pub(crate) const OP_RDIN: u8 = 197; // A: R[A] = Ok(stdin_text) | Err(msg)
+pub(crate) const OP_RDINL: u8 = 198; // A: R[A] = Ok(stdin_lines) | Err(msg)
+pub(crate) const OP_DEFAULT_ON_ERR: u8 = 199; // ABC: R[A] = Ok(v) -> v | Err(_) -> R[C]
+pub(crate) const OP_FMT: u8 = 200; // ABC: A=dest, C=argc, args in R[A+1..=A+C]
 
 /// Opcodes whose destination register `R[A]` is guaranteed to be a NanVal number.
 /// Shared by both Cranelift JIT and Cranelift AOT pre-pass and post-instruction
@@ -5652,6 +5658,58 @@ impl RegCompiler {
                             self.emit_abc(OP_PRNT_U32_LE, ra, rb, 0);
                             return ra;
                         }
+                        (Builtin::Rdin, 0) => {
+                            let ra = self.alloc_reg();
+                            self.emit_abc(OP_RDIN, ra, 0, 0);
+                            self.current_all_regs_numeric = false;
+                            if unwrap.is_any() {
+                                self.emit_result_unwrap(ra, *unwrap);
+                                self.next_reg = ra + 1;
+                            }
+                            return ra;
+                        }
+                        (Builtin::Rdinl, 0) => {
+                            let ra = self.alloc_reg();
+                            self.emit_abc(OP_RDINL, ra, 0, 0);
+                            self.current_all_regs_numeric = false;
+                            if unwrap.is_any() {
+                                self.emit_result_unwrap(ra, *unwrap);
+                                self.next_reg = ra + 1;
+                            }
+                            return ra;
+                        }
+                        (Builtin::DefaultOnErr, 2) => {
+                            let rb = self.compile_expr(&args[0]);
+                            let rc = self.compile_expr(&args[1]);
+                            let ra = self.alloc_reg();
+                            self.emit_abc(OP_DEFAULT_ON_ERR, ra, rb, rc);
+                            self.current_all_regs_numeric = false;
+                            return ra;
+                        }
+                        (Builtin::Fmt, _) if !args.is_empty() && args.len() <= 254 => {
+                            let arg_regs: Vec<u8> =
+                                args.iter().map(|a| self.compile_expr(a)).collect();
+                            let ra = self.alloc_reg();
+                            assert!(
+                                (self.next_reg as usize) + args.len() <= 255,
+                                "register overflow: fmt call requires too many slots"
+                            );
+                            let args_base = self.next_reg;
+                            self.next_reg += args.len() as u8;
+                            if self.next_reg > self.max_reg {
+                                self.max_reg = self.next_reg;
+                            }
+                            for (i, &src) in arg_regs.iter().enumerate() {
+                                let dst = args_base + i as u8;
+                                if src != dst {
+                                    self.emit_abc(OP_MOVE, dst, src, 0);
+                                }
+                            }
+                            self.emit_abc(OP_FMT, ra, 0, args.len() as u8);
+                            self.next_reg = ra + 1;
+                            self.current_all_regs_numeric = false;
+                            return ra;
+                        }
                         (Builtin::Rd | Builtin::Rdl, 1) => {
                             let rb = self.compile_expr(&args[0]);
                             let ra = self.alloc_reg();
@@ -7457,13 +7515,14 @@ fn chunk_is_all_numeric(chunk: &Chunk) -> bool {
             | OP_WRAPOK | OP_WRAPERR | OP_STR | OP_CAT | OP_SPL | OP_REV | OP_SRT | OP_SRTDESC
             | OP_SLC | OP_TAKE | OP_DROP | OP_UNQ | OP_UNIQBY | OP_FRQ | OP_PARTITION
             | OP_LISTAPPEND | OP_JPAR | OP_JPAR_LIST | OP_JDMP | OP_CSVDMP | OP_ENV | OP_GET
-            | OP_GETH | OP_GETMANY | OP_POST | OP_POSTH | OP_RD | OP_RDL | OP_RDJL | OP_WR
-            | OP_WRL | OP_MAPNEW | OP_MGET | OP_MSET | OP_MKEYS | OP_MVALS | OP_MPAIRS | OP_HD
-            | OP_AT | OP_LST | OP_TL | OP_FMT2 | OP_RGXSUB | OP_ZIP | OP_ENUMERATE | OP_WINDOW
-            | OP_WINDOW_VIEW | OP_FFT | OP_IFFT | OP_RANGE | OP_CHUNKS | OP_CUMSUM | OP_CPROD
-            | OP_SETUNION | OP_SETINTER | OP_SETDIFF | OP_TRANSPOSE | OP_MATMUL | OP_INV
-            | OP_SOLVE | OP_DTFMT | OP_DTPARSE | OP_FLAT | OP_CALL_BUILTIN_TREE | OP_LOADFN
-            | OP_CALL_DYN | OP_MAKE_CLOSURE | OP_SRT_BY_KEY | OP_GRP_BY_KEY | OP_UNIQ_BY_KEY => {
+            | OP_GETH | OP_GETMANY | OP_POST | OP_POSTH | OP_RD | OP_RDL | OP_RDIN | OP_RDINL
+            | OP_DEFAULT_ON_ERR | OP_FMT | OP_RDJL | OP_WR | OP_WRL | OP_MAPNEW | OP_MGET
+            | OP_MSET | OP_MKEYS | OP_MVALS | OP_MPAIRS | OP_HD | OP_AT | OP_LST | OP_TL
+            | OP_FMT2 | OP_RGXSUB | OP_ZIP | OP_ENUMERATE | OP_WINDOW | OP_WINDOW_VIEW | OP_FFT
+            | OP_IFFT | OP_RANGE | OP_CHUNKS | OP_CUMSUM | OP_CPROD | OP_SETUNION | OP_SETINTER
+            | OP_SETDIFF | OP_TRANSPOSE | OP_MATMUL | OP_INV | OP_SOLVE | OP_DTFMT | OP_DTPARSE
+            | OP_FLAT | OP_CALL_BUILTIN_TREE | OP_LOADFN | OP_CALL_DYN | OP_MAKE_CLOSURE
+            | OP_SRT_BY_KEY | OP_GRP_BY_KEY | OP_UNIQ_BY_KEY => {
                 return false;
             }
             _ => {}
@@ -10186,6 +10245,38 @@ impl<'a> VM<'a> {
                     match write_u32_le_nanvals(v) {
                         Ok(bytes) => reg_set!(a, NanVal::number(bytes as f64)),
                         Err(e) => vm_err!(e),
+                    }
+                }
+                OP_RDIN => {
+                    let a = ((inst >> 16) & 0xFF) as usize + base;
+                    reg_set!(a, vm_rdin_nanval(&self.caps));
+                }
+                OP_RDINL => {
+                    let a = ((inst >> 16) & 0xFF) as usize + base;
+                    reg_set!(a, vm_rdinl_nanval(&self.caps));
+                }
+                OP_DEFAULT_ON_ERR => {
+                    let a = ((inst >> 16) & 0xFF) as usize + base;
+                    let b = ((inst >> 8) & 0xFF) as usize + base;
+                    let c = (inst & 0xFF) as usize + base;
+                    match vm_default_on_err_nanval(reg!(b), reg!(c)) {
+                        Ok(out) => reg_set!(a, out),
+                        Err(e) => vm_err!(e),
+                    }
+                }
+                OP_FMT => {
+                    let a = ((inst >> 16) & 0xFF) as usize + base;
+                    let argc = (inst & 0xFF) as usize;
+                    if argc == 0 {
+                        vm_err!(VmError::Type("fmt requires at least 1 argument"));
+                    }
+                    let mut vals = Vec::with_capacity(argc);
+                    for i in 0..argc {
+                        vals.push(reg!(a + 1 + i).to_value());
+                    }
+                    match crate::interpreter::fmt_run(&vals) {
+                        Ok(v) => reg_set!(a, NanVal::from_value(&v)),
+                        Err(e) => vm_err!(VmError::Runtime(e.message)),
                     }
                 }
                 OP_RD => {
@@ -21040,6 +21131,131 @@ pub(crate) extern "C" fn jit_prnt_u32_le(v: u64, span_bits: u64) -> u64 {
         Ok(bytes) => NanVal::number(bytes as f64).0,
         Err(e) => {
             jit_set_runtime_error_with_span(e, span_bits);
+            TAG_NIL
+        }
+    }
+}
+
+fn vm_rdin_nanval(caps: &crate::caps::Caps) -> NanVal {
+    if let Err(msg) = caps.check_io("stdin") {
+        return NanVal::heap_err(NanVal::heap_string(msg));
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        NanVal::heap_err(NanVal::heap_string(
+            "rdin: stdin not available on wasm".to_string(),
+        ))
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use std::io::Read;
+        let mut buf = String::new();
+        match std::io::stdin().read_to_string(&mut buf) {
+            Ok(_) => NanVal::heap_ok(NanVal::heap_string(buf)),
+            Err(e) => NanVal::heap_err(NanVal::heap_string(e.to_string())),
+        }
+    }
+}
+
+fn vm_rdinl_nanval(caps: &crate::caps::Caps) -> NanVal {
+    if let Err(msg) = caps.check_io("stdin") {
+        return NanVal::heap_err(NanVal::heap_string(msg));
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        NanVal::heap_err(NanVal::heap_string(
+            "rdinl: stdin not available on wasm".to_string(),
+        ))
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use std::io::BufRead;
+        let stdin = std::io::stdin();
+        let lines: std::result::Result<Vec<String>, std::io::Error> =
+            stdin.lock().lines().collect();
+        match lines {
+            Ok(ls) => {
+                let items: Vec<NanVal> = ls.into_iter().map(NanVal::heap_string).collect();
+                NanVal::heap_ok(NanVal::heap_list(items))
+            }
+            Err(e) => NanVal::heap_err(NanVal::heap_string(e.to_string())),
+        }
+    }
+}
+
+fn vm_default_on_err_nanval(res: NanVal, fallback: NanVal) -> std::result::Result<NanVal, VmError> {
+    if !res.is_heap() {
+        return Err(VmError::Type(
+            "default-on-err: first argument must be R T E (Ok or Err)",
+        ));
+    }
+    // SAFETY: `is_heap()` confirmed a live heap-tagged NanVal.
+    unsafe {
+        match res.as_heap_ref() {
+            HeapObj::OkVal(inner) => {
+                inner.clone_rc();
+                Ok(*inner)
+            }
+            HeapObj::ErrVal(_) => {
+                fallback.clone_rc();
+                Ok(fallback)
+            }
+            _ => Err(VmError::Type(
+                "default-on-err: first argument must be R T E (Ok or Err)",
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "cranelift")]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn jit_rdin() -> u64 {
+    vm_rdin_nanval(&crate::caps::active_caps()).0
+}
+
+#[cfg(feature = "cranelift")]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn jit_rdinl() -> u64 {
+    vm_rdinl_nanval(&crate::caps::active_caps()).0
+}
+
+#[cfg(feature = "cranelift")]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn jit_default_on_err(res: u64, fallback: u64, span_bits: u64) -> u64 {
+    match vm_default_on_err_nanval(NanVal(res), NanVal(fallback)) {
+        Ok(v) => v.0,
+        Err(e) => {
+            jit_set_runtime_error_with_span(e, span_bits);
+            TAG_NIL
+        }
+    }
+}
+
+#[cfg(feature = "cranelift")]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn jit_fmt(argc: u64, regs_ptr: u64, span_bits: u64) -> u64 {
+    let n = argc as usize;
+    if n == 0 || regs_ptr == 0 {
+        jit_set_runtime_error_with_span(
+            VmError::Type("fmt requires at least 1 argument"),
+            span_bits,
+        );
+        return TAG_NIL;
+    }
+    // SAFETY: Cranelift spills `n` contiguous `u64` NanVal arguments to an
+    // 8-byte-aligned stack slot and passes its pointer for the duration of
+    // this call. Use `read_unaligned` defensively in case a caller ever passes
+    // a less-aligned buffer.
+    let base_ptr = regs_ptr as *const u64;
+    let mut vals = Vec::with_capacity(n);
+    for i in 0..n {
+        let w = unsafe { std::ptr::read_unaligned(base_ptr.add(i)) };
+        vals.push(NanVal(w).to_value());
+    }
+    match crate::interpreter::fmt_run(&vals) {
+        Ok(v) => NanVal::from_value(&v).0,
+        Err(e) => {
+            jit_set_runtime_error_with_span(VmError::Runtime(e.message), span_bits);
             TAG_NIL
         }
     }

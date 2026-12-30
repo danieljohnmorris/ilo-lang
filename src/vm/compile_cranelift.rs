@@ -163,6 +163,10 @@ struct HelperFuncs {
     // Print, trim, uniq
     prt: FuncId,
     prnt_u32_le: FuncId,
+    rdin: FuncId,
+    rdinl: FuncId,
+    default_on_err: FuncId,
+    fmt: FuncId,
     /// AOT main-result printer: strips top-level `Value::Ok` wrapper on
     /// stdout and routes `Value::Err` to stderr with exit 1. See
     /// `jit_prt_main_result` in `src/vm/mod.rs`. Returns a u64 exit code
@@ -401,6 +405,10 @@ fn declare_all_helpers(module: &mut ObjectModule) -> HelperFuncs {
         // Print, trim, uniq
         prt: declare_helper(module, "jit_prt", 1, 1),
         prnt_u32_le: declare_helper(module, "jit_prnt_u32_le", 2, 1),
+        rdin: declare_helper(module, "jit_rdin", 0, 1),
+        rdinl: declare_helper(module, "jit_rdinl", 0, 1),
+        default_on_err: declare_helper(module, "jit_default_on_err", 3, 1),
+        fmt: declare_helper(module, "jit_fmt", 3, 1),
         prt_main: declare_helper(module, "jit_prt_main_result", 1, 1),
         prt_main_suppress: declare_helper(module, "jit_prt_main_result_suppress", 1, 1),
         trm: declare_helper(module, "jit_trm", 2, 1),
@@ -631,7 +639,7 @@ fn link_aot_objects(obj_paths: &[&str], output_path: &str, libilo_dir: &str) -> 
 /// Returns true iff any chunk in `program` executes an opcode that relies on
 /// `ACTIVE_PROGRAM`, `ACTIVE_AST_PROGRAM`, or `ACTIVE_FUNC_NAMES` TLS slots
 /// populated by `ilo_aot_publish_program`.
-fn program_needs_aot_blob(program: &CompiledProgram) -> bool {
+pub fn program_needs_aot_blob(program: &CompiledProgram) -> bool {
     for chunk in &program.chunks {
         let mut i = 0;
         while i < chunk.code.len() {
@@ -1500,15 +1508,15 @@ fn compile_function_body(
                 | OP_POST | OP_GETH | OP_POSTH | OP_GETMANY | OP_ENV | OP_JPTH | OP_JDMP
                 | OP_JPAR | OP_JPAR_LIST | OP_RDJL | OP_MAPNEW | OP_MGET | OP_MSET | OP_MDEL
                 | OP_MKEYS | OP_MVALS | OP_MPAIRS | OP_LISTNEW | OP_LISTAPPEND | OP_RECNEW
-                | OP_RECWITH | OP_RECNEW_EMPTY | OP_RECCOPY | OP_PRT | OP_PRNT_U32_LE | OP_RD
-                | OP_RDL | OP_WR | OP_WRL | OP_TRM | OP_UPR | OP_LWR | OP_CAP | OP_PADL
-                | OP_PADR | OP_PADLC | OP_PADRC | OP_CHR | OP_CHARS | OP_UNQ | OP_UNIQBY
-                | OP_PARTITION | OP_FRQ | OP_NUM | OP_SRT_BY_KEY | OP_GRP_BY_KEY
-                | OP_UNIQ_BY_KEY | OP_RGXSUB | OP_ZIP | OP_ENUMERATE | OP_RANGE | OP_WINDOW
-                | OP_WINDOW_VIEW | OP_CHUNKS | OP_CUMSUM | OP_CPROD | OP_SETUNION | OP_SETINTER
-                | OP_SETDIFF | OP_FFT | OP_IFFT | OP_TRANSPOSE | OP_MATMUL | OP_INV | OP_SOLVE
-                | OP_DTFMT | OP_DTPARSE | OP_FLAT | OP_CALL_BUILTIN_TREE | OP_LOADFN
-                | OP_CALL_DYN | OP_SEED => {
+                | OP_RECWITH | OP_RECNEW_EMPTY | OP_RECCOPY | OP_PRT | OP_PRNT_U32_LE | OP_RDIN
+                | OP_RDINL | OP_DEFAULT_ON_ERR | OP_FMT | OP_RD | OP_RDL | OP_WR | OP_WRL
+                | OP_TRM | OP_UPR | OP_LWR | OP_CAP | OP_PADL | OP_PADR | OP_PADLC | OP_PADRC
+                | OP_CHR | OP_CHARS | OP_UNQ | OP_UNIQBY | OP_PARTITION | OP_FRQ | OP_NUM
+                | OP_SRT_BY_KEY | OP_GRP_BY_KEY | OP_UNIQ_BY_KEY | OP_RGXSUB | OP_ZIP
+                | OP_ENUMERATE | OP_RANGE | OP_WINDOW | OP_WINDOW_VIEW | OP_CHUNKS | OP_CUMSUM
+                | OP_CPROD | OP_SETUNION | OP_SETINTER | OP_SETDIFF | OP_FFT | OP_IFFT
+                | OP_TRANSPOSE | OP_MATMUL | OP_INV | OP_SOLVE | OP_DTFMT | OP_DTPARSE
+                | OP_FLAT | OP_CALL_BUILTIN_TREE | OP_LOADFN | OP_CALL_DYN | OP_SEED => {
                     non_num_write[a] = true;
                     non_bool_write[a] = true;
                 }
@@ -2577,7 +2585,7 @@ fn compile_function_body(
                         builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
                             cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
                             (argc * 8) as u32,
-                            0,
+                            3, // 8-byte aligned (2^3) for u64 NanVal elements
                         ));
                     for i in 0..argc {
                         let src = builder.use_var(vars[a_idx + 1 + i]);
@@ -3495,7 +3503,7 @@ fn compile_function_body(
                         builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
                             cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
                             (argc * 8) as u32,
-                            0,
+                            3, // 8-byte aligned (2^3) for u64 NanVal elements
                         ));
                     for i in 0..argc {
                         let src = builder.use_var(vars[a_idx + 1 + i]);
@@ -4651,6 +4659,53 @@ fn compile_function_body(
                 let span_arg = builder.ins().iconst(I64, span_bits);
                 let fref = get_func_ref(&mut builder, module, helpers.prnt_u32_le);
                 let call_inst = builder.ins().call(fref, &[bv, span_arg]);
+                let result = builder.inst_results(call_inst)[0];
+                builder.def_var(vars[a_idx], result);
+            }
+            OP_RDIN => {
+                let fref = get_func_ref(&mut builder, module, helpers.rdin);
+                let call_inst = builder.ins().call(fref, &[]);
+                let result = builder.inst_results(call_inst)[0];
+                builder.def_var(vars[a_idx], result);
+            }
+            OP_RDINL => {
+                let fref = get_func_ref(&mut builder, module, helpers.rdinl);
+                let call_inst = builder.ins().call(fref, &[]);
+                let result = builder.inst_results(call_inst)[0];
+                builder.def_var(vars[a_idx], result);
+            }
+            OP_DEFAULT_ON_ERR => {
+                let bv = builder.use_var(vars[b_idx]);
+                let cv = builder.use_var(vars[c_idx]);
+                let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
+                let span_arg = builder.ins().iconst(I64, span_bits);
+                let fref = get_func_ref(&mut builder, module, helpers.default_on_err);
+                let call_inst = builder.ins().call(fref, &[bv, cv, span_arg]);
+                let result = builder.inst_results(call_inst)[0];
+                builder.def_var(vars[a_idx], result);
+            }
+            OP_FMT => {
+                let argc = c_idx;
+                let argc_val = builder.ins().iconst(I64, argc as i64);
+                let regs_ptr = if argc == 0 {
+                    builder.ins().iconst(I64, 0)
+                } else {
+                    let slot =
+                        builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                            cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                            (argc * 8) as u32,
+                            3, // 8-byte aligned (2^3) for u64 NanVal elements
+                        ));
+                    for i in 0..argc {
+                        let src = builder.use_var(vars[a_idx + 1 + i]);
+                        builder.ins().stack_store(src, slot, (i * 8) as i32);
+                    }
+                    builder.ins().stack_addr(I64, slot, 0)
+                };
+                let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
+                let span_arg = builder.ins().iconst(I64, span_bits);
+                let fref = get_func_ref(&mut builder, module, helpers.fmt);
+                let call_inst = builder.ins().call(fref, &[argc_val, regs_ptr, span_arg]);
                 let result = builder.inst_results(call_inst)[0];
                 builder.def_var(vars[a_idx], result);
             }

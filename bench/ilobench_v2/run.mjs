@@ -73,7 +73,14 @@ function parseJsonReply(text) {
   }
 }
 
-async function callModel(modelKey, messages, { maxTokens = 3000, seed = 42, timeoutMs = 150000 } = {}) {
+function parsePositiveIntEnv(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+async function callModel(modelKey, messages, { maxTokens = parsePositiveIntEnv("MAX_TOKENS", 3000), seed = 42, timeoutMs = 150000 } = {}) {
   const m = MODELS[modelKey];
   if (!m) throw new Error(`unknown model ${modelKey}`);
   const t0 = performance.now();
