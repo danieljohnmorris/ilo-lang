@@ -405,8 +405,8 @@ fn declare_all_helpers(module: &mut ObjectModule) -> HelperFuncs {
         // Print, trim, uniq
         prt: declare_helper(module, "jit_prt", 1, 1),
         prnt_u32_le: declare_helper(module, "jit_prnt_u32_le", 2, 1),
-        rdin: declare_helper(module, "jit_rdin", 0, 1),
-        rdinl: declare_helper(module, "jit_rdinl", 0, 1),
+        rdin: declare_helper(module, "jit_rdin", 1, 1),
+        rdinl: declare_helper(module, "jit_rdinl", 1, 1),
         default_on_err: declare_helper(module, "jit_default_on_err", 3, 1),
         fmt: declare_helper(module, "jit_fmt", 3, 1),
         prt_main: declare_helper(module, "jit_prt_main_result", 1, 1),
@@ -4663,14 +4663,18 @@ fn compile_function_body(
                 builder.def_var(vars[a_idx], result);
             }
             OP_RDIN => {
+                let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
+                let span_arg = builder.ins().iconst(I64, span_bits);
                 let fref = get_func_ref(&mut builder, module, helpers.rdin);
-                let call_inst = builder.ins().call(fref, &[]);
+                let call_inst = builder.ins().call(fref, &[span_arg]);
                 let result = builder.inst_results(call_inst)[0];
                 builder.def_var(vars[a_idx], result);
             }
             OP_RDINL => {
+                let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
+                let span_arg = builder.ins().iconst(I64, span_bits);
                 let fref = get_func_ref(&mut builder, module, helpers.rdinl);
-                let call_inst = builder.ins().call(fref, &[]);
+                let call_inst = builder.ins().call(fref, &[span_arg]);
                 let result = builder.inst_results(call_inst)[0];
                 builder.def_var(vars[a_idx], result);
             }

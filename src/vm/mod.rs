@@ -5690,11 +5690,19 @@ impl RegCompiler {
                             let arg_regs: Vec<u8> =
                                 args.iter().map(|a| self.compile_expr(a)).collect();
                             let ra = self.alloc_reg();
-                            assert!(
-                                (self.next_reg as usize) + args.len() <= 255,
-                                "register overflow: fmt call requires too many slots"
-                            );
                             let args_base = self.next_reg;
+                            if (self.next_reg as usize) + args.len() > 255 {
+                                self.first_error.get_or_insert_with(|| {
+                                    CompileError::CallRegisterOverflow {
+                                        fn_name: self.current_fn_name.clone(),
+                                        callee: function.clone(),
+                                        span: self.current_span,
+                                    }
+                                });
+                                self.next_reg = 255;
+                                self.max_reg = 255;
+                                return ra;
+                            }
                             self.next_reg += args.len() as u8;
                             if self.next_reg > self.max_reg {
                                 self.max_reg = self.next_reg;
@@ -10249,10 +10257,16 @@ impl<'a> VM<'a> {
                 }
                 OP_RDIN => {
                     let a = ((inst >> 16) & 0xFF) as usize + base;
+                    if let Err(msg) = flush_u32_le_stdout() {
+                        vm_err!(VmError::Runtime(msg));
+                    }
                     reg_set!(a, vm_rdin_nanval(&self.caps));
                 }
                 OP_RDINL => {
                     let a = ((inst >> 16) & 0xFF) as usize + base;
+                    if let Err(msg) = flush_u32_le_stdout() {
+                        vm_err!(VmError::Runtime(msg));
+                    }
                     reg_set!(a, vm_rdinl_nanval(&self.caps));
                 }
                 OP_DEFAULT_ON_ERR => {
@@ -21209,13 +21223,21 @@ fn vm_default_on_err_nanval(res: NanVal, fallback: NanVal) -> std::result::Resul
 
 #[cfg(feature = "cranelift")]
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn jit_rdin() -> u64 {
+pub(crate) extern "C" fn jit_rdin(span_bits: u64) -> u64 {
+    if let Err(msg) = flush_u32_le_stdout() {
+        jit_set_runtime_error_with_span(VmError::Runtime(msg), span_bits);
+        return TAG_NIL;
+    }
     vm_rdin_nanval(&crate::caps::active_caps()).0
 }
 
 #[cfg(feature = "cranelift")]
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn jit_rdinl() -> u64 {
+pub(crate) extern "C" fn jit_rdinl(span_bits: u64) -> u64 {
+    if let Err(msg) = flush_u32_le_stdout() {
+        jit_set_runtime_error_with_span(VmError::Runtime(msg), span_bits);
+        return TAG_NIL;
+    }
     vm_rdinl_nanval(&crate::caps::active_caps()).0
 }
 

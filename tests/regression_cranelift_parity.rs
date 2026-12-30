@@ -501,4 +501,34 @@ fn native_cli_rdin_and_rdinl_cross_engine_and_sandbox() {
 
     let _ = std::fs::remove_file(&src_path2);
     let _ = std::fs::remove_file(&bin_path2);
+
+    // 5. Large variadic fmt call must return a structured CompileError instead of panicking
+    let mut big_fmt = String::from("main>t;fmt \"");
+    for _ in 0..160 {
+        big_fmt.push_str("{} ");
+    }
+    big_fmt.push('"');
+    for i in 0..160 {
+        big_fmt.push_str(&format!(" {i}"));
+    }
+    big_fmt.push('\n');
+    let big_tokens = ilo::lexer::lex(&big_fmt)
+        .expect("lex big fmt")
+        .into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                ilo::ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (big_prog, big_errs) = ilo::parser::parse(big_tokens);
+    assert!(big_errs.is_empty(), "parse errors on big fmt: {big_errs:?}");
+    assert!(
+        ilo::vm::compile(&big_prog).is_err(),
+        "large variadic fmt exceeding register window must return structured CompileError"
+    );
 }

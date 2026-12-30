@@ -56,8 +56,8 @@ Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/compa
     - `spark3_qwen4` (`MAX_TOKENS=8192`): **6/6 verified, 4/6 first-pass** (`0.33` repairs, `T5=740`, `o200k=442`)
     - `spark1_nemochonk` (`MAX_TOKENS=8192`): **5/6 first-pass** (`0.00` repairs, `T5=383`, `T6=1,150`, `o200k=355`)
   - **Native speed across all 6 domains (`n=9` median, exact stdout verified, post native `OP_RDIN`/`OP_RDINL`/`OP_DEFAULT_ON_ERR`/`OP_FMT`)**:
-    - **`ilo build --rs`**: **6/6 domains at `1.90 ms` median** — outright beats hand-generated **Zig (`2.00 ms`)**, **Rust (`2.15 ms`)**, and **Go (`2.76 ms`)**.
-    - **`ilo build` (Cranelift AOT, zero `rustc`)**: **6/6 domains at `1.93 ms` median** (`1.65–2.31 ms`, **`652–730 KB`** binaries on non-HOF CLI programs — down from `13.9 MB` / `5.55 ms`), outright beating **Zig (`2.00 ms`)**, **Rust (`2.15 ms`)**, **Go (`2.76 ms`)**, and **Python (`17.71 ms`, `9.2×` slower)** with **zero `rustc` toolchain**.
+    - **`ilo build --rs`**: **6/6 domains at `1.90 ms` suite median** — beats hand-generated **Zig (`2.00 ms`)**, **Rust (`2.15 ms`)**, and **Go (`2.76 ms`)** on suite median.
+    - **`ilo build` (Cranelift AOT, zero `rustc`)**: **6/6 domains at `1.93 ms` suite median** (`1.65–2.31 ms`, **`652–730 KB` / `708 KB` median** on non-HOF CLI programs — down from `13.9 MB` / `5.55 ms`), beating **Zig (`2.00 ms`)**, **Rust (`2.15 ms`)**, **Go (`2.76 ms`)**, and **Python (`17.71 ms`, `9.2×` slower)** on the 6-domain suite median with **zero `rustc` toolchain**.
 
 ## Ecosystem / Playground (Deferred — On Hold Until Requested)
 

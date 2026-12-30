@@ -75,7 +75,7 @@ Tested across 3 representative domains (`finance_invoice`, `stats_summary`, `wir
 
 ## 3. Native Backend Speed Across All 6 Real-World Domains (`ilo build` Cranelift AOT & `ilo build --rs`)
 
-After widening `ilo build --rs` (PRs `#854`–`#855`), fixing Cranelift AOT `HeapObj::List` ABI layout + `f64_vars` shadow sync + `-Wl,-dead_strip` / lazy macOS framework linking (PR `#857`), and replacing `OP_CALL_BUILTIN_TREE` with native VM/Cranelift opcodes for `rdin`, `rdinl`, `default-on-err`, and `fmt` (`OP_RDIN`/`OP_RDINL`/`OP_DEFAULT_ON_ERR`/`OP_FMT`), **both `ilo build --rs` AND standalone zero-`rustc` Cranelift AOT (`ilo build`) compile, pass, and beat hand-generated Rust, Zig, and Go across all 6/6 real-world `iloBench v2` domains** (`n=9` median per binary, exact stdout verified on every run):
+After widening `ilo build --rs` (PRs `#854`–`#855`), fixing Cranelift AOT `HeapObj::List` ABI layout + `f64_vars` shadow sync + `-Wl,-dead_strip` / lazy macOS framework linking (PR `#857`), and replacing `OP_CALL_BUILTIN_TREE` with native VM/Cranelift opcodes for `rdin`, `rdinl`, `default-on-err`, and `fmt` (`OP_RDIN`/`OP_RDINL`/`OP_DEFAULT_ON_ERR`/`OP_FMT`), **both `ilo build --rs` AND standalone zero-`rustc` Cranelift AOT (`ilo build`) compile and pass all 6/6 real-world `iloBench v2` domains and beat hand-generated Rust, Zig, and Go on the 6-domain suite median** (`n=9` median per binary, exact stdout verified on every run):
 
 | Domain | `ilo build --rs` | `ilo build` Cranelift AOT (zero `rustc`) | AOT Binary Size | Hand-Generated Rust | Hand-Generated Zig | Hand-Generated Go | Python 3 |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -85,10 +85,10 @@ After widening `ilo build --rs` (PRs `#854`–`#855`), fixing Cranelift AOT `Hea
 | `voxel_car_mini` | **1.67 ms** | 2.31 ms | 5.9 MB *(HOF)* | 2.27 ms | 2.03 ms | 3.21 ms | 17.73 ms |
 | `html_dashboard` | **1.86 ms** | **1.90 ms** | **730 KB** | 2.16 ms | 1.87 ms | 2.99 ms | 18.74 ms |
 | `wire_policy_gate` | **1.70 ms** | **1.90 ms** | **652 KB** | 1.97 ms | 3.01 ms | 2.29 ms | 17.23 ms |
-| **Median (6 domains)** | **1.90 ms** | **1.93 ms** | **728 KB** *(non-HOF)* | **2.15 ms** | **2.00 ms** | **2.76 ms** | **17.71 ms** |
+| **Median (6 domains)** | **1.90 ms** | **1.93 ms** | **708 KB** *(non-HOF)* | **2.15 ms** | **2.00 ms** | **2.76 ms** | **17.71 ms** |
 
-- **Zero-`rustc` Cranelift AOT (`1.93 ms` median, 6/6 domains)** dropped from `5.55 ms` (5/6, `13.9 MB`) → `3.18 ms` (PR `#857`, `6.1 MB`) → **`1.93 ms` (6/6, `652–730 KB` on non-HOF CLI programs)** — outright beating **Rust (`2.15 ms`)**, **Zig (`2.00 ms`)**, **Go (`2.76 ms`)**, and **Python (`17.71 ms`, `9.2×` slower)** with **zero `rustc` toolchain**.
-- **`ilo build --rs` (`1.90 ms` median, 6/6 domains)** matches Cranelift AOT and beats Rust, Zig, and Go across the suite.
+- **Zero-`rustc` Cranelift AOT (`1.93 ms` median, 6/6 domains)** dropped from `5.55 ms` (5/6, `13.9 MB`) → `3.18 ms` (PR `#857`, `6.1 MB`) → **`1.93 ms` (6/6, `652–730 KB` / `708 KB` median on non-HOF CLI programs)** — beating **Zig (`2.00 ms`)**, **Rust (`2.15 ms`)**, **Go (`2.76 ms`)**, and **Python (`17.71 ms`, `9.2×` slower)** on the 6-domain suite median with **zero `rustc` toolchain**.
+- **`ilo build --rs` (`1.90 ms` median, 6/6 domains)** matches Cranelift AOT and beats Zig, Rust, and Go on the 6-domain suite median.
 
 ---
 
