@@ -932,6 +932,24 @@ fn inline_chunk(
         }
     };
 
+    let def_i64_reg =
+        |r: usize, val: cranelift_codegen::ir::Value, builder: &mut FunctionBuilder<'_>| {
+            builder.def_var(reg_var(r), val);
+            if r < n_params && r < f64_arg_vars.len() {
+                let fv = builder.ins().bitcast(F64, mf, val);
+                builder.def_var(f64_arg_vars[r], fv);
+            }
+        };
+
+    let def_f64_reg =
+        |r: usize, rf: cranelift_codegen::ir::Value, builder: &mut FunctionBuilder<'_>| {
+            let ri = builder.ins().bitcast(I64, mf, rf);
+            builder.def_var(reg_var(r), ri);
+            if r < n_params && r < f64_arg_vars.len() {
+                builder.def_var(f64_arg_vars[r], rf);
+            }
+        };
+
     // Retrieve the f64 Value for callee register `r`.
     let f64_val_for =
         |r: usize, builder: &mut FunctionBuilder<'_>| -> cranelift_codegen::ir::Value {
@@ -993,7 +1011,7 @@ fn inline_chunk(
                 let bx = (inst & 0xFFFF) as usize;
                 let bits = callee_consts[bx].0;
                 let kval = builder.ins().iconst(I64, bits as i64);
-                builder.def_var(reg_var(a_raw), kval);
+                def_i64_reg(a_raw, kval, builder);
             }
             op if op == OP_CMPK_GE_N
                 || op == OP_CMPK_GT_N
@@ -1050,8 +1068,7 @@ fn inline_chunk(
                 let bv = f64_val_for(b, builder);
                 let cv = f64_val_for(c, builder);
                 let rf = builder.ins().fadd(bv, cv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_SUB_NN => {
                 let b = ((inst >> 8) & 0xFF) as usize;
@@ -1059,8 +1076,7 @@ fn inline_chunk(
                 let bv = f64_val_for(b, builder);
                 let cv = f64_val_for(c, builder);
                 let rf = builder.ins().fsub(bv, cv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_MUL_NN => {
                 let b = ((inst >> 8) & 0xFF) as usize;
@@ -1068,8 +1084,7 @@ fn inline_chunk(
                 let bv = f64_val_for(b, builder);
                 let cv = f64_val_for(c, builder);
                 let rf = builder.ins().fmul(bv, cv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_DIV_NN => {
                 let b = ((inst >> 8) & 0xFF) as usize;
@@ -1077,8 +1092,7 @@ fn inline_chunk(
                 let bv = f64_val_for(b, builder);
                 let cv = f64_val_for(c, builder);
                 let rf = builder.ins().fdiv(bv, cv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_ADDK_N => {
                 let b = ((inst >> 8) & 0xFF) as usize;
@@ -1088,8 +1102,7 @@ fn inline_chunk(
                     .ins()
                     .f64const(callee_consts.get(ki).map(|c| c.as_number()).unwrap_or(0.0));
                 let rf = builder.ins().fadd(bv, kv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_SUBK_N => {
                 let b = ((inst >> 8) & 0xFF) as usize;
@@ -1099,8 +1112,7 @@ fn inline_chunk(
                     .ins()
                     .f64const(callee_consts.get(ki).map(|c| c.as_number()).unwrap_or(0.0));
                 let rf = builder.ins().fsub(bv, kv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_MULK_N => {
                 let b = ((inst >> 8) & 0xFF) as usize;
@@ -1110,8 +1122,7 @@ fn inline_chunk(
                     .ins()
                     .f64const(callee_consts.get(ki).map(|c| c.as_number()).unwrap_or(0.0));
                 let rf = builder.ins().fmul(bv, kv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_DIVK_N => {
                 let b = ((inst >> 8) & 0xFF) as usize;
@@ -1121,49 +1132,43 @@ fn inline_chunk(
                     .ins()
                     .f64const(callee_consts.get(ki).map(|c| c.as_number()).unwrap_or(0.0));
                 let rf = builder.ins().fdiv(bv, kv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_MOVE | OP_MOVE_OWN => {
                 let b = ((inst >> 8) & 0xFF) as usize;
                 let bv = builder.use_var(reg_var(b));
-                builder.def_var(reg_var(a_raw), bv);
+                def_i64_reg(a_raw, bv, builder);
             }
             crate::vm::OP_STMT => {}
             OP_NEG => {
                 let b = ((inst >> 8) & 0xFF) as usize;
                 let bv = f64_val_for(b, builder);
                 let rf = builder.ins().fneg(bv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_FLR => {
                 let b = ((inst >> 8) & 0xFF) as usize;
                 let bv = f64_val_for(b, builder);
                 let rf = builder.ins().floor(bv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_CEL => {
                 let b = ((inst >> 8) & 0xFF) as usize;
                 let bv = f64_val_for(b, builder);
                 let rf = builder.ins().ceil(bv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_ABS => {
                 let b = ((inst >> 8) & 0xFF) as usize;
                 let bv = f64_val_for(b, builder);
                 let rf = builder.ins().fabs(bv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_SQRT => {
                 let b = ((inst >> 8) & 0xFF) as usize;
                 let bv = f64_val_for(b, builder);
                 let rf = builder.ins().sqrt(bv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_MIN => {
                 let b = ((inst >> 8) & 0xFF) as usize;
@@ -1171,8 +1176,7 @@ fn inline_chunk(
                 let bv = f64_val_for(b, builder);
                 let cv = f64_val_for(c, builder);
                 let rf = emit_inline_fmin(builder, bv, cv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_MAX => {
                 let b = ((inst >> 8) & 0xFF) as usize;
@@ -1180,8 +1184,7 @@ fn inline_chunk(
                 let bv = f64_val_for(b, builder);
                 let cv = f64_val_for(c, builder);
                 let rf = emit_inline_fmax(builder, bv, cv);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             OP_CLAMP => {
                 let b = ((inst >> 8) & 0xFF) as usize;
@@ -1194,8 +1197,7 @@ fn inline_chunk(
                 let hiv = f64_val_for(d, builder);
                 let t = emit_inline_fmin(builder, xv, hiv);
                 let rf = emit_inline_fmax(builder, t, lov);
-                let ri = builder.ins().bitcast(I64, mf, rf);
-                builder.def_var(reg_var(a_raw), ri);
+                def_f64_reg(a_raw, rf, builder);
             }
             _ => return false,
         }
@@ -2271,7 +2273,11 @@ fn compile_function_body(
                     let ai = builder.ins().fcvt_to_sint(I64, bf);
                     let bi = builder.ins().fcvt_to_sint(I64, cf);
                     let ri = builder.ins().srem(ai, bi);
-                    let rf = builder.ins().fcvt_from_sint(F64, ri);
+                    let rf_raw = builder.ins().fcvt_from_sint(F64, ri);
+                    // IEEE 754 `a % b` preserves the dividend's sign bit on zero
+                    // remainders (e.g. `mod -4 2 == -0.0`); `fcopysign` keeps
+                    // non-zero signs intact and restores `-0.0` in 1 instruction.
+                    let rf = builder.ins().fcopysign(rf_raw, bf);
                     let rbits = builder.ins().bitcast(I64, mf, rf);
                     builder.ins().jump(merge_blk, &[rbits]);
 

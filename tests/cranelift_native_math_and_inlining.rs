@@ -4,26 +4,62 @@
 
 #![cfg(feature = "cranelift")]
 
-use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+
+use ilo::ast::Span;
+use ilo::vm::NanVal;
+use ilo::vm::jit_cranelift::{self, JIT_FALLBACK_TAG};
 
 fn ilo() -> Command {
     Command::new(env!("CARGO_BIN_EXE_ilo"))
 }
 
-static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-fn tmp_paths(tag: &str) -> (PathBuf, PathBuf) {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let src = std::env::temp_dir().join(format!("ilo-cl-math-{tag}-{pid}-{n}.@"));
-    let bin = std::env::temp_dir().join(format!("ilo-cl-math-{tag}-{pid}-{n}.bin"));
-    (src, bin)
+/// Compile and execute `entry` directly through `jit_cranelift::compile_and_call`
+/// so tests fail hard if native JIT compilation ever returns `NotEligible` or panics.
+fn assert_direct_jit_compiles_and_matches(tag: &str, src: &str, entry: &str, expected: &str) {
+    let tokens: Vec<_> = ilo::lexer::lex(src)
+        .unwrap_or_else(|e| panic!("{tag}: lex failed: {e:?}"))
+        .into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (program, errs) = ilo::parser::parse(tokens);
+    assert!(errs.is_empty(), "{tag}: parse failed: {errs:?}");
+    let compiled =
+        ilo::vm::compile(&program).unwrap_or_else(|e| panic!("{tag}: vm compile failed: {e:?}"));
+    let idx = compiled
+        .func_names
+        .iter()
+        .position(|n| n == entry)
+        .unwrap_or_else(|| panic!("{tag}: entry {entry:?} not found"));
+    let bits = jit_cranelift::compile_and_call(
+        &compiled.chunks[idx],
+        &compiled.nan_constants[idx],
+        &[],
+        &compiled,
+    )
+    .unwrap_or_else(|e| panic!("{tag}: direct Cranelift JIT compile_and_call failed: {e:?}"));
+    let val = NanVal(bits).to_value();
+    assert_eq!(
+        val.to_string(),
+        expected,
+        "{tag}/direct-jit result mismatch"
+    );
 }
 
 fn assert_all_engines_eq(tag: &str, src: &str, expected: &str) {
-    let (src_path, bin_path) = tmp_paths(tag);
+    assert_direct_jit_compiles_and_matches(tag, src, "main", expected);
+
+    let dir = tempfile::TempDir::new().expect("create private temp dir");
+    let src_path = dir.path().join(format!("{tag}.@"));
+    let bin_path = dir.path().join(format!("{tag}.bin"));
     std::fs::write(&src_path, src).expect("write source");
 
     for engine in ["--vm", "--jit"] {
@@ -33,10 +69,14 @@ fn assert_all_engines_eq(tag: &str, src: &str, expected: &str) {
             .output()
             .expect("run in-process");
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains(JIT_FALLBACK_TAG),
+            "{tag}/{engine} fell back from JIT: stderr={stderr}"
+        );
         assert!(
             out.status.success(),
-            "{tag}/{engine} failed: stderr={}",
-            String::from_utf8_lossy(&out.stderr)
+            "{tag}/{engine} failed: stderr={stderr}"
         );
         assert_eq!(stdout, expected, "{tag}/{engine} mismatch");
     }
@@ -61,13 +101,11 @@ fn assert_all_engines_eq(tag: &str, src: &str, expected: &str) {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(aot_stdout, expected, "{tag}/aot mismatch");
-
-    let _ = std::fs::remove_file(&src_path);
-    let _ = std::fs::remove_file(&bin_path);
 }
 
 fn assert_vm_jit_fail_with(tag: &str, src: &str, needle: &str) {
-    let (src_path, _) = tmp_paths(tag);
+    let dir = tempfile::TempDir::new().expect("create private temp dir");
+    let src_path = dir.path().join(format!("{tag}.@"));
     std::fs::write(&src_path, src).expect("write source");
 
     for engine in ["--vm", "--jit"] {
@@ -76,11 +114,12 @@ fn assert_vm_jit_fail_with(tag: &str, src: &str, needle: &str) {
             .arg(engine)
             .output()
             .expect("run in-process");
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains(JIT_FALLBACK_TAG),
+            "{tag}/{engine} fell back from JIT: stderr={stderr}"
         );
+        let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr);
         assert!(
             !out.status.success(),
             "{tag}/{engine} unexpectedly succeeded: {combined}"
@@ -90,8 +129,6 @@ fn assert_vm_jit_fail_with(tag: &str, src: &str, needle: &str) {
             "{tag}/{engine} expected {needle:?} in {combined:?}"
         );
     }
-
-    let _ = std::fs::remove_file(&src_path);
 }
 
 #[test]
@@ -122,7 +159,20 @@ main>n
 }
 
 #[test]
-fn inline_mod_fast_and_slow_paths_parity() {
+fn inlined_helper_parameter_reassignment_updates_f64_shadow() {
+    let src = r#"
+bump-sq x:n>n
+  x = + x 1
+  * x x
+main>n
+  + (bump-sq 2) (bump-sq 4)
+"#;
+    // bump-sq(2) = 3*3 = 9; bump-sq(4) = 5*5 = 25 => 34
+    assert_all_engines_eq("inline_param_reassign", src, "34");
+}
+
+#[test]
+fn inline_mod_fast_slow_and_negative_zero_sign_parity() {
     let src = r#"
 main>n
   a = mod 17 5
@@ -132,10 +182,13 @@ main>n
   fv = mod 5.5 2
   big = 9007199254740992
   gv = mod big 3
-  + (+ (+ a b) (+ c d)) (+ fv gv)
+  negz = atan2 (mod -4 2) -1
+  posz = atan2 (mod 4 2) -1
+  sign-ok = ? (& (< negz 0) (> posz 0)) 1 0
+  + (+ (+ (+ a b) (+ c d)) (+ fv gv)) sign-ok
 "#;
-    // a=2, b=-2, c=2, d=-2 => 0; fv=1.5; 2^53 % 3 = 2 => 3.5
-    assert_all_engines_eq("mod_paths", src, "3.5");
+    // a=2, b=-2, c=2, d=-2 => 0; fv=1.5; 2^53 % 3 = 2; sign-ok = 1 => 4.5
+    assert_all_engines_eq("mod_paths", src, "4.5");
 }
 
 #[test]
