@@ -163,12 +163,13 @@ fn parse_run(raw: &str) -> (String, Vec<String>) {
 /// Look at backend stderr and decide whether the failure is a
 /// "backend doesn't support this surface yet" soft skip vs a hard fail.
 ///
-/// Gates on `unsupported_feature` / unsupported-construct diagnostics so a
-/// real backend regression doesn't get silently reclassified as "unsupported".
+/// Matches the exact `Display` format of `BackendError::UnsupportedFeature`
+/// (`backend '<name>' does not support feature '<feat>'`) so a real backend
+/// regression (`CodegenFailed` / `Io`) doesn't get silently reclassified.
 fn is_unsupported(stderr: &str, _stdout: &str) -> bool {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        regex::Regex::new(r"\b(?:unsupported_feature|ILO-B(?:102|402))\b")
+        regex::Regex::new(r"backend '[^']+' does not support feature '[^']+'")
             .expect("valid backend-error regex")
     });
     stderr.lines().any(|l| re.is_match(l))
@@ -358,4 +359,28 @@ fn cross_backend_conformance() {
         }
         panic!("{msg}");
     }
+}
+
+#[test]
+fn is_unsupported_matches_backend_unsupported_feature_display() {
+    let err = ilo::backend::BackendError::UnsupportedFeature {
+        feature: "mcp_tool".into(),
+        backend: "python",
+    };
+    assert!(is_unsupported(&err.to_string(), ""));
+    assert!(is_unsupported(&format!("error: {err}\n"), ""));
+}
+
+#[test]
+fn is_unsupported_rejects_codegen_and_unrelated_errors() {
+    let err = ilo::backend::BackendError::CodegenFailed {
+        code: "ILO-B001",
+        message: "internal codegen bug".into(),
+        span: None,
+    };
+    assert!(!is_unsupported(&err.to_string(), ""));
+    assert!(!is_unsupported(
+        "some unrelated stderr",
+        "backend 'python' does not support feature 'x'"
+    ));
 }
