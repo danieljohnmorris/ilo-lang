@@ -1297,75 +1297,162 @@ fn stmts_reassign_var(stmts: &[Spanned<Stmt>], name: &str) -> bool {
     false
 }
 
-fn stmts_constrains_map(stmts: &[Spanned<Stmt>], name: &str) -> bool {
-    stmts.iter().any(|s| stmt_constrains_map(&s.node, name))
-}
-
-fn stmt_constrains_map(stmt: &Stmt, name: &str) -> bool {
-    match stmt {
-        Stmt::Let { value, .. }
-        | Stmt::Return(value)
-        | Stmt::Expr(value)
-        | Stmt::Destructure { value, .. } => expr_constrains_map(value, name),
-        Stmt::Guard {
-            condition,
-            body,
-            else_body,
-            ..
-        } => {
-            expr_constrains_map(condition, name)
-                || stmts_constrains_map(body, name)
-                || else_body
-                    .as_ref()
-                    .is_some_and(|eb| stmts_constrains_map(eb, name))
+fn collect_map_var_hints<'a>(
+    stmts: &'a [Spanned<Stmt>],
+    names: &mut HashSet<String>,
+    msets: &mut Vec<(&'a Expr, &'a Expr)>,
+    mgets: &mut Vec<(&'a Expr, Option<&'a Expr>)>,
+    fn_calls: &mut Vec<(&'a str, usize)>,
+    returned: &mut bool,
+    is_tail: bool,
+) {
+    let last_idx = stmts.len().saturating_sub(1);
+    for (idx, s) in stmts.iter().enumerate() {
+        let stmt_tail = is_tail && idx == last_idx;
+        match &s.node {
+            Stmt::Let { name: lhs, value } => {
+                if let Expr::Ref(r) = value
+                    && names.contains(r)
+                {
+                    names.insert(lhs.clone());
+                }
+                collect_map_expr_hints(value, names, msets, mgets, fn_calls);
+                if stmt_tail && names.contains(lhs) {
+                    *returned = true;
+                }
+            }
+            Stmt::Return(e) => {
+                if let Expr::Ref(r) = e
+                    && names.contains(r)
+                {
+                    *returned = true;
+                }
+                collect_map_expr_hints(e, names, msets, mgets, fn_calls);
+            }
+            Stmt::Expr(e) => {
+                if stmt_tail
+                    && let Expr::Ref(r) = e
+                    && names.contains(r)
+                {
+                    *returned = true;
+                }
+                collect_map_expr_hints(e, names, msets, mgets, fn_calls);
+            }
+            Stmt::Destructure { value, .. } => {
+                collect_map_expr_hints(value, names, msets, mgets, fn_calls);
+            }
+            Stmt::Guard {
+                condition,
+                body,
+                else_body,
+                braceless,
+                ..
+            } => {
+                collect_map_expr_hints(condition, names, msets, mgets, fn_calls);
+                let inner_tail = *braceless || stmt_tail;
+                collect_map_var_hints(body, names, msets, mgets, fn_calls, returned, inner_tail);
+                if let Some(eb) = else_body {
+                    collect_map_var_hints(eb, names, msets, mgets, fn_calls, returned, stmt_tail);
+                }
+            }
+            Stmt::ForRange {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                collect_map_expr_hints(start, names, msets, mgets, fn_calls);
+                collect_map_expr_hints(end, names, msets, mgets, fn_calls);
+                if let Some(st) = step {
+                    collect_map_expr_hints(st, names, msets, mgets, fn_calls);
+                }
+                collect_map_var_hints(body, names, msets, mgets, fn_calls, returned, stmt_tail);
+            }
+            Stmt::ForEach {
+                collection, body, ..
+            } => {
+                collect_map_expr_hints(collection, names, msets, mgets, fn_calls);
+                collect_map_var_hints(body, names, msets, mgets, fn_calls, returned, stmt_tail);
+            }
+            Stmt::While { condition, body } => {
+                collect_map_expr_hints(condition, names, msets, mgets, fn_calls);
+                collect_map_var_hints(body, names, msets, mgets, fn_calls, returned, stmt_tail);
+            }
+            Stmt::Match { subject, arms } => {
+                if let Some(sub) = subject {
+                    collect_map_expr_hints(sub, names, msets, mgets, fn_calls);
+                }
+                for a in arms {
+                    collect_map_var_hints(
+                        &a.body, names, msets, mgets, fn_calls, returned, stmt_tail,
+                    );
+                }
+            }
+            Stmt::Break(opt) => {
+                if let Some(e) = opt {
+                    collect_map_expr_hints(e, names, msets, mgets, fn_calls);
+                }
+            }
+            Stmt::Defer { expr, .. } => {
+                collect_map_expr_hints(expr, names, msets, mgets, fn_calls);
+            }
+            Stmt::Continue => {}
         }
-        Stmt::ForRange {
-            start,
-            end,
-            step,
-            body,
-            ..
-        } => {
-            expr_constrains_map(start, name)
-                || expr_constrains_map(end, name)
-                || step.as_ref().is_some_and(|e| expr_constrains_map(e, name))
-                || stmts_constrains_map(body, name)
-        }
-        Stmt::ForEach {
-            collection, body, ..
-        } => expr_constrains_map(collection, name) || stmts_constrains_map(body, name),
-        Stmt::While { condition, body } => {
-            expr_constrains_map(condition, name) || stmts_constrains_map(body, name)
-        }
-        Stmt::Match { subject, arms } => {
-            subject
-                .as_ref()
-                .is_some_and(|e| expr_constrains_map(e, name))
-                || arms.iter().any(|a| stmts_constrains_map(&a.body, name))
-        }
-        Stmt::Break(opt) => opt.as_ref().is_some_and(|e| expr_constrains_map(e, name)),
-        Stmt::Defer { expr, .. } => expr_constrains_map(expr, name),
-        Stmt::Continue => false,
     }
 }
 
-fn expr_constrains_map(expr: &Expr, name: &str) -> bool {
+fn collect_map_expr_hints<'a>(
+    expr: &'a Expr,
+    names: &HashSet<String>,
+    msets: &mut Vec<(&'a Expr, &'a Expr)>,
+    mgets: &mut Vec<(&'a Expr, Option<&'a Expr>)>,
+    fn_calls: &mut Vec<(&'a str, usize)>,
+) {
     match expr {
-        Expr::Call { function, args, .. } => {
-            if function == "mset" && matches!(args.first(), Some(Expr::Ref(r)) if r == name) {
-                return true;
-            }
-            if !matches!(
-                function.as_str(),
-                "mget" | "mget-or" | "mhas" | "mkeys" | "mvals" | "mdel" | "len" | "prnt"
-            ) && args.iter().any(|a| matches!(a, Expr::Ref(r) if r == name))
+        Expr::NilCoalesce { value, default } => {
+            if let Expr::Call { function, args, .. } = value.as_ref()
+                && function == "mget"
+                && args.len() == 2
+                && matches!(&args[0], Expr::Ref(r) if names.contains(r))
             {
-                return true;
+                mgets.push((&args[1], Some(default.as_ref())));
             }
-            args.iter().any(|a| expr_constrains_map(a, name))
+            collect_map_expr_hints(value, names, msets, mgets, fn_calls);
+            collect_map_expr_hints(default, names, msets, mgets, fn_calls);
+        }
+        Expr::Call { function, args, .. } => {
+            if function == "mset"
+                && args.len() == 3
+                && matches!(&args[0], Expr::Ref(r) if names.contains(r))
+            {
+                msets.push((&args[1], &args[2]));
+            } else if function == "mget-or"
+                && args.len() == 3
+                && matches!(&args[0], Expr::Ref(r) if names.contains(r))
+            {
+                mgets.push((&args[1], Some(&args[2])));
+            } else if function == "mget"
+                && args.len() == 2
+                && matches!(&args[0], Expr::Ref(r) if names.contains(r))
+            {
+                mgets.push((&args[1], None));
+            } else {
+                for (i, a) in args.iter().enumerate() {
+                    if let Expr::Ref(r) = a
+                        && names.contains(r)
+                    {
+                        fn_calls.push((function.as_str(), i));
+                    }
+                }
+            }
+            for a in args {
+                collect_map_expr_hints(a, names, msets, mgets, fn_calls);
+            }
         }
         Expr::BinOp { left, right, .. } => {
-            expr_constrains_map(left, name) || expr_constrains_map(right, name)
+            collect_map_expr_hints(left, names, msets, mgets, fn_calls);
+            collect_map_expr_hints(right, names, msets, mgets, fn_calls);
         }
         Expr::UnaryOp { operand, .. }
         | Expr::Index {
@@ -1377,39 +1464,54 @@ fn expr_constrains_map(expr: &Expr, name: &str) -> bool {
         | Expr::Ok(operand)
         | Expr::Err(operand)
         | Expr::Todo(operand)
-        | Expr::Panic(operand) => expr_constrains_map(operand, name),
+        | Expr::Panic(operand) => collect_map_expr_hints(operand, names, msets, mgets, fn_calls),
         Expr::Ternary {
             condition,
             then_expr,
             else_expr,
         } => {
-            expr_constrains_map(condition, name)
-                || expr_constrains_map(then_expr, name)
-                || expr_constrains_map(else_expr, name)
+            collect_map_expr_hints(condition, names, msets, mgets, fn_calls);
+            collect_map_expr_hints(then_expr, names, msets, mgets, fn_calls);
+            collect_map_expr_hints(else_expr, names, msets, mgets, fn_calls);
         }
         Expr::List(items)
         | Expr::MakeClosure {
             captures: items, ..
-        } => items.iter().any(|a| expr_constrains_map(a, name)),
-        Expr::Record { fields, .. } | Expr::AnonRecord { fields } => fields
-            .iter()
-            .any(|(_, e)| matches!(e, Expr::Ref(r) if r == name) || expr_constrains_map(e, name)),
-        Expr::With { object, updates } => {
-            expr_constrains_map(object, name)
-                || updates.iter().any(|(_, e)| {
-                    matches!(e, Expr::Ref(r) if r == name) || expr_constrains_map(e, name)
-                })
+        } => {
+            for a in items {
+                collect_map_expr_hints(a, names, msets, mgets, fn_calls);
+            }
         }
-        Expr::NilCoalesce { value, default } => {
-            expr_constrains_map(value, name) || expr_constrains_map(default, name)
+        Expr::Record { fields, .. } | Expr::AnonRecord { fields } => {
+            for (_, e) in fields {
+                collect_map_expr_hints(e, names, msets, mgets, fn_calls);
+            }
+        }
+        Expr::With { object, updates } => {
+            collect_map_expr_hints(object, names, msets, mgets, fn_calls);
+            for (_, e) in updates {
+                collect_map_expr_hints(e, names, msets, mgets, fn_calls);
+            }
         }
         Expr::Match { subject, arms } => {
-            subject
-                .as_ref()
-                .is_some_and(|e| expr_constrains_map(e, name))
-                || arms.iter().any(|a| stmts_constrains_map(&a.body, name))
+            if let Some(sub) = subject {
+                collect_map_expr_hints(sub, names, msets, mgets, fn_calls);
+            }
+            let mut dummy_names = names.clone();
+            let mut dummy_ret = false;
+            for a in arms {
+                collect_map_var_hints(
+                    &a.body,
+                    &mut dummy_names,
+                    msets,
+                    mgets,
+                    fn_calls,
+                    &mut dummy_ret,
+                    false,
+                );
+            }
         }
-        Expr::Ref(_) | Expr::Literal(_) => false,
+        Expr::Ref(_) | Expr::Literal(_) => {}
     }
 }
 
@@ -1468,7 +1570,13 @@ fn coerce_expr(code: String, from: &RustTy, to: &RustTy) -> Result<String, Backe
         (RustTy::Optional(a), RustTy::Optional(b)) if **a == RustTy::Int && **b == RustTy::Num => {
             Ok(format!("({code}).map(|__x| __x as f64)"))
         }
-        (RustTy::NilUnknown, RustTy::Optional(_)) => Ok("None".to_string()),
+        (RustTy::NilUnknown, RustTy::Optional(_)) => {
+            if code == "None" || code == "Option::<f64>::None" {
+                Ok("None".to_string())
+            } else {
+                Ok(format!("{{ let _ = ({code}); None }}"))
+            }
+        }
         (RustTy::ListUnknown, RustTy::List(inner)) => {
             if code == "Vec::new()" {
                 Ok(format!("Vec::<{}>::new()", inner.rust_type_str()?))
@@ -1533,6 +1641,148 @@ impl<'a> FnEmitter<'a> {
             }
         }
         false
+    }
+
+    fn infer_quick_expr_ty(&self, expr: &Expr) -> Option<RustTy> {
+        match expr {
+            Expr::Literal(Literal::Number(_)) => Some(RustTy::Num),
+            Expr::Literal(Literal::Bool(_)) => Some(RustTy::Bool),
+            Expr::Literal(Literal::Text(_)) => Some(RustTy::Text),
+            Expr::Ref(n) => self.lookup_var(n).cloned(),
+            Expr::UnaryOp {
+                op: UnaryOp::Negate,
+                ..
+            } => Some(RustTy::Num),
+            Expr::UnaryOp {
+                op: UnaryOp::Not, ..
+            } => Some(RustTy::Bool),
+            Expr::BinOp { op, left, right } => match op {
+                BinOp::Add => {
+                    if matches!(self.infer_quick_expr_ty(left), Some(RustTy::Text))
+                        || matches!(self.infer_quick_expr_ty(right), Some(RustTy::Text))
+                    {
+                        Some(RustTy::Text)
+                    } else {
+                        Some(RustTy::Num)
+                    }
+                }
+                BinOp::Subtract | BinOp::Multiply | BinOp::Divide | BinOp::FloorDiv => {
+                    Some(RustTy::Num)
+                }
+                BinOp::Equals
+                | BinOp::NotEquals
+                | BinOp::GreaterThan
+                | BinOp::LessThan
+                | BinOp::GreaterOrEqual
+                | BinOp::LessOrEqual
+                | BinOp::And
+                | BinOp::Or => Some(RustTy::Bool),
+                BinOp::Append => self.infer_quick_expr_ty(left).or_else(|| {
+                    self.infer_quick_expr_ty(right)
+                        .map(|t| RustTy::List(Box::new(t)))
+                }),
+            },
+            Expr::Record { type_name, .. } => Some(RustTy::Record(type_name.clone())),
+            Expr::List(items) => items
+                .first()
+                .and_then(|i| self.infer_quick_expr_ty(i))
+                .map(|t| RustTy::List(Box::new(t))),
+            Expr::NilCoalesce { default, .. } => self.infer_quick_expr_ty(default),
+            Expr::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => self
+                .infer_quick_expr_ty(then_expr)
+                .or_else(|| self.infer_quick_expr_ty(else_expr)),
+            Expr::Call { function, args, .. } => {
+                if let Some(sig) = self.fn_sigs.get(function) {
+                    return Some(sig.ret.clone());
+                }
+                match function.as_str() {
+                    "str" | "trm" | "upr" | "lwr" | "cat" | "rpl" => Some(RustTy::Text),
+                    "has" | "mhas" | "within" => Some(RustTy::Bool),
+                    "len" | "sum" | "prod" | "avg" | "abs" | "neg" | "flr" | "cel" | "rou"
+                    | "min" | "max" | "clamp" | "mod" | "sqrt" | "log" | "log10" | "log2"
+                    | "exp" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2"
+                    | "pow" | "pi" | "tau" | "e" => Some(RustTy::Num),
+                    "spl" => Some(RustTy::List(Box::new(RustTy::Text))),
+                    "range" | "rng" => Some(RustTy::List(Box::new(RustTy::Num))),
+                    "mget-or" if args.len() == 3 => self.infer_quick_expr_ty(&args[2]),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Infer the concrete `RustTy::Map(K, V)` for a fresh `name = mmap` binding
+    /// from its subsequent uses (`mset`, `mget`/`mget-or`, typed calls, return type).
+    fn infer_mmap_type(
+        &self,
+        name: &str,
+        rest: &[Spanned<Stmt>],
+        mode: TailMode<'_>,
+    ) -> (RustTy, RustTy) {
+        let mut names = HashSet::new();
+        names.insert(name.to_string());
+        let mut msets = Vec::new();
+        let mut mgets = Vec::new();
+        let mut fn_calls = Vec::new();
+        let mut returned = false;
+        collect_map_var_hints(
+            rest,
+            &mut names,
+            &mut msets,
+            &mut mgets,
+            &mut fn_calls,
+            &mut returned,
+            matches!(mode, TailMode::Return),
+        );
+
+        // 1. Exact type from return type if `m` (or an alias) is returned.
+        if returned && let RustTy::Map(k, v) = &self.fn_ret {
+            return ((**k).clone(), (**v).clone());
+        }
+        // 2. Exact type from passing `m` to a user-defined function parameter.
+        for (fname, arg_idx) in &fn_calls {
+            if let Some(sig) = self.fn_sigs.get(*fname)
+                && let Some((_, RustTy::Map(k, v))) = sig.params.get(*arg_idx)
+            {
+                return ((**k).clone(), (**v).clone());
+            }
+        }
+        // 3. Infer key/value types from `mset` and `mget`/`mget-or` sites.
+        let mut k_ty: Option<RustTy> = None;
+        let mut v_ty: Option<RustTy> = None;
+        for (k_expr, v_expr) in &msets {
+            if k_ty.is_none()
+                && let Some(kt) = self.infer_quick_expr_ty(k_expr)
+                && kt.is_ord_map_key()
+            {
+                k_ty = Some(kt);
+            }
+            if v_ty.is_none()
+                && let Some(vt) = self.infer_quick_expr_ty(v_expr)
+            {
+                v_ty = Some(if vt == RustTy::Int { RustTy::Num } else { vt });
+            }
+        }
+        for (k_expr, def_opt) in &mgets {
+            if k_ty.is_none()
+                && let Some(kt) = self.infer_quick_expr_ty(k_expr)
+                && kt.is_ord_map_key()
+            {
+                k_ty = Some(kt);
+            }
+            if v_ty.is_none()
+                && let Some(def) = def_opt
+                && let Some(vt) = self.infer_quick_expr_ty(def)
+            {
+                v_ty = Some(if vt == RustTy::Int { RustTy::Num } else { vt });
+            }
+        }
+        (k_ty.unwrap_or(RustTy::Text), v_ty.unwrap_or(RustTy::Num))
     }
 
     fn emit_stmts(
@@ -1704,9 +1954,9 @@ impl<'a> FnEmitter<'a> {
             } else {
                 TailMode::Discard
             };
-            // Empty `m = mmap` that is never constrained by a later `mset` / typed call
-            // gets an explicit default `BTreeMap<String, f64>` annotation so rustc does
-            // not fail with E0282 when only read via `mget`.
+            // Resolve `m = mmap` to a concrete `BTreeMap<K, V>` from subsequent
+            // `mset` / `mget` / typed-call / return uses so reads before `mset`
+            // (including inside loops) always emit real lookups with the right type.
             if stmt_mode.is_discard()
                 && let Stmt::Let {
                     name,
@@ -1720,16 +1970,16 @@ impl<'a> FnEmitter<'a> {
                 && function == "mmap"
                 && args.is_empty()
                 && self.lookup_var(name).is_none()
-                && !stmts_constrains_map(&stmts[idx + 1..], name)
             {
-                self.scopes
-                    .last_mut()
-                    .unwrap()
-                    .insert(name.clone(), RustTy::MapUnknown);
+                let (k_ty, v_ty) = self.infer_mmap_type(name, &stmts[idx + 1..], mode);
+                let map_ty = RustTy::Map(Box::new(k_ty.clone()), Box::new(v_ty.clone()));
+                self.scopes.last_mut().unwrap().insert(name.clone(), map_ty);
                 let _ = writeln!(
                     out,
-                    "{pad}let mut {}: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();",
-                    var_ident(name)
+                    "{pad}let mut {}: std::collections::BTreeMap<{}, {}> = std::collections::BTreeMap::new();",
+                    var_ident(name),
+                    k_ty.rust_type_str()?,
+                    v_ty.rust_type_str()?
                 );
                 idx += 1;
                 continue;
@@ -2565,7 +2815,7 @@ impl<'a> FnEmitter<'a> {
                     if let Some(opt @ RustTy::Optional(_)) = expected {
                         Ok(("None".to_string(), opt.clone()))
                     } else {
-                        Ok(("None".to_string(), RustTy::NilUnknown))
+                        Ok(("Option::<f64>::None".to_string(), RustTy::NilUnknown))
                     }
                 }
             },
@@ -2574,7 +2824,7 @@ impl<'a> FnEmitter<'a> {
                     if let Some(opt @ RustTy::Optional(_)) = expected {
                         return Ok(("None".to_string(), opt.clone()));
                     } else {
-                        return Ok(("None".to_string(), RustTy::NilUnknown));
+                        return Ok(("Option::<f64>::None".to_string(), RustTy::NilUnknown));
                     }
                 }
                 let ty = self
@@ -2620,12 +2870,16 @@ impl<'a> FnEmitter<'a> {
                     }
                     (RustTy::ListUnknown, other) => (t_code, e_code, other.clone()),
                     (other, RustTy::ListUnknown) => (t_code, e_code, other.clone()),
-                    (RustTy::NilUnknown, opt @ RustTy::Optional(_)) => {
-                        (t_code, e_code, opt.clone())
-                    }
-                    (opt @ RustTy::Optional(_), RustTy::NilUnknown) => {
-                        (t_code, e_code, opt.clone())
-                    }
+                    (RustTy::NilUnknown, opt @ RustTy::Optional(_)) => (
+                        format!("{{ let _ = ({t_code}); None }}"),
+                        e_code,
+                        opt.clone(),
+                    ),
+                    (opt @ RustTy::Optional(_), RustTy::NilUnknown) => (
+                        t_code,
+                        format!("{{ let _ = ({e_code}); None }}"),
+                        opt.clone(),
+                    ),
                     (RustTy::Optional(a), RustTy::Optional(b))
                         if **a == RustTy::Int && **b == RustTy::Num =>
                     {
@@ -2665,13 +2919,13 @@ impl<'a> FnEmitter<'a> {
                         )
                     }
                     (RustTy::NilUnknown, other) => (
-                        "None".to_string(),
+                        format!("{{ let _ = ({t_code}); None }}"),
                         format!("Some({e_code})"),
                         RustTy::Optional(Box::new(other.clone())),
                     ),
                     (other, RustTy::NilUnknown) => (
                         format!("Some({t_code})"),
-                        "None".to_string(),
+                        format!("{{ let _ = ({e_code}); None }}"),
                         RustTy::Optional(Box::new(other.clone())),
                     ),
                     (t, _) => (t_code, e_code, t.clone()),
@@ -2864,7 +3118,7 @@ impl<'a> FnEmitter<'a> {
                         let d_coerced = coerce_expr(d_code, &d_ty, &inner)?;
                         Ok((format!("({v_code}).unwrap_or_else(|| {d_coerced})"), *inner))
                     }
-                    RustTy::NilUnknown => Ok((d_code, d_ty)),
+                    RustTy::NilUnknown => Ok((format!("{{ let _ = ({v_code}); {d_code} }}"), d_ty)),
                     _ => Err(unsupported("nil_coalesce_non_optional")),
                 }
             }

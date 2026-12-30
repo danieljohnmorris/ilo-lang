@@ -531,6 +531,38 @@ main>t /io
   }
 "#;
     assert_vm_and_rs_eq("pipe_arg_effect_order", pipe_effect_src, &[]);
+
+    // Empty map returned with explicit M t t return type (including via alias).
+    let empty_map_ret_src = r#"
+make-empty>M t t
+  m = mmap
+  m2 = m
+  m2
+main>t
+  m = make-empty
+  m = mset m "k" "v"
+  mget m "k" ?? ""
+"#;
+    assert_vm_and_rs_eq("empty_map_return_alias", empty_map_ret_src, &[]);
+
+    // Map counter updated inside a loop where `mget` precedes `mset`.
+    let map_loop_counter_src = r#"
+main>n
+  m = mmap
+  @i 0..3 {
+    c = mget m "k" ?? 0
+    m = mset m "k" (+ c 1)
+  }
+  mget m "k" ?? 0
+"#;
+    assert_vm_and_rs_eq("map_loop_counter", map_loop_counter_src, &[]);
+
+    // `mget mmap (prnt "key") ?? 7` must still evaluate key side effects before default.
+    let mmap_lookup_effect_src = r#"
+main>n /io
+  mget mmap (prnt "key") ?? 7
+"#;
+    assert_vm_and_rs_eq("mmap_lookup_effect", mmap_lookup_effect_src, &[]);
 }
 
 #[test]
