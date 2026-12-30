@@ -36,7 +36,7 @@ pub trait Backend {
 pub struct Artefact {
     /// Output path on disk.
     pub path: PathBuf,
-    /// What the file is (native binary, WASM module, source file, etc.).
+    /// What the file is (native binary, source file, etc.).
     pub kind: ArtefactKind,
     /// Optional human-readable metadata.
     pub metadata: ArtefactMetadata,
@@ -80,9 +80,9 @@ pub enum BackendError {
         /// Source span responsible for the failure, if known.
         span: Option<Span>,
     },
-    /// The HIR carries a construct this backend cannot lower (e.g. WASM
-    /// emitting an `MCP` tool call). The CLI should suggest a different
-    /// backend.
+    /// The AST carries a construct this backend cannot lower (e.g. an
+    /// unsupported dynamic feature in the Rust backend). The CLI should
+    /// suggest a different backend.
     UnsupportedFeature {
         /// Short identifier of the unsupported feature.
         feature: String,
