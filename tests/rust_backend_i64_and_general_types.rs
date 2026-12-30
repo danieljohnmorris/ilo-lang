@@ -681,18 +681,20 @@ fn runtime_error_parity_for_list_range_and_mod_edge_cases() {
 #[test]
 fn rust_backend_slc_fmt2_default_on_err_and_stdin_parity() {
     let pure_src = r#"
-main>t
+main>t /io
   s = "hello world"
   a = slc s 0 5
   b = slc s 6 -1
   c = slc s -5 -1
   xs = slc ["a" "b" "c" "d"] 1 -1
   ys = slc ["a" "b" "c" "d"] -2 4
+  empty-slc = slc [] 0 1
   f1 = fmt2 3.14159 2
   f2 = fmt2 5 0
-  n1 = default-on-err (num "42") -1
+  n1 = default-on-err (num "42") (prnt 99)
   n2 = default-on-err (num "bad") -1
-  cat [a b c (cat xs ",") (cat ys ",") f1 f2 (str n1) (str n2)] "|"
+  t-err = default-on-err (^"bad") "fallback"
+  cat [a b c (cat xs ",") (cat ys ",") (str (len empty-slc)) f1 f2 (str n1) (str n2) t-err] "|"
 "#;
     assert_vm_and_rs_eq("slc_fmt2_default", pure_src, &[]);
 
@@ -801,5 +803,17 @@ main>t /io
         String::from_utf8_lossy(&sb_run.stdout).contains("capability denied"),
         "expected capability denied in sandbox, got: {}",
         String::from_utf8_lossy(&sb_run.stdout)
+    );
+
+    // Allow-var-only sandbox mode must also deny stdin fail-closed
+    let allow_run = Command::new(&sb_bin)
+        .env("ILO_ALLOW_WRITE", dir.path())
+        .output()
+        .expect("run allow-var sb");
+    assert!(allow_run.status.success());
+    assert!(
+        String::from_utf8_lossy(&allow_run.stdout).contains("capability denied"),
+        "expected capability denied under ILO_ALLOW_WRITE without ILO_SANDBOX, got: {}",
+        String::from_utf8_lossy(&allow_run.stdout)
     );
 }

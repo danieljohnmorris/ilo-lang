@@ -995,7 +995,9 @@ fn __ilo_check_stdin_cap() -> Result<(), String> {
     let sandbox = std::env::var("ILO_SANDBOX")
         .ok()
         .is_some_and(|v| !v.is_empty() && v != "0");
-    if sandbox {
+    let any_allow_set = std::env::var_os("ILO_ALLOW_READ").is_some()
+        || std::env::var_os("ILO_ALLOW_WRITE").is_some();
+    if sandbox || any_allow_set {
         return Err("capability denied: io access to 'stdin' blocked in sandbox mode".to_string());
     }
     Ok(())
@@ -5000,7 +5002,7 @@ impl<'a> FnEmitter<'a> {
                 Ok((format!("__ilo_fmt2({val}, {dec})"), RustTy::Text))
             }
             ("slc", 3) => {
-                let (col, cty) = self.emit_expr(&args[0], false)?;
+                let (col, cty) = self.emit_expr_hint(&args[0], false, expected)?;
                 let start = self.emit_f64_arg(&args[1])?;
                 let end = self.emit_f64_arg(&args[2])?;
                 match cty {
@@ -5012,19 +5014,48 @@ impl<'a> FnEmitter<'a> {
                         format!("__ilo_slc_list(&({col}), {start}, {end})"),
                         RustTy::List(inner),
                     )),
+                    RustTy::ListUnknown => {
+                        let inner = match expected {
+                            Some(RustTy::List(i)) => (**i).clone(),
+                            _ => RustTy::Num,
+                        };
+                        let inner_str = inner.rust_type_str()?;
+                        Ok((
+                            format!(
+                                "{{ let __xs: Vec<{inner_str}> = ({col}); __ilo_slc_list(&__xs, {start}, {end}) }}"
+                            ),
+                            RustTy::List(Box::new(inner)),
+                        ))
+                    }
                     _ => Err(unsupported("slc_unsupported_collection")),
                 }
             }
             ("default-on-err", 2) => {
-                let (r, rty) = self.emit_expr(&args[0], true)?;
+                // Emit fallback first only to resolve its concrete Rust type so
+                // `Expr::Err` in `args[0]` gets an accurate `Result<OkTy, _>` hint.
+                // Runtime evaluation order remains strictly left-to-right (`__r`, then `__d`).
+                let (def, dty) = self.emit_expr_hint(&args[1], true, expected)?;
+                let ok_hint = expected.cloned().or_else(|| {
+                    if matches!(dty, RustTy::ListUnknown | RustTy::NilUnknown) {
+                        None
+                    } else {
+                        Some(dty.clone())
+                    }
+                });
+                let res_hint =
+                    ok_hint.map(|ok| RustTy::Result(Box::new(ok), Box::new(RustTy::Text)));
+                let (r, rty) = self.emit_expr_hint(&args[0], true, res_hint.as_ref())?;
                 let ok_ty = match rty {
                     RustTy::Result(ok, _) => *ok,
                     _ => return Err(unsupported("default_on_err_non_result")),
                 };
-                let (def, dty) = self.emit_expr_hint(&args[1], true, Some(&ok_ty))?;
                 let def_c = coerce_expr(def, &dty, &ok_ty)?;
+                let r_tmp = self.fresh_tmp("doe_r");
+                let d_tmp = self.fresh_tmp("doe_d");
                 Ok((
-                    format!("match ({r}) {{ Ok(__v) => __v, Err(_) => ({def_c}) }}"),
+                    format!(
+                        "{{ let {r_tmp} = ({r}); let {d_tmp} = ({def_c}); match {r_tmp} {{ Ok(__v) => __v, Err(_) => {d_tmp} }} }}"
+                    ),
                     ok_ty,
                 ))
             }
