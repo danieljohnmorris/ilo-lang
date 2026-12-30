@@ -2587,6 +2587,7 @@ impl RegCompiler {
                 | Decl::Use { .. }
                 | Decl::VersionPragma { .. }
                 | Decl::Error { .. }
+                | Decl::Const { .. }
                 | Decl::Test { .. } => {}
             }
         }
@@ -4067,6 +4068,7 @@ impl RegCompiler {
                         BinOp::Subtract => Value::Number(a - b),
                         BinOp::Multiply => Value::Number(a * b),
                         BinOp::Divide if *b != 0.0 => Value::Number(a / b),
+                        BinOp::FloorDiv if *b != 0.0 => Value::Number((a / b).floor()),
                         BinOp::Equals => Value::Bool((a - b).abs() < f64::EPSILON),
                         BinOp::NotEquals => Value::Bool((a - b).abs() >= f64::EPSILON),
                         BinOp::GreaterThan => Value::Bool(a > b),
@@ -4868,6 +4870,18 @@ impl RegCompiler {
                             self.emit_abc(0, rd, 0, 0);
                             self.reg_is_num[ra as usize] = true;
                             return ra;
+                        }
+                        (Builtin::Btw, 3) => {
+                            // btw v lo hi → (v >= lo) && (v <= hi), short-circuiting.
+                            let rv = self.compile_expr(&args[0]);
+                            let rlo = self.compile_expr(&args[1]);
+                            let rhi = self.compile_expr(&args[2]);
+                            let res = self.alloc_reg();
+                            self.emit_abc(OP_GE, res, rv, rlo);
+                            let jump = self.emit_jmpf(res);
+                            self.emit_abc(OP_LE, res, rv, rhi);
+                            self.current.patch_jump(jump);
+                            return res;
                         }
                         (Builtin::Flr | Builtin::Cel | Builtin::Rou, 1) => {
                             let rb = self.compile_expr(&args[0]);
@@ -6640,6 +6654,20 @@ impl RegCompiler {
                             }
                         }
                     }
+                }
+
+                // FloorDiv: divide then floor (works identically on VM, JIT, and AOT).
+                if matches!(op, BinOp::FloorDiv) {
+                    let rb = self.compile_expr(left);
+                    let rc = self.compile_expr(right);
+                    let both_num = self.reg_is_num[rb as usize] && self.reg_is_num[rc as usize];
+                    let div_op = if both_num { OP_DIV_NN } else { OP_DIV };
+                    let tmp = self.alloc_reg();
+                    self.emit_abc(div_op, tmp, rb, rc);
+                    let ra = self.alloc_reg();
+                    self.emit_abc(OP_FLR, ra, tmp, 0);
+                    self.reg_is_num[ra as usize] = true;
+                    return ra;
                 }
 
                 // Short-circuit: &a b → eval a, JMPF skip, eval b, skip:

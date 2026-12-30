@@ -2827,6 +2827,7 @@ fn decl_name(decl: &ast::Decl) -> Option<&str> {
         ast::Decl::Use { .. }
         | ast::Decl::VersionPragma { .. }
         | ast::Decl::Error { .. }
+        | ast::Decl::Const { .. }
         | ast::Decl::Test { .. } => None,
     }
 }
@@ -3652,6 +3653,7 @@ fn decls_reference_prefix(decls: &[ast::Decl], prefix: &str) -> bool {
             | ast::Decl::Use { .. }
             | ast::Decl::VersionPragma { .. }
             | ast::Decl::Error { .. }
+            | ast::Decl::Const { .. }
             | ast::Decl::Test { .. } => false,
         };
         if referenced {

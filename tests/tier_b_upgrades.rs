@@ -292,3 +292,86 @@ fn prnt_u32_le_writes_raw_little_endian_bytes_to_stdout() {
         out.stdout
     );
 }
+
+#[test]
+fn token_density_hex_floor_div_val_const_and_btw_cross_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dense.@");
+    let src = "\
+val red=0xe31927;off=-3;lim=10
+f x:n>n
+  q=// x 2
+  in-rng=btw q off lim
+  ?in-rng (+ red q) 0
+shadow x:n>n
+  red=+ x 1
+  red
+main>n
+  + (f 7) (shadow 5)
+";
+    std::fs::write(&path, src).unwrap();
+
+    // Expected: f(7) => q = floor(7/2) = 3, btw(3, -3, 10) = true => 0xe31927 + 3 = 14883114
+    //           shadow(5) => local `red` shadows top-level `val red` => 6
+    //           total = 14883120
+    let expected = "14883120";
+
+    // Check --strict passes with 0 errors/warnings
+    let chk = Command::new(ilo_bin())
+        .args(["check", "--strict", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check --strict failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // Run on default VM and --jit — both must match identically
+    for extra in [&[][..], &["--jit"][..]] {
+        let mut cmd = Command::new(ilo_bin());
+        cmd.args(extra).arg(path.to_str().unwrap());
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "engine {extra:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected,
+            "engine {extra:?} output mismatch"
+        );
+    }
+
+    // Also verify tree interpreter directly
+    let tokens = ilo::lexer::lex(src).unwrap();
+    let spans: Vec<(ilo::lexer::Token, ilo::ast::Span)> = tokens
+        .into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                ilo::ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (mut prog, errs) = ilo::parser::parse(spans);
+    assert!(errs.is_empty(), "parse errors: {errs:?}");
+    ilo::ast::resolve_aliases(&mut prog);
+    let tree_val = ilo::interpreter::run(&prog, Some("main"), vec![]).unwrap();
+    assert_eq!(tree_val.to_string(), expected);
+
+    // Verify negative floor division: // -3 2 == -2 (not truncated -1)
+    let neg = dir.path().join("neg.@");
+    std::fs::write(&neg, "main>n;// -3 2\n").unwrap();
+    for extra in [&[][..], &["--jit"][..]] {
+        let mut cmd = Command::new(ilo_bin());
+        cmd.args(extra).arg(neg.to_str().unwrap());
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "-2");
+    }
+}

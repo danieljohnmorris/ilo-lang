@@ -311,7 +311,7 @@ fn emit_decl(out: &mut String, decl: &Decl, level: usize) {
         Decl::Use { .. } => {}           // resolved before codegen — skip
         Decl::VersionPragma { .. } => {} // pragma — no Python output
         Decl::Error { .. } => {}         // poison node — skip
-        Decl::Test { .. } => {}          // shadow test block — skip
+        Decl::Test { .. } | Decl::Const { .. } => {} // shadow test / resolved const — skip
     }
 }
 
@@ -1031,6 +1031,7 @@ fn emit_expr(out: &mut String, level: usize, expr: &Expr) -> String {
                 BinOp::Subtract => "-",
                 BinOp::Multiply => "*",
                 BinOp::Divide => "/",
+                BinOp::FloorDiv => "//",
                 BinOp::Equals => "==",
                 BinOp::NotEquals => "!=",
                 BinOp::GreaterThan => ">",

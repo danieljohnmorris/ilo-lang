@@ -1,14 +1,14 @@
 INTRO: ilo is a prefix-notation language for AI agents. Every token is counted: generation + retries + context loading. This spec is the entire language in under 3K tokens.
 FUNCTIONS: f x:n y:t>type;body. Params: name:type. Return: >type. Body: semicolon-separated, last expr returns. No return keyword. Script mode: bare statements auto-wrap in main. Comment: --.
 TYPES: n=number(f64) t=text(string) b=bool _=any. L n=list R n t=result O n=optional M t n=map. Type after : in params, after > in return.
-OPERATORS: Prefix preferred: +a b *a b -a b /a b >a b =a b !b. Nest outer-first: +*a b c=(a*b)+c. Infix available: a + b. Append: +=. Pipe: >>. Nil-coalesce: ?? x default (O only). Result unwrap: default-on-err r d (R only). Negate: !.
+OPERATORS: Prefix preferred: +a b *a b -a b /a b //a b (floor div) >a b =a b !b. Hex/bin/oct literals: 0xff 0b101 0o77. Top-level constants: val a=1;b=0xff. Nest outer-first: +*a b c=(a*b)+c. Infix available: a + b. Append: +=. Pipe: >>. Nil-coalesce: ?? x default (O only). Result unwrap: default-on-err r d (R only). Negate: !.
 SPACING: Every token needs whitespace. 90"A" fails, write 90 "A". )2 fails, write ) 2. }rs fails, write } rs. This is the most common error.
 PRINT: prnt x. fmt "{}" args. fmt2 value decimals (fmt2 3.14159 2 = 3.14). fmt "{:.1f}" x for 1 decimal.
 LISTS: [1 2 3]. map {x> body} xs. flt {x> body} xs. fld {a x> body} xs init. sum xs. len xs. at xs i (0-indexed, negative from end). range start end. rev xs. srt xs. take n xs. slc xs start end. zip xs ys. flat xs.
 HOF LAMBDAS: Brace form {x> body} — bare param, types inferred. Paren form (x:n>n;body) — typed. Use brace form for map/flt/fld. Space after > in braces: {x> >x 0} not {x>>x 0}.
 MAPS: mmap (empty). mset m k v. mget m k (nil on miss). mget-or m k default. mhas m k. mkeys m. mvals m. mpairs m.
 STRINGS: spl s sep. cat xs sep (join list). + a b (concat text). len s. has s sub. trm s. upr s. lwr s. num s (text to R n t). str x (to text).
-MATH: abs min max mod fmod flr cel rou. rou x digits rounds to N dp. clamp x lo hi. pow b e. sqrt. Constants: pi tau e.
+MATH: abs min max mod fmod flr cel rou. rou x digits rounds to N dp. clamp x lo hi. btw v lo hi (lo<=v<=hi). pow b e. sqrt. Constants: pi tau e.
 CONTROL FLOW: Ternary: ?h cond then else. Match: ?x{"lit":body;42:body;~v:ok-bind;^e:err-bind;_:else}. Loop: @x xs{body}. Early return: guard cond val (exits function). ret val (exits from any depth). Break: brk. Continue: cnt. Cleanup: defer expr (runs when the enclosing block exits — normal, ret, brk, cnt or error), errdefer expr (error exit only). Both are block-scoped and fire once per block entry, LIFO within a block; reserved, cannot be binding names.
 RESULT: R ok-type err-type. Ok: ~v in match. Err: ^e in match. Unwrap mid-body: v=call!. Default: default-on-err (num s) 0. nil-coalesce: ?? opt-val default (O type only, not R).
 ENV: env key > R t t. env-or key default > t. env-all > R (M t t) t.

@@ -393,6 +393,17 @@ fn emit_decl(out: &mut String, decl: &Decl) {
         Decl::VersionPragma { version, .. } => {
             let _ = write!(out, "pragma {version};");
         }
+        Decl::Const { bindings, .. } => {
+            out.push_str("val ");
+            for (i, (k, v)) in bindings.iter().enumerate() {
+                if i > 0 {
+                    out.push(';');
+                }
+                out.push_str(k);
+                out.push('=');
+                emit_literal(out, v);
+            }
+        }
         Decl::Use {
             path,
             only,
@@ -896,6 +907,7 @@ fn emit_expr_inner(out: &mut String, expr: &Expr) {
                 BinOp::Subtract => " - ",
                 BinOp::Multiply => " * ",
                 BinOp::Divide => " / ",
+                BinOp::FloorDiv => " // ",
                 BinOp::Equals => " == ",
                 BinOp::NotEquals => " != ",
                 BinOp::GreaterThan => " > ",

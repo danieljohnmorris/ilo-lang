@@ -94,7 +94,9 @@ pub enum Token {
     #[token("!!")]
     BangBang,
 
-    // Single-char operators
+    // Multi-char operators
+    #[token("//")]
+    SlashSlash,
     #[token("+")]
     Plus,
     #[token("-")]
@@ -318,6 +320,7 @@ impl Token {
             Token::Plus => "`+`".into(),
             Token::Minus => "`-`".into(),
             Token::Star => "`*`".into(),
+            Token::SlashSlash => "`//`".into(),
             Token::Slash => "`/`".into(),
             Token::Greater => "`>`".into(),
             Token::Less => "`<`".into(),

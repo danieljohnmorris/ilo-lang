@@ -30,6 +30,7 @@ pub fn explain(program: &Program, filename: Option<&str>) -> String {
             Decl::Use { .. }
             | Decl::Error { .. }
             | Decl::VersionPragma { .. }
+            | Decl::Const { .. }
             | Decl::Test { .. } => None,
 
             Decl::Function {

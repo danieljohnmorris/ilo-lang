@@ -1181,6 +1181,7 @@ const BUILTINS: &[(&str, &[&str], &str)] = &[
     ("mod", &["n", "n"], "n"),
     ("fmod", &["n", "n"], "n"),
     ("clamp", &["n", "n", "n"], "n"),
+    ("btw", &["n", "n", "n"], "b"),
     ("pow", &["n", "n"], "n"),
     ("sqrt", &["n"], "n"),
     ("log", &["n"], "n"),
@@ -5331,7 +5332,7 @@ impl VerifyContext {
                 Decl::Use { .. } => {}           // resolved before verify — skip
                 Decl::VersionPragma { .. } => {} // pragma — no verification needed
                 Decl::Error { .. } => {}         // poison node — skip silently
-                Decl::Test { .. } => {}          // shadow test block — skip during verify
+                Decl::Test { .. } | Decl::Const { .. } => {} // shadow test / resolved const — skip during verify
             }
         }
 
@@ -7949,11 +7950,12 @@ ilo has no tuple type."
                     }
                 }
             }
-            BinOp::Subtract | BinOp::Multiply | BinOp::Divide => {
+            BinOp::Subtract | BinOp::Multiply | BinOp::Divide | BinOp::FloorDiv => {
                 if !compatible(lt, &Ty::Number) || !compatible(rt, &Ty::Number) {
                     let sym = match op {
                         BinOp::Subtract => "-",
                         BinOp::Multiply => "*",
+                        BinOp::FloorDiv => "//",
                         _ => "/",
                     };
                     let has_text = matches!(lt, Ty::Text) || matches!(rt, Ty::Text);

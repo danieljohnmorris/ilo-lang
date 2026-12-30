@@ -546,8 +546,8 @@ fn fmt_decl(out: &mut String, decl: &Decl, mode: FmtMode) {
             out.push_str(&format_version_pragma(*version));
             out.push('\n');
         }
-        Decl::Error { .. } => {} // poison node — skip
-        Decl::Test { .. } => {}  // shadow test block — not emitted as output code
+        Decl::Error { .. } => {}                     // poison node — skip
+        Decl::Test { .. } | Decl::Const { .. } => {} // shadow test / resolved const — not emitted as output code
     }
 }
 
@@ -1132,6 +1132,7 @@ fn fmt_binop(op: &BinOp) -> &'static str {
         BinOp::Subtract => "-",
         BinOp::Multiply => "*",
         BinOp::Divide => "/",
+        BinOp::FloorDiv => "//",
         BinOp::Equals => "=",
         BinOp::NotEquals => "!=",
         BinOp::GreaterThan => ">",

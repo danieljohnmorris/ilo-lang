@@ -422,6 +422,14 @@ pub enum Decl {
         span: Span,
     },
 
+    /// `val name=literal; name2=literal2` — top-level compile-time scalar constants.
+    /// Inlined before verification/lowering by `resolve_aliases` (zero runtime cost).
+    Const {
+        bindings: Vec<(String, Literal)>,
+        #[serde(skip)]
+        span: Span,
+    },
+
     /// `test fn_name { ok fn args expected; err fn args expected_err }` —
     /// shadow test block. Compiled alongside functions, evaluated at
     /// `ilo check` time. Failures report ILO-T050; missing blocks warn
@@ -756,6 +764,7 @@ pub enum BinOp {
     Subtract,
     Multiply,
     Divide,
+    FloorDiv,
     Equals,
     NotEquals,
     GreaterThan,
@@ -934,15 +943,236 @@ pub fn all_builtin_aliases() -> impl Iterator<Item = (&'static str, &'static str
     BUILTIN_ALIASES.iter().copied()
 }
 
-/// Resolve aliases in all Call expressions throughout a program.
-/// Mutates function names in-place so downstream passes see only canonical names.
+/// Resolve aliases and top-level `val` constants throughout a program.
+/// Mutates function names and constant refs in-place so downstream passes see
+/// only canonical names and inlined scalar literals.
 pub fn resolve_aliases(program: &mut Program) {
+    resolve_consts(program);
     for decl in &mut program.declarations {
         if let Decl::Function { body, .. } = decl {
             for stmt in body {
                 resolve_aliases_stmt(&mut stmt.node);
             }
         }
+    }
+}
+
+/// Inline top-level `Decl::Const` scalar bindings wherever not shadowed by
+/// parameters, local bindings, loop variables, or match bindings, then strip
+/// the `Decl::Const` declarations so downstream passes incur zero overhead.
+pub fn resolve_consts(program: &mut Program) {
+    let mut consts: std::collections::HashMap<String, Literal> = std::collections::HashMap::new();
+    for decl in &program.declarations {
+        if let Decl::Const { bindings, .. } = decl {
+            for (name, val) in bindings {
+                consts.insert(name.clone(), val.clone());
+            }
+        }
+    }
+    if consts.is_empty() {
+        return;
+    }
+    for decl in &mut program.declarations {
+        if let Decl::Function {
+            params,
+            precondition,
+            postcondition,
+            body,
+            ..
+        } = decl
+        {
+            let mut shadowed: std::collections::HashSet<String> =
+                params.iter().map(|p| p.name.clone()).collect();
+            if let Some(pre) = precondition {
+                resolve_consts_expr(pre, &consts, &shadowed);
+            }
+            if let Some(post) = postcondition {
+                let mut post_shadow = shadowed.clone();
+                post_shadow.insert("ret".to_string());
+                post_shadow.insert("result".to_string());
+                resolve_consts_expr(post, &consts, &post_shadow);
+            }
+            resolve_consts_stmts(body, &consts, &mut shadowed);
+        }
+    }
+    program
+        .declarations
+        .retain(|d| !matches!(d, Decl::Const { .. }));
+}
+
+fn resolve_consts_stmts(
+    stmts: &mut [Spanned<Stmt>],
+    consts: &std::collections::HashMap<String, Literal>,
+    shadowed: &mut std::collections::HashSet<String>,
+) {
+    for stmt in stmts {
+        match &mut stmt.node {
+            Stmt::Expr(expr) => resolve_consts_expr(expr, consts, shadowed),
+            Stmt::Let { name, value, .. } => {
+                resolve_consts_expr(value, consts, shadowed);
+                shadowed.insert(name.clone());
+            }
+            Stmt::Destructure { bindings, value } => {
+                resolve_consts_expr(value, consts, shadowed);
+                for b in bindings {
+                    shadowed.insert(b.clone());
+                }
+            }
+            Stmt::Guard {
+                condition,
+                body,
+                else_body,
+                ..
+            } => {
+                resolve_consts_expr(condition, consts, shadowed);
+                let mut body_shadow = shadowed.clone();
+                resolve_consts_stmts(body, consts, &mut body_shadow);
+                if let Some(eb) = else_body {
+                    let mut else_shadow = shadowed.clone();
+                    resolve_consts_stmts(eb, consts, &mut else_shadow);
+                }
+            }
+            Stmt::Match { subject, arms } => {
+                if let Some(expr) = subject {
+                    resolve_consts_expr(expr, consts, shadowed);
+                }
+                for arm in arms {
+                    let mut arm_shadow = shadowed.clone();
+                    collect_pattern_bindings(&arm.pattern, &mut arm_shadow);
+                    resolve_consts_stmts(&mut arm.body, consts, &mut arm_shadow);
+                }
+            }
+            Stmt::ForEach {
+                binding,
+                collection,
+                body,
+            } => {
+                resolve_consts_expr(collection, consts, shadowed);
+                let mut loop_shadow = shadowed.clone();
+                loop_shadow.insert(binding.clone());
+                resolve_consts_stmts(body, consts, &mut loop_shadow);
+            }
+            Stmt::ForRange {
+                binding,
+                start,
+                end,
+                step,
+                body,
+            } => {
+                resolve_consts_expr(start, consts, shadowed);
+                resolve_consts_expr(end, consts, shadowed);
+                if let Some(s) = step {
+                    resolve_consts_expr(s, consts, shadowed);
+                }
+                let mut loop_shadow = shadowed.clone();
+                loop_shadow.insert(binding.clone());
+                resolve_consts_stmts(body, consts, &mut loop_shadow);
+            }
+            Stmt::While { condition, body } => {
+                resolve_consts_expr(condition, consts, shadowed);
+                let mut loop_shadow = shadowed.clone();
+                resolve_consts_stmts(body, consts, &mut loop_shadow);
+            }
+            Stmt::Return(expr) => resolve_consts_expr(expr, consts, shadowed),
+            Stmt::Break(Some(expr)) => resolve_consts_expr(expr, consts, shadowed),
+            Stmt::Break(None) | Stmt::Continue => {}
+            Stmt::Defer { expr, .. } => resolve_consts_expr(expr, consts, shadowed),
+        }
+    }
+}
+
+fn collect_pattern_bindings(pat: &Pattern, shadowed: &mut std::collections::HashSet<String>) {
+    match pat {
+        Pattern::Ok(name) | Pattern::Err(name) | Pattern::TypeIs { binding: name, .. } => {
+            shadowed.insert(name.clone());
+        }
+        Pattern::Variant { binding, .. } => {
+            if let Some(b) = binding {
+                shadowed.insert(b.clone());
+            }
+        }
+        Pattern::Or(pats) => {
+            for p in pats {
+                collect_pattern_bindings(p, shadowed);
+            }
+        }
+        Pattern::Literal(_) | Pattern::Wildcard => {}
+    }
+}
+
+fn resolve_consts_expr(
+    expr: &mut Expr,
+    consts: &std::collections::HashMap<String, Literal>,
+    shadowed: &std::collections::HashSet<String>,
+) {
+    match expr {
+        Expr::Ref(name) => {
+            if !shadowed.contains(name)
+                && let Some(lit) = consts.get(name)
+            {
+                *expr = Expr::Literal(lit.clone());
+            }
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                resolve_consts_expr(arg, consts, shadowed);
+            }
+        }
+        Expr::BinOp { left, right, .. } => {
+            resolve_consts_expr(left, consts, shadowed);
+            resolve_consts_expr(right, consts, shadowed);
+        }
+        Expr::UnaryOp { operand, .. } => resolve_consts_expr(operand, consts, shadowed),
+        Expr::Ok(inner) | Expr::Err(inner) => resolve_consts_expr(inner, consts, shadowed),
+        Expr::NilCoalesce { value, default } => {
+            resolve_consts_expr(value, consts, shadowed);
+            resolve_consts_expr(default, consts, shadowed);
+        }
+        Expr::List(items) => {
+            for item in items {
+                resolve_consts_expr(item, consts, shadowed);
+            }
+        }
+        Expr::Record { fields, .. } | Expr::AnonRecord { fields } => {
+            for (_, val) in fields {
+                resolve_consts_expr(val, consts, shadowed);
+            }
+        }
+        Expr::Match { subject, arms } => {
+            if let Some(s) = subject {
+                resolve_consts_expr(s, consts, shadowed);
+            }
+            for arm in arms {
+                let mut arm_shadow = shadowed.clone();
+                collect_pattern_bindings(&arm.pattern, &mut arm_shadow);
+                resolve_consts_stmts(&mut arm.body, consts, &mut arm_shadow);
+            }
+        }
+        Expr::With { object, updates } => {
+            resolve_consts_expr(object, consts, shadowed);
+            for (_, val) in updates {
+                resolve_consts_expr(val, consts, shadowed);
+            }
+        }
+        Expr::Ternary {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            resolve_consts_expr(condition, consts, shadowed);
+            resolve_consts_expr(then_expr, consts, shadowed);
+            resolve_consts_expr(else_expr, consts, shadowed);
+        }
+        Expr::MakeClosure { captures, .. } => {
+            for cap in captures {
+                resolve_consts_expr(cap, consts, shadowed);
+            }
+        }
+        Expr::Field { object, .. } | Expr::Index { object, .. } => {
+            resolve_consts_expr(object, consts, shadowed);
+        }
+        Expr::Todo(inner) | Expr::Panic(inner) => resolve_consts_expr(inner, consts, shadowed),
+        Expr::Literal(_) => {}
     }
 }
 
