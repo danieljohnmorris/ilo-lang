@@ -682,6 +682,7 @@ fn runtime_error_parity_for_list_range_and_mod_edge_cases() {
 fn rust_backend_slc_fmt2_default_on_err_and_stdin_parity() {
     let pure_src = r#"
 make-list>R (L t) t; ~["ok"]
+maybe-num>O n; nil
 main>t /io
   s = "hello world"
   a = slc s 0 5
@@ -697,7 +698,10 @@ main>t /io
   t-err = default-on-err (^"bad") "fallback"
   t-err-prnt = default-on-err (^"bad") (prnt "fallback2")
   from-make = default-on-err (make-list()) (prnt [])
-  cat [a b c (cat xs ",") (cat ys ",") (str (len empty-slc)) f1 f2 (str n1) (str n2) t-err t-err-prnt (str (len from-make))] "|"
+  mm = mmap
+  mval = prnt (?h true 1 (maybe-num()))
+  mm = mset mm "k" mval
+  cat [a b c (cat xs ",") (cat ys ",") (str (len empty-slc)) f1 f2 (str n1) (str n2) t-err t-err-prnt (str (len from-make)) (str (len mm))] "|"
 "#;
     assert_vm_and_rs_eq("slc_fmt2_default", pure_src, &[]);
 

@@ -1863,7 +1863,6 @@ impl<'a> FnEmitter<'a> {
                         "mget-or" if args.len() == 3 => {
                             self.infer_quick_expr_ty(&args[2], local_env)
                         }
-                        "prnt" if args.len() == 1 => self.infer_quick_expr_ty(&args[0], local_env),
                         _ => None,
                     }
                 };
