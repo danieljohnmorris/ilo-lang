@@ -23,7 +23,7 @@
 - Lambdas: `|x| x * 2` or `|acc, x| acc + x` (closures capture outer bindings automatically).
 
 ## Canonical Builtins (single name per operation, no aliases)
-- I/O & format: `print(x)`, `format("x={} y={:.2f}", a, b)`, `fmt2(x, decimals)`, `to_str(x)`, `parse_num(s)` -> `Result<num, text>`, `rdin()` -> `Result<text, text>` (all stdin), `rdinl()` -> `Result<List<text>, text>` (stdin lines).
+- I/O & format: `ilo` auto-prints `main()`'s return value (return the final text directly from `main()` WITHOUT also calling `print(out)`, or stdout will print twice). Builtins: `print(x)`, `format("x={} y={:.2f}", a, b)`, `fmt2(x, decimals)`, `to_str(x)`, `parse_num(s)` -> `Result<num, text>`, `rdin()` -> `Result<text, text>` (all stdin), `rdinl()` -> `Result<List<text>, text>` (stdin lines).
 - Strings: `split(s, sep)`, `join(xs, sep)`, `trim(s)`, `upper(s)`, `lower(s)`, `contains(s, sub)`, `len(s)`, `slice(s, start, end)` (end `-1` = to end), `regex_sub(pat, repl, s)` (or `join(split(s, old), new)` for literal replace).
 - Lists: `[1, 2, 3]`, `len(xs)`, `xs[i]` or `at(xs, i)` (negative from end), `range(start, end)`, `map(|x| ..., xs)`, `filter(|x| ..., xs)`, `fold(|acc, x| ..., xs, init)`, `sum(xs)`, `sort(xs)`, `rsort(xs)`, `reverse(xs)`, `unique(xs)`, `take(n, xs)`, `slice(xs, a, b)`, `zip(xs, ys)`, `flat_list(xss)`, `avg_list(xs)`.
 - Maps: `map_new()`, `map_set(m, k, v)` (returns updated map — rebind `m = map_set(m, k, v);`), `map_get(m, k)` -> `Option<V>`, `map_get_or(m, k, def)`, `map_has(m, k)`, `map_del(m, k)`, `map_keys(m)`, `map_vals(m)`, `map_pairs(m)`.
@@ -53,8 +53,6 @@ fn classify(lines: List<text>) -> text {
 }
 
 fn main() -> text /io {
-  let out = classify(["east,10.5", "west,4", "east,2.5"]);
-  print(out);
-  out
+  classify(["east,10.5", "west,4", "east,2.5"])
 }
 ```

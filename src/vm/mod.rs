@@ -632,6 +632,123 @@ pub(crate) const OP_PANIC_UNWRAP: u8 = 164;
 // the number of bytes written.
 pub(crate) const OP_PRNT_U32_LE: u8 = 196;
 
+/// Opcodes whose destination register `R[A]` is guaranteed to be a NanVal number.
+/// Shared by both Cranelift JIT and Cranelift AOT pre-pass and post-instruction
+/// F64 shadow synchronization so `cur_num`/`f64_vars` can never desync.
+#[cfg(feature = "cranelift")]
+pub(crate) fn is_guaranteed_num_write_op(op: u8) -> bool {
+    matches!(
+        op,
+        OP_ADD_NN
+            | OP_SUB_NN
+            | OP_MUL_NN
+            | OP_DIV_NN
+            | OP_ADDK_N
+            | OP_SUBK_N
+            | OP_MULK_N
+            | OP_DIVK_N
+            | OP_LEN
+            | OP_LEN_HAS_K_COUNT
+            | OP_ABS
+            | OP_MIN
+            | OP_MAX
+            | OP_FLR
+            | OP_CEL
+            | OP_ROU
+            | OP_RND0
+            | OP_RND2
+            | OP_RNDN
+            | OP_NOW
+            | OP_NOWMS
+            | OP_MOD
+            | OP_FMOD
+            | OP_CLAMP
+            | OP_POW
+            | OP_SQRT
+            | OP_LOG
+            | OP_EXP
+            | OP_SIN
+            | OP_COS
+            | OP_TAN
+            | OP_LOG10
+            | OP_LOG2
+            | OP_ASIN
+            | OP_ACOS
+            | OP_ATAN
+            | OP_ATAN2
+            | OP_MEDIAN
+            | OP_MIN_LST
+            | OP_MAX_LST
+            | OP_QUANTILE
+            | OP_STDEV
+            | OP_VARIANCE
+            | OP_SUM
+            | OP_AVG
+            | OP_DOT
+            | OP_DET
+            | OP_ORD
+            | OP_PROD
+    )
+}
+
+/// Probe the exact byte offsets `(len_offset, data_ptr_offset)` of the `Vec<NanVal>`
+/// fields inside `HeapObj::List` for the active Rust compiler and target ABI.
+///
+/// Using a two-sample probe with distinct `(len, cap)` pairs guarantees we never
+/// confuse `Vec::len` with `Vec::cap` or the enum discriminant regardless of rustc's
+/// field-reordering decisions across targets/versions.
+#[cfg(feature = "cranelift")]
+pub(crate) fn heap_list_offsets() -> (i32, i32) {
+    static OFFSETS: std::sync::OnceLock<(i32, i32)> = std::sync::OnceLock::new();
+    *OFFSETS.get_or_init(|| {
+        let mut v1: Vec<NanVal> = Vec::with_capacity(17);
+        v1.push(NanVal::number(1.0));
+        v1.push(NanVal::number(2.0));
+        v1.push(NanVal::number(3.0));
+        let p1 = v1.as_ptr() as usize;
+        let l1 = v1.len();
+
+        let mut v2: Vec<NanVal> = Vec::with_capacity(29);
+        for k in 0..5 {
+            v2.push(NanVal::number(k as f64));
+        }
+        let p2 = v2.as_ptr() as usize;
+        let l2 = v2.len();
+
+        let o1 = HeapObj::List(v1);
+        let o2 = HeapObj::List(v2);
+        let word_sz = std::mem::size_of::<usize>();
+        let n_words = std::mem::size_of::<HeapObj>() / word_sz;
+        // SAFETY: `HeapObj` is word-aligned and fully readable as raw `usize` words
+        // for layout probing while `o1` and `o2` remain live on the stack.
+        let w1 =
+            unsafe { std::slice::from_raw_parts((&o1 as *const HeapObj).cast::<usize>(), n_words) };
+        let w2 =
+            unsafe { std::slice::from_raw_parts((&o2 as *const HeapObj).cast::<usize>(), n_words) };
+
+        let len_matches: Vec<usize> = (0..n_words)
+            .filter(|&idx| w1[idx] == l1 && w2[idx] == l2)
+            .collect();
+        let ptr_matches: Vec<usize> = (0..n_words)
+            .filter(|&idx| w1[idx] == p1 && w2[idx] == p2)
+            .collect();
+        assert_eq!(
+            len_matches.len(),
+            1,
+            "failed to uniquely locate Vec::len inside HeapObj::List"
+        );
+        assert_eq!(
+            ptr_matches.len(),
+            1,
+            "failed to uniquely locate Vec::data_ptr inside HeapObj::List"
+        );
+        let len_off = (len_matches[0] * word_sz) as i32;
+        let ptr_off = (ptr_matches[0] * word_sz) as i32;
+        assert_ne!(len_off, ptr_off);
+        (len_off, ptr_off)
+    })
+}
+
 /// Builtins eligible for tree-bridge dispatch when no specialised VM opcode
 /// matches the call shape. The list is deliberately narrow: it covers the
 /// regex/format/file-format family that has no FnRef args, so NanVal↔Value

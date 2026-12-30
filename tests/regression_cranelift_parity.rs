@@ -268,3 +268,45 @@ fn mset_accumulator_with_list_append_cross_engine() {
         "3 500",
     );
 }
+
+#[test]
+fn sum_div_and_stddev_cross_engine() {
+    // Regression test for Cranelift AOT/JIT f64_vars shadow desync after OP_SUM
+    // (previously `s = sum xs; mean = / s n` left `f64_vars[s] = 0.0`, producing
+    // wrong `mean` and `stddev` in AOT).
+    assert_all_engines(
+        "sum-div-stddev",
+        concat!(
+            "main>t;\n",
+            "xs=[10, 12, 11, 13, 12, 10, 11, 12, 11, 100];\n",
+            "n=len xs;\n",
+            "mean=/ (sum xs) n;\n",
+            "sq=0;\n",
+            "@x xs{d=- x mean;sq=+ sq (* d d)};\n",
+            "sd=sqrt (/ sq n);\n",
+            "prnt (+ \"mean=\" (+ (fmt2 mean 2) (+ \" sd=\" (fmt2 sd 2))));\n",
+            "\"\"\n",
+        ),
+        "main",
+        "mean=20.20 sd=26.62",
+    );
+}
+
+#[test]
+fn foreach_and_map_over_split_list_with_excess_capacity_cross_engine() {
+    // Regression test for Cranelift AOT reading Vec.cap instead of Vec.len
+    // inside HeapObj::List (`spl` produces a Vec with len=2, cap=4, which
+    // previously caused `map {x> trm x}` to emit 2 trailing `nil` elements).
+    assert_all_engines(
+        "split-map-excess-cap",
+        concat!(
+            "main>t;\n",
+            "sp=spl \" 10, 20\" \",\";\n",
+            "parts=map {x> trm x} sp;\n",
+            "prnt (+ (str (len parts)) (+ \":\" (cat parts \"|\")));\n",
+            "\"\"\n",
+        ),
+        "main",
+        "2:10|20",
+    );
+}

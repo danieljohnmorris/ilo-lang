@@ -1298,16 +1298,8 @@ fn compile_function_body(
                 continue;
             }
             match op {
-                // Guaranteed numeric outputs.
-                OP_ADD_NN | OP_SUB_NN | OP_MUL_NN | OP_DIV_NN
-                | OP_ADDK_N | OP_SUBK_N | OP_MULK_N | OP_DIVK_N
-                | OP_LEN | OP_LEN_HAS_K_COUNT | OP_ABS | OP_MIN | OP_MAX
-                | OP_FLR | OP_CEL | OP_ROU | OP_RND0 | OP_RND2 | OP_RNDN | OP_NOW | OP_NOWMS
-                | OP_MOD | OP_FMOD | OP_CLAMP | OP_POW | OP_SQRT | OP_LOG | OP_EXP | OP_SIN | OP_COS
-                | OP_TAN | OP_LOG10 | OP_LOG2 | OP_ASIN | OP_ACOS | OP_ATAN | OP_ATAN2
-                | OP_MEDIAN | OP_MIN_LST | OP_MAX_LST | OP_QUANTILE
-                | OP_STDEV | OP_VARIANCE | OP_SUM | OP_PROD | OP_AVG | OP_DOT
-                | OP_DET | OP_ORD => {
+                // Guaranteed numeric outputs (single source of truth shared with post-pass).
+                _ if super::is_guaranteed_num_write_op(op) => {
                     num_write[a] = true;
                 }
                 // LOADK: numeric only when the constant itself is a number.
@@ -4398,10 +4390,9 @@ fn compile_function_body(
                     let ptr_mask_c = builder.ins().iconst(I64, PTR_MASK as i64);
                     let ptr = builder.ins().band(bv, ptr_mask_c);
 
-                    // vec_len = *[ptr + 24]  (Vec.len — actual element count)
-                    // SAFETY: TAG_LIST check guarantees ptr points to a live HeapObj::List.
-                    // HeapObj layout: [discriminant(+0), Vec.cap(+8), Vec.data_ptr(+16), Vec.len(+24)]
-                    let vec_len = builder.ins().load(I64, mf_trusted, ptr, 24);
+                    // HeapObj::List layout offsets probed at runtime for the active rustc ABI.
+                    let (vec_len_off, vec_ptr_off) = super::heap_list_offsets();
+                    let vec_len = builder.ins().load(I64, mf_trusted, ptr, vec_len_off);
 
                     // idx_u = (u64) cv interpreted as f64, saturating cast
                     // fcvt_to_uint_sat: NaN → 0, negative → 0, overflow → u64::MAX
@@ -4418,9 +4409,7 @@ fn compile_function_body(
                     builder.switch_to_block(in_bounds_block);
                     builder.seal_block(in_bounds_block);
 
-                    // data_ptr = *[ptr + 16]  (pointer to the Vec's backing heap allocation)
-                    // SAFETY: in-bounds guarantee holds; HeapObj::List layout confirmed.
-                    let data_ptr = builder.ins().load(I64, mf_trusted, ptr, 16);
+                    let data_ptr = builder.ins().load(I64, mf_trusted, ptr, vec_ptr_off);
 
                     // elem_addr = data_ptr + idx_u * 8
                     let eight = builder.ins().iconst(I64, 8i64);
@@ -4541,9 +4530,8 @@ fn compile_function_body(
                     builder.seal_block(load_block);
                     let ptr_mask_c = builder.ins().iconst(I64, PTR_MASK as i64);
                     let ptr = builder.ins().band(bv, ptr_mask_c);
-                    // Vec.len at ptr+24.  SAFETY: TAG_LIST guarantees a live HeapObj::List.
-                    // HeapObj layout: [discriminant(+0), Vec.cap(+8), Vec.data_ptr(+16), Vec.len(+24)]
-                    let vec_len = builder.ins().load(I64, mf_trusted, ptr, 24);
+                    let (vec_len_off, vec_ptr_off) = super::heap_list_offsets();
+                    let vec_len = builder.ins().load(I64, mf_trusted, ptr, vec_len_off);
                     let idx_u = builder.ins().iconst(I64, 0i64);
                     let in_bounds = builder.ins().icmp(ic_ult, idx_u, vec_len);
 
@@ -4552,7 +4540,7 @@ fn compile_function_body(
 
                     builder.switch_to_block(in_bounds_block);
                     builder.seal_block(in_bounds_block);
-                    let data_ptr = builder.ins().load(I64, mf_trusted, ptr, 16);
+                    let data_ptr = builder.ins().load(I64, mf_trusted, ptr, vec_ptr_off);
 
                     // Cache loop invariants for FOREACHNEXT fast path.
                     if let Some(&loop_idx) = foreach_loop_map.get(&(b_idx, c_idx)) {
@@ -4669,8 +4657,8 @@ fn compile_function_body(
                         let bv = builder.use_var(vars[b_idx]);
                         let ptr_mask_c = builder.ins().iconst(I64, PTR_MASK as i64);
                         let ptr = builder.ins().band(bv, ptr_mask_c);
-                        // Vec.len at ptr+24 (aarch64 HeapObj layout: [discriminant, cap, data_ptr, len]).
-                        let vec_len = builder.ins().load(I64, mf_trusted, ptr, 24);
+                        let (vec_len_off, vec_ptr_off) = super::heap_list_offsets();
+                        let vec_len = builder.ins().load(I64, mf_trusted, ptr, vec_len_off);
                         let idx_u = builder.ins().fcvt_to_uint_sat(I64, new_idx_f64);
                         let in_bounds = builder.ins().icmp(ic_ult, idx_u, vec_len);
 
@@ -4679,7 +4667,7 @@ fn compile_function_body(
 
                         builder.switch_to_block(in_bounds_block);
                         builder.seal_block(in_bounds_block);
-                        let data_ptr = builder.ins().load(I64, mf_trusted, ptr, 16);
+                        let data_ptr = builder.ins().load(I64, mf_trusted, ptr, vec_ptr_off);
                         let eight = builder.ins().iconst(I64, 8i64);
                         let byte_off = builder.ins().imul(idx_u, eight);
                         let elem_addr = builder.ins().iadd(data_ptr, byte_off);
@@ -5521,8 +5509,19 @@ fn compile_function_body(
             }
         }
         if !updated_flow && !block_terminated && a_idx < reg_count {
-            cur_num[a_idx] = reg_always_num[a_idx];
-            cur_bool[a_idx] = reg_always_bool[a_idx];
+            if super::is_guaranteed_num_write_op(op)
+                || (reg_always_num[a_idx] && matches!(op, OP_CALL | OP_CALL_OWN1 | OP_TAILCALL))
+            {
+                let mf_sync = cranelift_codegen::ir::MemFlags::new();
+                let v = builder.use_var(vars[a_idx]);
+                let vf = builder.ins().bitcast(F64, mf_sync, v);
+                builder.def_var(f64_vars[a_idx], vf);
+                cur_num[a_idx] = true;
+                cur_bool[a_idx] = false;
+            } else {
+                cur_num[a_idx] = reg_always_num[a_idx];
+                cur_bool[a_idx] = reg_always_bool[a_idx];
+            }
         }
     }
 

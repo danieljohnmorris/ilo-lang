@@ -111,8 +111,10 @@ function runNativeBench({ runs, allowUnsafeHostExec }) {
   const tasks = new Map(hydrateTasks().map((t) => [t.id, t]));
   const matrixRows = readJsonl(path.join(RESULTS_DIR, "matrix_agy_helium.jsonl"));
   const clearFullRows = readJsonl(path.join(RESULTS_DIR, "ilo_clear_fullspec_agy.jsonl"));
+  const clearV2Path = path.join(RESULTS_DIR, "ilo_clear_fullspec_v2_agy.jsonl");
+  const clearV2Rows = fs.existsSync(clearV2Path) ? readJsonl(clearV2Path) : [];
   const byTask = new Map();
-  for (const r of [...matrixRows, ...clearFullRows]) {
+  for (const r of [...matrixRows, ...clearFullRows, ...clearV2Rows]) {
     if (!r.verified || !r.code) continue;
     if (!byTask.has(r.task_id)) byTask.set(r.task_id, []);
     byTask.get(r.task_id).push(r);
@@ -124,30 +126,22 @@ function runNativeBench({ runs, allowUnsafeHostExec }) {
     const cands = byTask.get(taskId) || [];
     const row = { task_id: taskId, ilo_rs_ms: null, ilo_aot_ms: null, rust_ms: null, zig_ms: null, go_ms: null, python_ms: null };
 
-    // Compile all verified ilo / ilo_clear sources for this domain through --rs and Cranelift AOT,
-    // taking the fastest verified native binary per backend.
+    // Compile all verified ilo / ilo_clear sources directly through `ilo build --rs`
+    // and `ilo build` (Cranelift AOT), taking the fastest verified native binary per backend.
     const iloCands = cands.filter((c) => c.language === "ilo" || c.language === "ilo_clear");
     for (const cand of iloCands) {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ilobench2-native-${taskId}-`));
       try {
-        const densePath = path.join(dir, "prog.@");
-        if (cand.language === "ilo_clear") {
-          const clearPath = path.join(dir, "prog.iloc");
-          fs.writeFileSync(clearPath, cand.code);
-          const fmt = runCmd(ILO, ["fmt", "--dense", clearPath], { cwd: dir });
-          if (!fmt.ok) continue;
-          fs.writeFileSync(densePath, fmt.stdout + "\n");
-        } else {
-          fs.writeFileSync(densePath, cand.code);
-        }
+        const srcPath = path.join(dir, cand.language === "ilo_clear" ? "prog.iloc" : "prog.@");
+        fs.writeFileSync(srcPath, cand.code);
         const rsBin = path.join(dir, "prog_rs");
-        const rsComp = runCmd(ILO, ["build", "--rs", densePath, "-o", rsBin], { cwd: dir, timeoutMs: 30000, isCompiler: true });
+        const rsComp = runCmd(ILO, ["build", "--rs", srcPath, "-o", rsBin], { cwd: dir, timeoutMs: 30000, isCompiler: true });
         if (rsComp.ok) {
           const b = benchBinary(rsBin, [], tc.stdin, tc.expected, dir, runs);
           if (b.ok && (row.ilo_rs_ms === null || b.median_ms < row.ilo_rs_ms)) row.ilo_rs_ms = b.median_ms;
         }
         const aotBin = path.join(dir, "prog_aot");
-        const aotComp = runCmd(ILO, ["build", densePath, "-o", aotBin], { cwd: dir, timeoutMs: 30000, isCompiler: true });
+        const aotComp = runCmd(ILO, ["build", srcPath, "-o", aotBin], { cwd: dir, timeoutMs: 30000, isCompiler: true });
         if (aotComp.ok) {
           const b = benchBinary(aotBin, [], tc.stdin, tc.expected, dir, runs);
           if (b.ok && (row.ilo_aot_ms === null || b.median_ms < row.ilo_aot_ms)) row.ilo_aot_ms = b.median_ms;
