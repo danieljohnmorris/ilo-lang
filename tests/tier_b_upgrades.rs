@@ -681,6 +681,18 @@ fn rust_backend_edge_cases_match_vm_semantics() {
         ),
         // Empty list literal in `len []` compiles with concrete Rust type
         ("len_empty", "main>n;len []\n", "0\n"),
+        // `prnt []` preserves caller-required `L t` element type (not forced to `Vec<f64>`)
+        (
+            "prnt_empty_text_list",
+            "f>L t /io;prnt []\nmain>L t /io;f\n",
+            "[]\n[]\n",
+        ),
+        // `len xs` on an empty list before a text append does not prematurely pin `xs` to `Vec<f64>`
+        (
+            "len_then_text_append",
+            "main>L t;xs=[];k=len xs;xs=+=xs \"hi\";xs\n",
+            "[hi]\n",
+        ),
     ];
 
     for (name, src, expected) in cases {

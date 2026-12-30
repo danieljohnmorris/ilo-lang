@@ -823,7 +823,7 @@ impl<'a> FnEmitter<'a> {
                 self.emit_tail_var(&ident, &final_ty, mode, &pad, &mut out);
             }
             Stmt::Return(expr) => {
-                let (code, _) = self.emit_expr(expr, true)?;
+                let (code, _) = self.emit_expr_hint(expr, true, Some(&self.fn_ret.clone()))?;
                 let _ = writeln!(out, "{pad}return {code};");
             }
             Stmt::Break(None) => {
@@ -1075,7 +1075,12 @@ impl<'a> FnEmitter<'a> {
             }
             Stmt::Expr(expr) => {
                 let need_owned = !mode.is_discard();
-                let (code, ty) = self.emit_expr(expr, need_owned)?;
+                let hint = if need_owned {
+                    Some(self.fn_ret.clone())
+                } else {
+                    None
+                };
+                let (code, ty) = self.emit_expr_hint(expr, need_owned, hint.as_ref())?;
                 match mode {
                     TailMode::Discard => {
                         if ty == RustTy::ListUnknown {
@@ -1122,9 +1127,19 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
-    /// Emit an expression. `owned` indicates whether non-Copy references must
-    /// produce an owned value (cloned when reading a local `Ref`).
+    /// Emit an expression without an expected-type hint.
     fn emit_expr(&mut self, expr: &Expr, owned: bool) -> Result<(String, RustTy), BackendError> {
+        self.emit_expr_hint(expr, owned, None)
+    }
+
+    /// Emit an expression with an optional expected-type hint (used to give
+    /// empty list literals `[]` their caller-required element type).
+    fn emit_expr_hint(
+        &mut self,
+        expr: &Expr,
+        owned: bool,
+        expected: Option<&RustTy>,
+    ) -> Result<(String, RustTy), BackendError> {
         match expr {
             Expr::Literal(lit) => match lit {
                 Literal::Number(n) => {
@@ -1170,8 +1185,8 @@ impl<'a> FnEmitter<'a> {
                 else_expr,
             } => {
                 let cond = self.emit_bool_cond(condition, false)?;
-                let (t_code, t_ty) = self.emit_expr(then_expr, owned)?;
-                let (e_code, e_ty) = self.emit_expr(else_expr, owned)?;
+                let (t_code, t_ty) = self.emit_expr_hint(then_expr, owned, expected)?;
+                let (e_code, e_ty) = self.emit_expr_hint(else_expr, owned, expected)?;
                 let res_ty = if t_ty == RustTy::ListUnknown {
                     e_ty
                 } else {
@@ -1184,6 +1199,13 @@ impl<'a> FnEmitter<'a> {
             }
             Expr::List(items) => {
                 if items.is_empty() {
+                    if let Some(RustTy::List(inner)) = expected {
+                        let inner_str = inner.rust_type_str()?;
+                        return Ok((
+                            format!("Vec::<{inner_str}>::new()"),
+                            RustTy::List(inner.clone()),
+                        ));
+                    }
                     return Ok(("Vec::new()".to_string(), RustTy::ListUnknown));
                 }
                 let mut codes = Vec::with_capacity(items.len());
@@ -1229,7 +1251,7 @@ impl<'a> FnEmitter<'a> {
                 if *unwrap != UnwrapMode::None {
                     return Err(unsupported("unwrap_operator"));
                 }
-                self.emit_call(function, args)
+                self.emit_call(function, args, expected)
             }
             Expr::Todo(msg) | Expr::Panic(msg) => {
                 let (code, _) = self.emit_expr(msg, false)?;
@@ -1372,6 +1394,7 @@ impl<'a> FnEmitter<'a> {
         &mut self,
         function: &str,
         args: &[Expr],
+        expected: Option<&RustTy>,
     ) -> Result<(String, RustTy), BackendError> {
         // User-defined function call
         if let Some(sig) = self.fn_sigs.get(function).cloned() {
@@ -1391,7 +1414,7 @@ impl<'a> FnEmitter<'a> {
                 let mut lets = String::new();
                 let mut call_args = vec!["__ilo_out".to_string()];
                 for (arg, (_, pty)) in args.iter().zip(sig.params.iter()) {
-                    let (code, _) = self.emit_expr(arg, !pty.is_copy())?;
+                    let (code, _) = self.emit_expr_hint(arg, !pty.is_copy(), Some(pty))?;
                     let tmp = self.fresh_tmp("arg");
                     let ty_str = pty.rust_type_str()?;
                     let _ = write!(lets, "let {tmp}: {ty_str} = {code}; ");
@@ -1408,7 +1431,7 @@ impl<'a> FnEmitter<'a> {
             }
             let mut emitted_args = Vec::with_capacity(args.len());
             for (arg, (_, pty)) in args.iter().zip(sig.params.iter()) {
-                let (code, _) = self.emit_expr(arg, !pty.is_copy())?;
+                let (code, _) = self.emit_expr_hint(arg, !pty.is_copy(), Some(pty))?;
                 emitted_args.push(code);
             }
             return Ok((
@@ -1534,8 +1557,11 @@ impl<'a> FnEmitter<'a> {
                 match ty {
                     RustTy::List(_) => Ok((format!("(({a}).len() as f64)"), RustTy::Num)),
                     RustTy::ListUnknown => {
+                        // Do NOT pin a local `Ref` to `Vec<f64>` here — a subsequent
+                        // push (e.g. `xs = += xs "hi"`) may constrain it to `Vec<String>`.
+                        // Only pin standalone unconstrained expressions like `len []`.
                         if matches!(&args[0], Expr::Ref(_)) {
-                            Ok((format!("__ilo_len_f64(&({a}))"), RustTy::Num))
+                            Ok((format!("(({a}).len() as f64)"), RustTy::Num))
                         } else {
                             Ok((
                                 format!("{{ let __l: Vec<f64> = ({a}); __l.len() as f64 }}"),
@@ -1548,7 +1574,8 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             ("sum", 1) => {
-                let (a, ty) = self.emit_expr(&args[0], false)?;
+                let num_list = RustTy::List(Box::new(RustTy::Num));
+                let (a, ty) = self.emit_expr_hint(&args[0], false, Some(&num_list))?;
                 match ty {
                     RustTy::List(inner) if *inner == RustTy::Num => {
                         Ok((format!("({a}).iter().copied().sum::<f64>()"), RustTy::Num))
@@ -1570,13 +1597,19 @@ impl<'a> FnEmitter<'a> {
             }
             ("prnt", 1) => {
                 // Evaluate argument into a temporary before borrowing `__ilo_out`
-                // so nested calls like `prnt (prnt 5)` compile cleanly.
-                let (a, ty) = self.emit_expr(&args[0], true)?;
+                // so nested calls like `prnt (prnt 5)` compile cleanly. Propagate
+                // `expected` so `f>L t /io;prnt []` preserves `Vec<String>`.
+                let (a, ty) = self.emit_expr_hint(&args[0], true, expected)?;
                 let tmp = self.fresh_tmp("prnt");
                 if ty == RustTy::ListUnknown {
+                    let target_ty = match expected {
+                        Some(t @ RustTy::List(_)) => t.clone(),
+                        _ => RustTy::List(Box::new(RustTy::Num)),
+                    };
+                    let ty_str = target_ty.rust_type_str()?;
                     Ok((
-                        format!("{{ let {tmp}: Vec<f64> = ({a}); __ilo_prnt(__ilo_out, {tmp}) }}"),
-                        RustTy::List(Box::new(RustTy::Num)),
+                        format!("{{ let {tmp}: {ty_str} = ({a}); __ilo_prnt(__ilo_out, {tmp}) }}"),
+                        target_ty,
                     ))
                 } else {
                     Ok((
@@ -1586,7 +1619,8 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             ("prnt-u32-le", 1) => {
-                let (a, ty) = self.emit_expr(&args[0], false)?;
+                let num_list = RustTy::List(Box::new(RustTy::Num));
+                let (a, ty) = self.emit_expr_hint(&args[0], false, Some(&num_list))?;
                 if !matches!(ty, RustTy::List(ref inner) if **inner == RustTy::Num)
                     && ty != RustTy::ListUnknown
                 {
