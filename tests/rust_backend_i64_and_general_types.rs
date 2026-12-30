@@ -695,8 +695,9 @@ main>t /io
   n1 = default-on-err (num "42") (prnt 99)
   n2 = default-on-err (num "bad") -1
   t-err = default-on-err (^"bad") "fallback"
+  t-err-prnt = default-on-err (^"bad") (prnt "fallback2")
   from-make = default-on-err (make-list()) (prnt [])
-  cat [a b c (cat xs ",") (cat ys ",") (str (len empty-slc)) f1 f2 (str n1) (str n2) t-err (str (len from-make))] "|"
+  cat [a b c (cat xs ",") (cat ys ",") (str (len empty-slc)) f1 f2 (str n1) (str n2) t-err t-err-prnt (str (len from-make))] "|"
 "#;
     assert_vm_and_rs_eq("slc_fmt2_default", pure_src, &[]);
 

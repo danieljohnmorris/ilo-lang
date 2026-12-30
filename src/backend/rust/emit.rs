@@ -1863,6 +1863,7 @@ impl<'a> FnEmitter<'a> {
                         "mget-or" if args.len() == 3 => {
                             self.infer_quick_expr_ty(&args[2], local_env)
                         }
+                        "prnt" if args.len() == 1 => self.infer_quick_expr_ty(&args[0], local_env),
                         _ => None,
                     }
                 };
@@ -5031,10 +5032,38 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             ("default-on-err", 2) => {
-                // Infer a fallback type hint without codegen so `Expr::Err` in `args[0]`
-                // gets the right `Ok` type, while `args[1]` still receives the concrete
-                // `ok_ty` from `args[0]` (needed for `prnt []` / `[]` / `nil` fallbacks).
-                // Runtime evaluation order remains strictly left-to-right (`__r`, then `__d`).
+                // Runtime evaluation order is strictly left-to-right (`__r`, then `__d`).
+                // When `args[0]` is a bare `Expr::Err(_)` it has no intrinsic `Ok` type,
+                // so emit `args[1]` first to recover the concrete `Ok` type for `args[0]`.
+                // Otherwise infer a non-codegen hint for `args[0]` and pass `args[0]`'s
+                // concrete `ok_ty` into `args[1]` (so `prnt []` / `[]` / `nil` fallbacks
+                // inherit the exact element type).
+                let r_tmp = self.fresh_tmp("doe_r");
+                let d_tmp = self.fresh_tmp("doe_d");
+                if matches!(&args[0], Expr::Err(_)) {
+                    let (def, dty) = self.emit_expr_hint(&args[1], true, expected)?;
+                    let ok_hint = expected.cloned().or_else(|| {
+                        if matches!(dty, RustTy::ListUnknown | RustTy::NilUnknown) {
+                            None
+                        } else {
+                            Some(dty.clone())
+                        }
+                    });
+                    let res_hint =
+                        ok_hint.map(|ok| RustTy::Result(Box::new(ok), Box::new(RustTy::Text)));
+                    let (r, rty) = self.emit_expr_hint(&args[0], true, res_hint.as_ref())?;
+                    let ok_ty = match rty {
+                        RustTy::Result(ok, _) => *ok,
+                        _ => return Err(unsupported("default_on_err_non_result")),
+                    };
+                    let def_c = coerce_expr(def, &dty, &ok_ty)?;
+                    return Ok((
+                        format!(
+                            "{{ let {r_tmp} = ({r}); let {d_tmp} = ({def_c}); match {r_tmp} {{ Ok(__v) => __v, Err(_) => {d_tmp} }} }}"
+                        ),
+                        ok_ty,
+                    ));
+                }
                 let mut flat_env: HashMap<String, RustTy> = HashMap::new();
                 for sc in &self.scopes {
                     for (k, v) in sc {
@@ -5054,8 +5083,6 @@ impl<'a> FnEmitter<'a> {
                 };
                 let (def, dty) = self.emit_expr_hint(&args[1], true, Some(&ok_ty))?;
                 let def_c = coerce_expr(def, &dty, &ok_ty)?;
-                let r_tmp = self.fresh_tmp("doe_r");
-                let d_tmp = self.fresh_tmp("doe_d");
                 Ok((
                     format!(
                         "{{ let {r_tmp} = ({r}); let {d_tmp} = ({def_c}); match {r_tmp} {{ Ok(__v) => __v, Err(_) => {d_tmp} }} }}"
