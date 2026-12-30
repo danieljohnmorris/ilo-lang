@@ -106,3 +106,28 @@ Re-running `ilo_clear` across all 6 domains with the official `ilo -ai --clear` 
 | Avg Reasoning Tokens (`T6`) | 5,181 | **3,574** | **-31%** |
 | Median VM Exec ms | 5.27 ms | **4.13 ms** | **-22%** |
 
+---
+
+## 5. Reproducing All Measurements
+
+- **Oracle & toolchain self-test (no model calls, no untrusted execution):**
+  ```bash
+  node bench/ilobench_v2/run.mjs self-test
+  ```
+- **Exact `o200k_base` & `cl100k_base` token counts and aggregate metrics (Sections 1, 2, 4):**
+  ```bash
+  node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/matrix_agy_helium.jsonl
+  node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/ilo_clear_fullspec_agy.jsonl
+  node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/ablation_agy.jsonl
+  ```
+- **9-run native backend timings across all 6 saved verified domains (Section 3, run inside an isolated container/VM — compiles saved `ilo`/`ilo_clear` sources via `ilo build --rs` & `ilo build`, plus saved Rust, Zig, Go, and Python sources, verifying exact stdout on every timed run):**
+  ```bash
+  node bench/ilobench_v2/reproduce.mjs native --runs 9 --allow-unsafe-host-exec
+  ```
+- **Fresh live runs (`ilo`/`ilo_clear` run sandboxed by default; non-ilo host languages require `--allow-unsafe-host-exec` inside an isolated container/VM):**
+  ```bash
+  MODELS=agy_helium LANGUAGES=ilo,ilo_clear node bench/ilobench_v2/run.mjs run
+  MODELS=agy_helium PROMPT_MODES=zero,minimal,full node bench/ilobench_v2/run.mjs ablation
+  ```
+  *(Note: The saved `ablation_*.jsonl` files in `bench/results/ilobench_v2/` were recorded prior to updating the minimal-primer formatting example to `fmt2 x 2` / `fmt2(x, 2)`.)*
+
