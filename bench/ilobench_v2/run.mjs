@@ -338,7 +338,14 @@ if (isMain) {
       const langs = (process.env.LANGUAGES || "ilo,ilo_clear").split(",").filter(Boolean);
       for (const modelKey of modelKeys) {
         for (const langKey of langs) {
-          if (!avail[langKey]) continue;
+          if (!avail[langKey]) {
+            console.log(`[SKIP] ${langKey} (toolchain not installed)`);
+            continue;
+          }
+          if (!LANGUAGES[langKey]?.sandboxed && !ALLOW_UNSAFE_HOST_EXEC) {
+            console.log(`[SKIP] ${langKey} (untrusted host exec disabled; pass --allow-unsafe-host-exec inside an isolated container/VM)`);
+            continue;
+          }
           for (const promptMode of promptModes) {
             for (const task of selectedTasks) {
               jobs.push({ task, langKey, modelKey, promptMode });
