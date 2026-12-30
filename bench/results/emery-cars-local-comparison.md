@@ -33,6 +33,20 @@ Measured using `emery-cars/count.py` rules (non-blank, non-comment lines; `tikto
 
 ## Runtime Comparison (`n=15` Interleaved Runs, Same Host)
 
+### Measurement Method & Baseline Definition
+
+- **Harness**: Python `time.perf_counter()` around `subprocess.run(cmd, stdout=subprocess.PIPE, check=True)` capturing all `885,248` bytes of stdout per run, with 1 warmup invocation followed by `n=15` interleaved rounds across all targets so host frequency/thermal state is shared equally.
+- **What is timed**: Full process wall-clock time including OS process startup and stdout capture. Ahead-of-time binaries (`emery1`, `rust1`, `ilo1_rs`, `ilo1_aot`) are compiled once before timing; interpreted/JIT commands (`ruby --disable-gems ruby/car1.rb`, `ilo run --jit car.@`, `ilo run car.@`) include runtime/JIT startup per invocation.
+- **Commands timed**:
+  - `Emery (car1)`: `build/emery1` (compiled via `rustc --edition 2024 -C opt-level=3 -C codegen-units=1`)
+  - `Rust (car1)`: `build/rust1` (compiled via `rustc --edition 2024 -C opt-level=3 -C codegen-units=1`)
+  - `ilo build --rs`: `build/ilo1_rs` (compiled via `ilo build car.@ --rs -o build/ilo1_rs`)
+  - `ilo build (AOT)`: `build/ilo1_aot` (compiled via `ilo build car.@ -o build/ilo1_aot`)
+  - `Ruby (car1)`: `ruby --disable-gems ruby/car1.rb`
+  - `ilo run --jit`: `target/release/ilo run --jit car.@`
+  - `ilo run (VM)`: `target/release/ilo run car.@`
+- **Prior baseline (`120.04 ms` median)**: `ilo build` Cranelift AOT binary on commit `9afbfc0e` (PR #845, using `OP_CALL_BUILTIN_TREE` tree-bridge for `prnt-u32-le`, prior to native buffered `OP_PRNT_U32_LE` and `ilo build --rs` in PR #847 / `2794ee95`). Speedup ratios below divide `120.04 ms` by the new warm-boost median.
+
 ### Compiled Binaries & Ruby (warm-boost interleaved, `n=15`)
 
 | Target | Min | Median | Mean | Speedup vs Before (`120.04 ms`) |
