@@ -99,7 +99,7 @@ Re-running `ilo_clear` across all 6 domains with `ilo -ai --clear` (`clear-spec.
 - **v2 (`ilo_clear_fullspec_v2_agy.jsonl`)**: fixed `clear-spec.md` to return text directly from `main()` without duplicate `print(out)` + direct `.iloc` support in `ilo build` / `ilo build --rs`.
 
 | Metric (`ilo_clear`, 6 domains) | Initial (ad-hoc prompt) | `ilo -ai --clear` (v1) | **`ilo -ai --clear` (v2)** | Total Change |
-|---|---:|---:|---:|---:|
+|---|---:|---:|---:|---:|---:|
 | Verified | 6/6 | 6/6 | **6/6 (100%)** | maintained |
 | First-Pass Verified | 0/6 | 0/6 | **6/6 (100%)** | **0/6 → 6/6** |
 | Avg Repairs | 1.83 | 1.00 | **0.00** | **-100%** |

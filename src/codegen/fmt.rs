@@ -279,7 +279,9 @@ fn fmt_inline_lambda(
     let user_params = &lam.params[..lam.params.len() - num_captures];
     let body_str = fmt_body_dense_ctx(lam.body, lifted, visiting);
     visiting.remove(name);
-    let all_any = user_params.iter().all(|p| p.ty == Type::Any) && *lam.return_type == Type::Any;
+    let all_any = !user_params.is_empty()
+        && user_params.iter().all(|p| p.ty == Type::Any)
+        && *lam.return_type == Type::Any;
     if all_any {
         let names: Vec<&str> = user_params.iter().map(|p| p.name.as_str()).collect();
         Some(format!("{{{}> {}}}", names.join(" "), body_str))

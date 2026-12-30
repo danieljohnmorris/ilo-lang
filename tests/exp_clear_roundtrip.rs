@@ -444,4 +444,36 @@ fn clear_fmt_dense_inlines_closures_and_variadic_fmt_and_build_accepts_iloc() {
         assert!(aot_run.status.success());
         assert_eq!(String::from_utf8_lossy(&aot_run.stdout).trim(), "sum=9");
     }
+
+    // 4. Zero-parameter lambda formats as `(>_;42)`, not invalid `{> 42}`, and re-parses cleanly
+    let zero_lam_path = td.path().join("zero_lam.@");
+    std::fs::write(&zero_lam_path, "apply g:F n>n;g()\nmain>n;apply (>_;42)\n").unwrap();
+    let zero_fmt = Command::new(ilo_bin())
+        .args(["fmt", "--dense", zero_lam_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(zero_fmt.status.success());
+    let zero_dense = String::from_utf8_lossy(&zero_fmt.stdout);
+    assert!(
+        zero_dense.contains("(>_;42)") && !zero_dense.contains("{>"),
+        "expected paren form (>_;42) for zero-param lambda, got:\n{zero_dense}"
+    );
+    let tokens = ilo::lexer::lex(&zero_dense).expect("zero-param lambda dense output must lex");
+    let spans: Vec<_> = tokens
+        .into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                ilo::ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (_, parse_errs) = ilo::parser::parse(spans);
+    assert!(
+        parse_errs.is_empty(),
+        "re-parsing zero-param lambda failed:\n{zero_dense}\n{parse_errs:?}"
+    );
 }
