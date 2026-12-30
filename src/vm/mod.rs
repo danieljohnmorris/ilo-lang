@@ -4871,8 +4871,8 @@ impl RegCompiler {
                             self.reg_is_num[ra as usize] = true;
                             return ra;
                         }
-                        (Builtin::Between, 3) => {
-                            // between v lo hi → (v >= lo) && (v <= hi), short-circuiting.
+                        (Builtin::Within, 3) => {
+                            // within v lo hi → (v >= lo) && (v <= hi), short-circuiting.
                             let rv = self.compile_expr(&args[0]);
                             let rlo = self.compile_expr(&args[1]);
                             let rhi = self.compile_expr(&args[2]);

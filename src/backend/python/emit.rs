@@ -931,7 +931,7 @@ fn emit_expr(out: &mut String, level: usize, expr: &Expr) -> String {
                     emit_expr(out, level, &args[0])
                 );
             }
-            if function == "between" && args.len() == 3 {
+            if function == "within" && args.len() == 3 {
                 return format!(
                     "(lambda __v, __lo, __hi: __lo <= __v <= __hi)({}, {}, {})",
                     emit_expr(out, level, &args[0]),
@@ -1042,7 +1042,10 @@ fn emit_expr(out: &mut String, level: usize, expr: &Expr) -> String {
                 BinOp::FloorDiv => {
                     let l = emit_expr(out, level, left);
                     let r = emit_expr(out, level, right);
-                    return format!("float(__import__('math').floor(({}) / ({})))", l, r);
+                    return format!(
+                        "(lambda __q: float(__import__('math').floor(__q)) if __import__('math').isfinite(__q) else __q)(({}) / ({}))",
+                        l, r
+                    );
                 }
                 BinOp::Equals => "==",
                 BinOp::NotEquals => "!=",

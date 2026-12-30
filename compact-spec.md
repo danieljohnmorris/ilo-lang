@@ -18,7 +18,7 @@ MAPS: mmap (empty). mset m k v. mget m k (nil on miss). mget-or m k default. mha
 
 STRINGS: spl s sep. cat xs sep (join list). + a b (concat text). len s. has s sub. trm s. upr s. lwr s. num s (text to R n t). str x (to text).
 
-MATH: abs min max mod fmod flr cel rou. rou x digits rounds to N dp. clamp x lo hi. between v lo hi (lo<=v<=hi). pow b e. sqrt. Constants: pi tau e.
+MATH: abs min max mod fmod flr cel rou. rou x digits rounds to N dp. clamp x lo hi. within v lo hi (lo<=v<=hi). pow b e. sqrt. Constants: pi tau e.
 
 CONTROL FLOW: Ternary: ?h cond then else. Match: ?x{"lit":body;42:body;~v:ok-bind;^e:err-bind;_:else}. Loop: @x xs{body}. Early return: guard cond val (exits function). ret val (exits from any depth). Break: brk. Continue: cnt. Cleanup: defer expr (runs when the enclosing block exits — normal, ret, brk, cnt or error), errdefer expr (error exit only). Both are block-scoped and fire once per block entry, LIFO within a block; reserved, cannot be binding names.
 

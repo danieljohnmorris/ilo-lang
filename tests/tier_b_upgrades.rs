@@ -294,14 +294,14 @@ fn prnt_u32_le_writes_raw_little_endian_bytes_to_stdout() {
 }
 
 #[test]
-fn token_density_hex_floor_div_val_const_and_between_cross_engine() {
+fn token_density_hex_floor_div_val_const_and_within_cross_engine() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dense.@");
     let src = "\
 val red=0xe31927;off=-3;lim=10
 f x:n>n
   q=// x 2
-  in-rng=between q off lim
+  in-rng=within q off lim
   ?in-rng (+ red q) 0
 shadow x:n>n
   red=+ x 1
@@ -311,7 +311,7 @@ main>n
 ";
     std::fs::write(&path, src).unwrap();
 
-    // Expected: f(7) => q = floor(7/2) = 3, between(3, -3, 10) = true => 0xe31927 + 3 = 14883114
+    // Expected: f(7) => q = floor(7/2) = 3, within(3, -3, 10) = true => 0xe31927 + 3 = 14883114
     //           shadow(5) => local `red` shadows top-level `val red` => 6
     //           total = 14883120
     let expected = "14883120";
@@ -373,14 +373,10 @@ main>n
     let tree_val = ilo::interpreter::run(&prog, Some("main"), vec![]).unwrap();
     assert_eq!(tree_val.to_string(), expected);
 
-    // Verify ilo build --py emits working Python for `val`, `between`, and float `// 1 0.1 == 10`
+    // Verify ilo build --py emits working Python for `val`, `within`, and float `// 1 0.1 == 10`
     let py_src = dir.path().join("py_test.@");
     let py_out = dir.path().join("py_test.py");
-    std::fs::write(
-        &py_src,
-        "val k=10\nmain>n;?h (between (// 1 0.1) k k) k 0\n",
-    )
-    .unwrap();
+    std::fs::write(&py_src, "val k=10\nmain>n;?h (within (// 1 0.1) k k) k 0\n").unwrap();
     let build_py = Command::new(ilo_bin())
         .args([
             "build",
