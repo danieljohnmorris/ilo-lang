@@ -572,19 +572,82 @@ fn find_libilo_a() -> Result<String, String> {
 /// Platform-specific linker flags for linking the static library.
 fn platform_linker_flags() -> Vec<&'static str> {
     if cfg!(target_os = "macos") {
-        vec![
-            "-lm",
-            "-liconv",
-            "-framework",
-            "CoreFoundation",
-            "-framework",
-            "Security",
-            "-framework",
-            "SystemConfiguration",
-        ]
+        // `-dead_strip` removes unused object sections from `libilo.a`.
+        // Omitting Apple frameworks by default avoids ~3 ms of dyld startup
+        // overhead per launch; `link_aot_objects` retries with
+        // `-framework CoreFoundation` only if the link references `_CF*`
+        // timezone symbols.
+        vec!["-Wl,-dead_strip", "-lm", "-liconv"]
     } else {
-        vec!["-lm", "-ldl", "-lpthread"]
+        vec!["-Wl,--gc-sections", "-lm", "-ldl", "-lpthread"]
     }
+}
+
+/// Link one or more object files against `libilo.a` into `output_path`.
+fn link_aot_objects(obj_paths: &[&str], output_path: &str, libilo_dir: &str) -> Result<(), String> {
+    let run_cc = |extra_flags: &[&str]| -> Result<std::process::Output, String> {
+        let mut cmd = std::process::Command::new("cc");
+        for obj in obj_paths {
+            cmd.arg(obj);
+        }
+        cmd.arg("-o")
+            .arg(output_path)
+            .arg(format!("-L{libilo_dir}"))
+            .arg("-lilo");
+        for flag in platform_linker_flags() {
+            cmd.arg(flag);
+        }
+        for flag in extra_flags {
+            cmd.arg(flag);
+        }
+        cmd.output().map_err(|e| format!("failed to run cc: {e}"))
+    };
+
+    let first = run_cc(&[])?;
+    if first.status.success() {
+        return Ok(());
+    }
+    if cfg!(target_os = "macos") {
+        let stderr = String::from_utf8_lossy(&first.stderr);
+        if stderr.contains("_CF") {
+            let retry = run_cc(&["-framework", "CoreFoundation"])?;
+            if retry.status.success() {
+                return Ok(());
+            }
+            return Err(format!(
+                "linker failed with exit code: {}: {}",
+                retry.status,
+                String::from_utf8_lossy(&retry.stderr)
+            ));
+        }
+    }
+    Err(format!(
+        "linker failed with exit code: {}: {}",
+        first.status,
+        String::from_utf8_lossy(&first.stderr)
+    ))
+}
+
+/// Returns true iff any chunk in `program` executes an opcode that relies on
+/// `ACTIVE_PROGRAM`, `ACTIVE_AST_PROGRAM`, or `ACTIVE_FUNC_NAMES` TLS slots
+/// populated by `ilo_aot_publish_program`.
+fn program_needs_aot_blob(program: &CompiledProgram) -> bool {
+    for chunk in &program.chunks {
+        let mut i = 0;
+        while i < chunk.code.len() {
+            let inst = chunk.code[i];
+            let op = (inst >> 24) as u8;
+            match op {
+                OP_CALL_DYN | OP_CALL_BUILTIN_TREE | OP_LOADFN | OP_MAKE_CLOSURE
+                | OP_GRP_BY_KEY | OP_SRT_BY_KEY | OP_UNIQ_BY_KEY | OP_UNIQBY | OP_PARTITION => {
+                    return true;
+                }
+                OP_CLAMP | OP_RGXSUB | OP_PADLC | OP_PADRC => i += 2,
+                _ => i += 1,
+            }
+        }
+    }
+    false
 }
 
 // ── Compile to binary ───────────────────────────────────────────────
@@ -738,7 +801,11 @@ pub fn compile_to_binary(
     // dogfood run 2026-05-21. When adding a new HOF that may call back into
     // user code, always verify it reads ACTIVE_PROGRAM before dereferencing
     // the TLS pointer and returns TAG_NIL (not UB) when the guard fires.
-    let program_blob = super::aot_blob::serialize_program(program)?;
+    let program_blob = if program_needs_aot_blob(program) {
+        super::aot_blob::serialize_program(program)?
+    } else {
+        Vec::new()
+    };
 
     // Resolve per-param list-ness for the entry function from the retained
     // AST. We need this so `main args:L t` (or any param typed `L _`) is
@@ -780,21 +847,7 @@ pub fn compile_to_binary(
         .to_string();
 
     // Link: user.o + libilo.a + system libs
-    let mut link_cmd = std::process::Command::new("cc");
-    link_cmd
-        .arg(&obj_path)
-        .arg("-o")
-        .arg(output_path)
-        .arg(format!("-L{}", libilo_dir))
-        .arg("-lilo");
-    for flag in platform_linker_flags() {
-        link_cmd.arg(flag);
-    }
-
-    let status = link_cmd.status().map_err(|e| {
-        cleanup(&obj_path);
-        format!("failed to run cc: {}", e)
-    })?;
+    let link_res = link_aot_objects(&[&obj_path], output_path, &libilo_dir);
 
     // Preserve the Cranelift-emitted `.o` for test harnesses when
     // `ILO_KEEP_OBJ=1`. The linked binary contains `libilo.a` content which
@@ -805,11 +858,7 @@ pub fn compile_to_binary(
         cleanup(&obj_path);
     }
 
-    if !status.success() {
-        return Err(format!("linker failed with exit code: {}", status));
-    }
-
-    Ok(())
+    link_res
 }
 
 fn emit_inline_fmin(
@@ -1418,14 +1467,8 @@ fn compile_function_body(
                 continue;
             }
             match op {
-                // Guaranteed numeric outputs.
-                OP_ADD_NN | OP_SUB_NN | OP_MUL_NN | OP_DIV_NN | OP_ADDK_N | OP_SUBK_N
-                | OP_MULK_N | OP_DIVK_N | OP_LEN | OP_LEN_HAS_K_COUNT | OP_ABS | OP_MIN
-                | OP_MAX | OP_FLR | OP_CEL | OP_ROU | OP_RND0 | OP_RND2 | OP_RNDN | OP_NOW
-                | OP_NOWMS | OP_MOD | OP_FMOD | OP_CLAMP | OP_POW | OP_SQRT | OP_LOG | OP_EXP
-                | OP_SIN | OP_COS | OP_TAN | OP_LOG10 | OP_LOG2 | OP_ASIN | OP_ACOS | OP_ATAN
-                | OP_ATAN2 | OP_MEDIAN | OP_MIN_LST | OP_MAX_LST | OP_QUANTILE | OP_STDEV
-                | OP_VARIANCE | OP_SUM | OP_AVG | OP_DOT | OP_DET | OP_ORD | OP_PROD => {
+                // Guaranteed numeric outputs (single source of truth shared with post-pass).
+                _ if super::is_guaranteed_num_write_op(op) => {
                     num_write[a] = true;
                 }
                 // LOADK: numeric only when the constant itself is a number.
@@ -3950,8 +3993,9 @@ fn compile_function_body(
                     let ptr_mask_c = builder.ins().iconst(I64, PTR_MASK as i64);
                     let ptr = builder.ins().band(bv, ptr_mask_c);
 
-                    // vec_len = *[ptr + 8]  (Vec.len)
-                    let vec_len = builder.ins().load(I64, mf_trusted, ptr, 8);
+                    // HeapObj::List layout offsets probed at runtime for the active rustc ABI.
+                    let (vec_len_off, vec_ptr_off) = super::heap_list_offsets();
+                    let vec_len = builder.ins().load(I64, mf_trusted, ptr, vec_len_off);
 
                     // idx_u = (u64) cv as f64, saturating cast; NaN/neg → 0
                     let cv_f = builder.ins().bitcast(F64, mf_plain, cv);
@@ -3967,8 +4011,7 @@ fn compile_function_body(
                     builder.switch_to_block(in_bounds_block);
                     builder.seal_block(in_bounds_block);
 
-                    // data_ptr = *[ptr + 16]
-                    let data_ptr = builder.ins().load(I64, mf_trusted, ptr, 16);
+                    let data_ptr = builder.ins().load(I64, mf_trusted, ptr, vec_ptr_off);
 
                     // elem_addr = data_ptr + idx_u * 8
                     let eight = builder.ins().iconst(I64, 8i64);
@@ -4054,12 +4097,8 @@ fn compile_function_body(
                     let ptr_mask_c = builder.ins().iconst(I64, PTR_MASK as i64);
                     let ptr = builder.ins().band(bv, ptr_mask_c);
 
-                    // HeapObj::List layout:
-                    //   ptr+ 0 = discriminant
-                    //   ptr+ 8 = Vec.len   (length — use this for bounds check)
-                    //   ptr+16 = Vec.data_ptr
-                    //   ptr+24 = Vec.cap
-                    let vec_len = builder.ins().load(I64, mf_trusted, ptr, 8);
+                    let (vec_len_off, vec_ptr_off) = super::heap_list_offsets();
+                    let vec_len = builder.ins().load(I64, mf_trusted, ptr, vec_len_off);
                     let cv_f = builder.ins().bitcast(F64, mf_plain, cv);
                     let idx_u = builder.ins().fcvt_to_uint_sat(I64, cv_f);
                     let in_bounds = builder.ins().icmp(ic_ult, idx_u, vec_len);
@@ -4069,7 +4108,7 @@ fn compile_function_body(
 
                     builder.switch_to_block(in_bounds_block);
                     builder.seal_block(in_bounds_block);
-                    let data_ptr = builder.ins().load(I64, mf_trusted, ptr, 16);
+                    let data_ptr = builder.ins().load(I64, mf_trusted, ptr, vec_ptr_off);
                     let eight = builder.ins().iconst(I64, 8i64);
                     let byte_off = builder.ins().imul(idx_u, eight);
                     let elem_addr = builder.ins().iadd(data_ptr, byte_off);
@@ -4135,8 +4174,8 @@ fn compile_function_body(
                     let ptr_mask_c = builder.ins().iconst(I64, PTR_MASK as i64);
                     let ptr = builder.ins().band(bv, ptr_mask_c);
 
-                    // vec_len = *[ptr + 8]  (Vec.len — offset confirmed in OP_LISTGET)
-                    let vec_len = builder.ins().load(I64, mf_trusted, ptr, 8);
+                    let (vec_len_off, vec_ptr_off) = super::heap_list_offsets();
+                    let vec_len = builder.ins().load(I64, mf_trusted, ptr, vec_len_off);
 
                     let idx_u = builder.ins().fcvt_to_uint_sat(I64, new_idx_f64);
                     let in_bounds = builder.ins().icmp(ic_ult, idx_u, vec_len);
@@ -4146,7 +4185,7 @@ fn compile_function_body(
 
                     builder.switch_to_block(in_bounds_block);
                     builder.seal_block(in_bounds_block);
-                    let data_ptr = builder.ins().load(I64, mf_trusted, ptr, 16);
+                    let data_ptr = builder.ins().load(I64, mf_trusted, ptr, vec_ptr_off);
                     let eight = builder.ins().iconst(I64, 8i64);
                     let byte_off = builder.ins().imul(idx_u, eight);
                     let elem_addr = builder.ins().iadd(data_ptr, byte_off);
@@ -4931,8 +4970,18 @@ fn compile_function_body(
             }
         }
         if !updated_flow && !block_terminated && a_idx < reg_count {
-            cur_num[a_idx] = reg_always_num[a_idx];
-            cur_bool[a_idx] = reg_always_bool[a_idx];
+            if super::is_guaranteed_num_write_op(op)
+                || (reg_always_num[a_idx] && matches!(op, OP_CALL | OP_CALL_OWN1 | OP_TAILCALL))
+            {
+                let v = builder.use_var(vars[a_idx]);
+                let vf = builder.ins().bitcast(F64, mf, v);
+                builder.def_var(f64_vars[a_idx], vf);
+                cur_num[a_idx] = true;
+                cur_bool[a_idx] = false;
+            } else {
+                cur_num[a_idx] = reg_always_num[a_idx];
+                cur_bool[a_idx] = reg_always_bool[a_idx];
+            }
         }
     }
 
@@ -5175,7 +5224,7 @@ fn generate_main(
     // user-fn callbacks. Engine audit PR #413 gap #1: without this, every
     // OP_CALL_DYN dispatch silently returns TAG_NIL, manifesting as
     // [nil, nil, ...] for map(lambda), nil for fld/grp/uniqby/fnref-return.
-    {
+    if !program_blob.is_empty() {
         let blob_ptr = create_data_section(module, &mut builder, "ilo_program_blob", program_blob)?;
         let blob_len = builder.ins().iconst(I64, program_blob.len() as i64);
         let publish_fref = module.declare_func_in_func(helpers.aot_publish_program, builder.func);
@@ -5417,7 +5466,11 @@ pub fn compile_to_bench_binary(
         .map(|b| format!("\\x{:02x}", b))
         .collect::<String>();
     // Serialize the CompiledProgram blob for HOF / closure dispatch (PR #413 gap #1).
-    let program_blob = super::aot_blob::serialize_program(program)?;
+    let program_blob = if program_needs_aot_blob(program) {
+        super::aot_blob::serialize_program(program)?
+    } else {
+        Vec::new()
+    };
     let program_blob_c_literal = program_blob
         .iter()
         .map(|b| format!("\\x{:02x}", b))
@@ -5444,13 +5497,15 @@ pub fn compile_to_bench_binary(
             registry_c_literal
         ));
     }
-    // Embed the serialized program blob as a C byte array
-    c_code.push_str(&format!(
-        "static const char ilo_program_blob_data[] = \"{}\";\n\
-         static const long ilo_program_blob_len = {};\n\n",
-        program_blob_c_literal,
-        program_blob.len()
-    ));
+    // Embed the serialized program blob as a C byte array when needed
+    if !program_blob.is_empty() {
+        c_code.push_str(&format!(
+            "static const char ilo_program_blob_data[] = \"{}\";\n\
+             static const long ilo_program_blob_len = {};\n\n",
+            program_blob_c_literal,
+            program_blob.len()
+        ));
+    }
 
     // Declare the exported function
     c_code.push_str(&format!("extern int64_t {}(", func_name));
@@ -5502,9 +5557,11 @@ pub fn compile_to_bench_binary(
             registry_bytes.len()
         ));
     }
-    c_code.push_str(
-        "\tilo_aot_publish_program((int64_t)ilo_program_blob_data, (int64_t)ilo_program_blob_len);\n",
-    );
+    if !program_blob.is_empty() {
+        c_code.push_str(
+            "\tilo_aot_publish_program((int64_t)ilo_program_blob_data, (int64_t)ilo_program_blob_len);\n",
+        );
+    }
     c_code.push_str(&format!("\t{}({});\n", func_name, call_args));
     c_code.push_str("\tilo_aot_arena_reset();\n");
 
@@ -5548,32 +5605,12 @@ pub fn compile_to_bench_binary(
         .to_string_lossy()
         .to_string();
 
-    let mut link_cmd = std::process::Command::new("cc");
-    link_cmd
-        .arg(&obj_path)
-        .arg(&bench_o_path)
-        .arg("-o")
-        .arg(output_path)
-        .arg(format!("-L{}", libilo_dir))
-        .arg("-lilo");
-    for flag in platform_linker_flags() {
-        link_cmd.arg(flag);
-    }
-
-    let status = link_cmd.status().map_err(|e| {
-        let _ = std::fs::remove_file(&obj_path);
-        let _ = std::fs::remove_file(&bench_o_path);
-        format!("failed to link: {}", e)
-    })?;
+    let link_res = link_aot_objects(&[&obj_path, &bench_o_path], output_path, &libilo_dir);
 
     let _ = std::fs::remove_file(&obj_path);
     let _ = std::fs::remove_file(&bench_o_path);
 
-    if !status.success() {
-        return Err(format!("linker failed with exit code: {}", status));
-    }
-
-    Ok(())
+    link_res
 }
 
 #[cfg(test)]

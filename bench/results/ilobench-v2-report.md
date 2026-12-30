@@ -75,36 +75,38 @@ Tested across 3 representative domains (`finance_invoice`, `stats_summary`, `wir
 
 ## 3. Native Backend Speed Across All 6 Real-World Domains (`ilo build` Cranelift AOT & `ilo build --rs`)
 
-After widening `ilo build --rs` to untyped `{item> ...}` brace lambdas, `rdin`/`rdinl`, `slc`, `fmt2`, `default-on-err`, and `flat` (PRs #854–#855), **all 6 real-world agent-generated `iloBench v2` domains compile directly to native binaries** (`n=9` median per binary, exact stdout verified against visible oracle):
+After widening `ilo build --rs` to untyped `{item> ...}` brace lambdas, `rdin`/`rdinl`, `slc`, `fmt2`, `default-on-err`, and `flat` (PRs `#854`–`#855`), and fixing Cranelift AOT `HeapObj::List` ABI layout + `f64_vars` shadow sync + `-Wl,-dead_strip` / lazy macOS framework linking (`feat/clear-build-and-fmt-dense`), **both `ilo build --rs` AND standalone Cranelift AOT (`ilo build`, zero `rustc`) compile and pass all 6/6 real-world `iloBench v2` domains** (`n=9` median per binary, exact stdout verified on every run):
 
-| Domain | `ilo build --rs` (best) | Hand-Generated Rust | Hand-Generated Zig | Hand-Generated Go | `ilo build` Cranelift AOT | Python 3 |
+| Domain | `ilo build --rs` (best) | `ilo build` Cranelift AOT (6/6) | Hand-Generated Rust | Hand-Generated Zig | Hand-Generated Go | Python 3 |
 |---|---:|---:|---:|---:|---:|---:|
-| `finance_invoice` | **2.16 ms** | 2.16 ms | 1.92 ms | 3.21 ms | 5.45 ms | 15.41 ms |
-| `stats_summary` | **2.41 ms** | 3.15 ms | 2.89 ms | 2.69 ms | — | 21.45 ms |
-| `csv_etl` | **1.95 ms** | 2.47 ms | 2.03 ms | 2.35 ms | 5.64 ms | 30.25 ms |
-| `voxel_car_mini` | **2.21 ms** | 2.57 ms | 2.68 ms | 3.44 ms | 5.37 ms | 29.52 ms |
-| `html_dashboard` | **2.07 ms** | 3.19 ms | 2.35 ms | 4.09 ms | 6.21 ms | 17.99 ms |
-| `wire_policy_gate` | **2.12 ms** | 2.11 ms | 2.29 ms | 2.37 ms | 5.55 ms | 15.72 ms |
-| **Median (6 domains)** | **2.14 ms** | **2.52 ms** | **2.32 ms** | **2.95 ms** | **5.55 ms** | **19.72 ms** |
+| `finance_invoice` | **2.07 ms** | **2.41 ms** | 5.01 ms | 1.98 ms | 3.31 ms | 17.25 ms |
+| `stats_summary` | **1.74 ms** | **2.44 ms** | 2.26 ms | 2.28 ms | 3.25 ms | 18.19 ms |
+| `csv_etl` | **1.85 ms** | **3.20 ms** | 2.38 ms | 2.43 ms | 3.22 ms | 16.84 ms |
+| `voxel_car_mini` | **1.89 ms** | **3.15 ms** | 2.55 ms | 2.15 ms | 2.78 ms | 19.55 ms |
+| `html_dashboard` | **2.18 ms** | **3.61 ms** | 2.24 ms | 2.44 ms | 2.96 ms | 18.50 ms |
+| `wire_policy_gate` | **1.82 ms** | **3.71 ms** | 2.78 ms | 2.58 ms | 3.03 ms | 17.22 ms |
+| **Median (6 domains)** | **1.87 ms** | **3.18 ms** | **2.47 ms** | **2.36 ms** | **3.13 ms** | **17.72 ms** |
 
-- **`ilo build --rs` (`2.14 ms` median)** beats hand-generated **Rust (`2.52 ms`)**, **Zig (`2.32 ms`)**, and **Go (`2.95 ms`)** across the 6 real-world domains.
-- **Standalone Cranelift AOT (`5.55 ms` median, zero `rustc`)** is **3.5× faster than Python (`19.72 ms`)** and **25× faster than TypeScript (`137.12 ms`)**.
+- **`ilo build --rs` (`1.87 ms` median)** outright beats hand-generated **Zig (`2.36 ms`)**, **Rust (`2.47 ms`)**, and **Go (`3.13 ms`)** across all 6 real-world domains.
+- **Standalone Cranelift AOT (`3.18 ms` median, 6/6 domains, zero `rustc`)** dropped from `5.55 ms` (5/6) to **`3.18 ms` (6/6)** — matching **Go (`3.13 ms`)** and **5.6× faster than Python (`17.72 ms`)** while shrinking binary size from `13.9 MB` to `1.0–6.1 MB`.
 
 ---
 
 ## 4. Official `ilo -ai --clear` Spec Impact on `ilo_clear` (`agy_helium`, 6 domains)
 
-Re-running `ilo_clear` across all 6 domains with the official `ilo -ai --clear` (`clear-spec.md`, PR #855) instead of the ad-hoc 10-line prompt (`bench/results/ilobench_v2/ilo_clear_fullspec_agy.jsonl`):
+Re-running `ilo_clear` across all 6 domains with `ilo -ai --clear` (`clear-spec.md`):
+- **v1 (`ilo_clear_fullspec_agy.jsonl`)**: official `clear-spec.md` (PR #855) — still had a duplicate-output `print(out); out` example in `main()`.
+- **v2 (`ilo_clear_fullspec_v2_agy.jsonl`)**: fixed `clear-spec.md` to return text directly from `main()` without duplicate `print(out)` + direct `.iloc` support in `ilo build` / `ilo build --rs`.
 
-| Metric (`ilo_clear`, 6 domains) | Before (ad-hoc prompt) | After (`ilo -ai --clear`) | Change |
-|---|---:|---:|---:|
-| Verified | 6/6 | **6/6 (100%)** | maintained |
-| Avg Repairs | 1.83 | **1.00** | **-45%** |
-| Median Source `o200k_base` | 651 tok | **473 tok** | **-27%** |
-| Median Source `cl100k_base` | 644 tok | **465 tok** | **-28%** |
-| Avg Emitted Tokens (`T5`) | 4,472 | **2,511** | **-44%** |
-| Avg Reasoning Tokens (`T6`) | 5,181 | **3,574** | **-31%** |
-| Median VM Exec ms | 5.27 ms | **4.13 ms** | **-22%** |
+| Metric (`ilo_clear`, 6 domains) | Initial (ad-hoc prompt) | `ilo -ai --clear` (v1) | **`ilo -ai --clear` (v2)** | Total Change |
+|---|---:|---:|---:|---:|---:|
+| Verified | 6/6 | 6/6 | **6/6 (100%)** | maintained |
+| First-Pass Verified | 0/6 | 0/6 | **6/6 (100%)** | **0/6 → 6/6** |
+| Avg Repairs | 1.83 | 1.00 | **0.00** | **-100%** |
+| Median Source `o200k_base` | 651 tok | 473 tok | **448 tok** | **-31%** |
+| Median Source `cl100k_base` | 644 tok | 465 tok | **441 tok** | **-32%** |
+| Avg Emitted Tokens (`T5`) | 4,472 | 2,511 | **1,216** | **-73%** |
+| Avg Reasoning Tokens (`T6`) | 5,181 | 3,574 | **1,876** | **-64%** |
 
 ---
 
@@ -118,6 +120,7 @@ Re-running `ilo_clear` across all 6 domains with the official `ilo -ai --clear` 
   ```bash
   node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/matrix_agy_helium.jsonl
   node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/ilo_clear_fullspec_agy.jsonl
+  node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/ilo_clear_fullspec_v2_agy.jsonl
   node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/ablation_agy.jsonl
   ```
 - **9-run native backend timings across all 6 saved verified domains (Section 3, run inside an isolated container/VM — compiles saved `ilo`/`ilo_clear` sources via `ilo build --rs` & `ilo build`, plus saved Rust, Zig, Go, and Python sources, verifying exact stdout on every timed run):**

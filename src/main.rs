@@ -1480,7 +1480,9 @@ fn compile_cmd(args: &[String]) -> i32 {
     };
 
     // Read source from file or treat as inline code
-    let source = if std::path::Path::new(source_arg).is_file() {
+    let is_file = std::path::Path::new(source_arg).is_file();
+    let is_clear = is_file && source_arg.ends_with(".iloc");
+    let source = if is_file {
         maybe_warn_ilo_ext(source_arg);
         match std::fs::read_to_string(source_arg) {
             Ok(s) => s,
@@ -1493,54 +1495,59 @@ fn compile_cmd(args: &[String]) -> i32 {
         source_arg.to_string()
     };
 
-    // Default output path: strip .ilo extension or use "a.out". With `--py`,
+    // Default output path: strip .iloc / .ilo / .@ extension or use "a.out". With `--py`,
     // the default is `<basename>.py` so `ilo build foo.ilo --py` writes
     // `foo.py` next to the source.
     let output = output_path.unwrap_or_else(|| {
+        let stripped = source_arg
+            .strip_suffix(".iloc")
+            .or_else(|| source_arg.strip_suffix(".ilo"))
+            .or_else(|| source_arg.strip_suffix(".@"));
         if python_mode {
-            if source_arg.ends_with(".ilo") {
-                format!("{}.py", source_arg.trim_end_matches(".ilo"))
-            } else if source_arg.ends_with(".@") {
-                format!("{}.py", source_arg.trim_end_matches(".@"))
-            } else {
-                "out.py".to_string()
+            match stripped {
+                Some(base) => format!("{base}.py"),
+                None => "out.py".to_string(),
             }
-        } else if source_arg.ends_with(".ilo") {
-            source_arg.trim_end_matches(".ilo").to_string()
-        } else if source_arg.ends_with(".@") {
-            source_arg.trim_end_matches(".@").to_string()
         } else {
-            "a.out".to_string()
+            stripped.unwrap_or("a.out").to_string()
         }
     });
 
-    // Lex
-    let tokens = match lexer::lex(&source) {
-        Ok(t) => t,
-        Err(e) => {
-            eprint!(
-                "{}",
-                AnsiRenderer { use_color: true }
-                    .render(&Diagnostic::from(&e).with_source(source.clone()),)
-            );
-            return 1;
+    // Lex & parse (supporting `.iloc` clear syntax directly as well as dense `.@` / `.ilo`)
+    let (mut program, parse_errors) = if is_clear {
+        match ilo::clear::parse_clear(&source) {
+            Ok(p) => (p, vec![]),
+            Err(e) => {
+                eprintln!("error[clear]: {e}");
+                return 1;
+            }
         }
+    } else {
+        let tokens = match lexer::lex(&source) {
+            Ok(t) => t,
+            Err(e) => {
+                eprint!(
+                    "{}",
+                    AnsiRenderer { use_color: true }
+                        .render(&Diagnostic::from(&e).with_source(source.clone()),)
+                );
+                return 1;
+            }
+        };
+        let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
+            .into_iter()
+            .map(|(t, r)| {
+                (
+                    t,
+                    ast::Span {
+                        start: r.start,
+                        end: r.end,
+                    },
+                )
+            })
+            .collect();
+        parser::parse(token_spans)
     };
-    let token_spans: Vec<(lexer::Token, ast::Span)> = tokens
-        .into_iter()
-        .map(|(t, r)| {
-            (
-                t,
-                ast::Span {
-                    start: r.start,
-                    end: r.end,
-                },
-            )
-        })
-        .collect();
-
-    // Parse
-    let (mut program, parse_errors) = parser::parse(token_spans);
     if !parse_errors.is_empty() {
         for e in &parse_errors {
             let d = Diagnostic::from(e).with_source(source.clone());

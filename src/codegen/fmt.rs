@@ -1,4 +1,301 @@
 use crate::ast::*;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy)]
+struct LiftedLambda<'a> {
+    params: &'a [Param],
+    return_type: &'a Type,
+    body: &'a [Spanned<Stmt>],
+}
+
+type LiftedMap<'a> = HashMap<&'a str, LiftedLambda<'a>>;
+
+fn is_variadic_call(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Call { function, args, .. }
+            if !args.is_empty() && matches!(function.as_str(), "fmt" | "format")
+    )
+}
+
+fn is_inlineable_closure_captures(lam: LiftedLambda<'_>, captures: &[Expr]) -> bool {
+    if captures.len() > lam.params.len() {
+        return false;
+    }
+    let tail = &lam.params[lam.params.len() - captures.len()..];
+    captures
+        .iter()
+        .zip(tail)
+        .all(|(cap, param)| matches!(cap, Expr::Ref(name) if name == &param.name))
+}
+
+fn check_stmt_lifted_uses<'a>(
+    stmt: &'a Stmt,
+    candidates: &LiftedMap<'a>,
+    non_inlineable: &mut HashSet<&'a str>,
+    ref_counts: &mut HashMap<&'a str, usize>,
+) {
+    match stmt {
+        Stmt::Let { value, .. }
+        | Stmt::Destructure { value, .. }
+        | Stmt::Return(value)
+        | Stmt::Break(Some(value))
+        | Stmt::Defer { expr: value, .. }
+        | Stmt::Expr(value) => {
+            check_expr_lifted_uses(value, candidates, non_inlineable, ref_counts);
+        }
+        Stmt::Guard {
+            condition,
+            body,
+            else_body,
+            ..
+        } => {
+            check_expr_lifted_uses(condition, candidates, non_inlineable, ref_counts);
+            for s in body {
+                check_stmt_lifted_uses(&s.node, candidates, non_inlineable, ref_counts);
+            }
+            if let Some(eb) = else_body {
+                for s in eb {
+                    check_stmt_lifted_uses(&s.node, candidates, non_inlineable, ref_counts);
+                }
+            }
+        }
+        Stmt::Match { subject, arms } => {
+            if let Some(s) = subject {
+                check_expr_lifted_uses(s, candidates, non_inlineable, ref_counts);
+            }
+            for arm in arms {
+                for s in &arm.body {
+                    check_stmt_lifted_uses(&s.node, candidates, non_inlineable, ref_counts);
+                }
+            }
+        }
+        Stmt::ForEach {
+            collection, body, ..
+        } => {
+            check_expr_lifted_uses(collection, candidates, non_inlineable, ref_counts);
+            for s in body {
+                check_stmt_lifted_uses(&s.node, candidates, non_inlineable, ref_counts);
+            }
+        }
+        Stmt::ForRange {
+            start,
+            end,
+            step,
+            body,
+            ..
+        } => {
+            check_expr_lifted_uses(start, candidates, non_inlineable, ref_counts);
+            check_expr_lifted_uses(end, candidates, non_inlineable, ref_counts);
+            if let Some(st) = step {
+                check_expr_lifted_uses(st, candidates, non_inlineable, ref_counts);
+            }
+            for s in body {
+                check_stmt_lifted_uses(&s.node, candidates, non_inlineable, ref_counts);
+            }
+        }
+        Stmt::While { condition, body } => {
+            check_expr_lifted_uses(condition, candidates, non_inlineable, ref_counts);
+            for s in body {
+                check_stmt_lifted_uses(&s.node, candidates, non_inlineable, ref_counts);
+            }
+        }
+        Stmt::Break(None) | Stmt::Continue => {}
+    }
+}
+
+fn check_expr_lifted_uses<'a>(
+    expr: &'a Expr,
+    candidates: &LiftedMap<'a>,
+    non_inlineable: &mut HashSet<&'a str>,
+    ref_counts: &mut HashMap<&'a str, usize>,
+) {
+    match expr {
+        Expr::Ref(name) => {
+            if candidates.contains_key(name.as_str()) {
+                *ref_counts.entry(name.as_str()).or_insert(0) += 1;
+            }
+        }
+        Expr::MakeClosure { fn_name, captures } => {
+            if let Some(&lam) = candidates.get(fn_name.as_str()) {
+                if is_inlineable_closure_captures(lam, captures) {
+                    *ref_counts.entry(fn_name.as_str()).or_insert(0) += 1;
+                } else {
+                    non_inlineable.insert(fn_name.as_str());
+                }
+            }
+            for c in captures {
+                check_expr_lifted_uses(c, candidates, non_inlineable, ref_counts);
+            }
+        }
+        Expr::Call { function, args, .. } => {
+            if candidates.contains_key(function.as_str()) {
+                non_inlineable.insert(function.as_str());
+            }
+            for a in args {
+                check_expr_lifted_uses(a, candidates, non_inlineable, ref_counts);
+            }
+        }
+        Expr::Field { object, .. } | Expr::Index { object, .. } => {
+            check_expr_lifted_uses(object, candidates, non_inlineable, ref_counts);
+        }
+        Expr::BinOp { left, right, .. } => {
+            check_expr_lifted_uses(left, candidates, non_inlineable, ref_counts);
+            check_expr_lifted_uses(right, candidates, non_inlineable, ref_counts);
+        }
+        Expr::UnaryOp { operand, .. }
+        | Expr::Ok(operand)
+        | Expr::Err(operand)
+        | Expr::Todo(operand)
+        | Expr::Panic(operand) => {
+            check_expr_lifted_uses(operand, candidates, non_inlineable, ref_counts);
+        }
+        Expr::List(items) => {
+            for item in items {
+                check_expr_lifted_uses(item, candidates, non_inlineable, ref_counts);
+            }
+        }
+        Expr::AnonRecord { fields } | Expr::Record { fields, .. } => {
+            for (_, v) in fields {
+                check_expr_lifted_uses(v, candidates, non_inlineable, ref_counts);
+            }
+        }
+        Expr::Match { subject, arms } => {
+            if let Some(s) = subject {
+                check_expr_lifted_uses(s, candidates, non_inlineable, ref_counts);
+            }
+            for arm in arms {
+                for s in &arm.body {
+                    check_stmt_lifted_uses(&s.node, candidates, non_inlineable, ref_counts);
+                }
+            }
+        }
+        Expr::NilCoalesce { value, default } => {
+            check_expr_lifted_uses(value, candidates, non_inlineable, ref_counts);
+            check_expr_lifted_uses(default, candidates, non_inlineable, ref_counts);
+        }
+        Expr::Ternary {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            check_expr_lifted_uses(condition, candidates, non_inlineable, ref_counts);
+            check_expr_lifted_uses(then_expr, candidates, non_inlineable, ref_counts);
+            check_expr_lifted_uses(else_expr, candidates, non_inlineable, ref_counts);
+        }
+        Expr::With { object, updates } => {
+            check_expr_lifted_uses(object, candidates, non_inlineable, ref_counts);
+            for (_, v) in updates {
+                check_expr_lifted_uses(v, candidates, non_inlineable, ref_counts);
+            }
+        }
+        Expr::Literal(_) => {}
+    }
+}
+
+fn collect_inlineable_lifted(program: &Program) -> LiftedMap<'_> {
+    let mut candidates: LiftedMap<'_> = HashMap::new();
+    for decl in &program.declarations {
+        if let Decl::Function {
+            name,
+            type_params,
+            params,
+            return_type,
+            effect_set,
+            effect_sigils,
+            precondition,
+            postcondition,
+            body,
+            ..
+        } = decl
+            && name.starts_with("__lit_")
+            && type_params.is_empty()
+            && effect_set.is_none()
+            && effect_sigils.is_empty()
+            && precondition.is_none()
+            && postcondition.is_none()
+            && !body.is_empty()
+        {
+            candidates.insert(
+                name.as_str(),
+                LiftedLambda {
+                    params,
+                    return_type,
+                    body,
+                },
+            );
+        }
+    }
+    if candidates.is_empty() {
+        return candidates;
+    }
+
+    let mut non_inlineable: HashSet<&str> = HashSet::new();
+    let mut ref_counts: HashMap<&str, usize> = HashMap::new();
+    for decl in &program.declarations {
+        if let Decl::Function {
+            name,
+            precondition,
+            postcondition,
+            body,
+            ..
+        } = decl
+        {
+            if let Some(req) = precondition {
+                check_expr_lifted_uses(req, &candidates, &mut non_inlineable, &mut ref_counts);
+            }
+            if let Some(ens) = postcondition {
+                check_expr_lifted_uses(ens, &candidates, &mut non_inlineable, &mut ref_counts);
+            }
+            let prev_self = ref_counts.get(name.as_str()).copied().unwrap_or(0);
+            for s in body {
+                check_stmt_lifted_uses(&s.node, &candidates, &mut non_inlineable, &mut ref_counts);
+            }
+            // Reject self-recursive synthetic decls from inlining.
+            if candidates.contains_key(name.as_str())
+                && ref_counts.get(name.as_str()).copied().unwrap_or(0) > prev_self
+            {
+                non_inlineable.insert(name.as_str());
+            }
+        }
+    }
+
+    candidates.retain(|name, _| {
+        !non_inlineable.contains(name) && ref_counts.get(name).copied().unwrap_or(0) > 0
+    });
+    candidates
+}
+
+fn fmt_inline_lambda(
+    name: &str,
+    lam: LiftedLambda<'_>,
+    num_captures: usize,
+    lifted: &LiftedMap<'_>,
+    visiting: &mut HashSet<String>,
+) -> Option<String> {
+    if !visiting.insert(name.to_string()) {
+        return None;
+    }
+    let user_params = &lam.params[..lam.params.len() - num_captures];
+    let body_str = fmt_body_dense_ctx(lam.body, lifted, visiting);
+    visiting.remove(name);
+    let all_any = !user_params.is_empty()
+        && user_params.iter().all(|p| p.ty == Type::Any)
+        && *lam.return_type == Type::Any;
+    if all_any {
+        let names: Vec<&str> = user_params.iter().map(|p| p.name.as_str()).collect();
+        Some(format!("{{{}> {}}}", names.join(" "), body_str))
+    } else if user_params.is_empty() {
+        Some(format!("(>{};{})", fmt_type(lam.return_type), body_str))
+    } else {
+        Some(format!(
+            "({}>{};{})",
+            fmt_params(user_params),
+            fmt_type(lam.return_type),
+            body_str
+        ))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FmtMode {
@@ -25,10 +322,14 @@ pub fn type_str(ty: &Type) -> String {
 }
 
 pub fn format(program: &Program, mode: FmtMode) -> String {
+    let lifted = collect_inlineable_lifted(program);
     let decls: Vec<&Decl> = program
         .declarations
         .iter()
-        .filter(|d| !matches!(d, Decl::Error { .. }))
+        .filter(|d| {
+            !matches!(d, Decl::Error { .. })
+                && !matches!(d, Decl::Function { name, .. } if lifted.contains_key(name.as_str()))
+        })
         .collect();
     let sep = if mode == FmtMode::Expanded {
         "\n\n"
@@ -36,9 +337,10 @@ pub fn format(program: &Program, mode: FmtMode) -> String {
         "\n"
     };
     let mut parts = Vec::with_capacity(decls.len());
+    let mut visiting = HashSet::new();
     for decl in decls {
         let mut out = String::new();
-        fmt_decl(&mut out, decl, mode);
+        fmt_decl_ctx(&mut out, decl, mode, &lifted, &mut visiting);
         parts.push(out);
     }
     parts.join(sep)
@@ -379,6 +681,18 @@ fn fmt_expr_rt(expr: &Expr) -> String {
 // ---- Declarations ----
 
 fn fmt_decl(out: &mut String, decl: &Decl, mode: FmtMode) {
+    let empty = LiftedMap::new();
+    let mut visiting = HashSet::new();
+    fmt_decl_ctx(out, decl, mode, &empty, &mut visiting);
+}
+
+fn fmt_decl_ctx(
+    out: &mut String,
+    decl: &Decl,
+    mode: FmtMode,
+    lifted: &LiftedMap<'_>,
+    visiting: &mut HashSet<String>,
+) {
     match decl {
         Decl::Function {
             name,
@@ -399,7 +713,7 @@ fn fmt_decl(out: &mut String, decl: &Decl, mode: FmtMode) {
                     out.push_str(&fmt_type(return_type));
                     if !body.is_empty() {
                         out.push(';');
-                        out.push_str(&fmt_body_dense(body));
+                        out.push_str(&fmt_body_dense_ctx(body, lifted, visiting));
                     }
                 }
                 FmtMode::Expanded => {
@@ -411,7 +725,7 @@ fn fmt_decl(out: &mut String, decl: &Decl, mode: FmtMode) {
                     out.push_str(" > ");
                     out.push_str(&fmt_type(return_type));
                     out.push('\n');
-                    fmt_body_expanded(out, body, 1);
+                    fmt_body_expanded_ctx(out, body, 1, lifted, visiting);
                 }
             }
         }
@@ -614,22 +928,36 @@ fn fmt_type(ty: &Type) -> String {
 
 // ---- Dense body / statement formatting ----
 
-fn fmt_body_dense(stmts: &[Spanned<Stmt>]) -> String {
+fn fmt_body_dense_ctx(
+    stmts: &[Spanned<Stmt>],
+    lifted: &LiftedMap<'_>,
+    visiting: &mut HashSet<String>,
+) -> String {
     stmts
         .iter()
-        .map(|s| fmt_stmt_dense(&s.node))
+        .map(|s| fmt_stmt_dense_ctx(&s.node, lifted, visiting))
         .collect::<Vec<_>>()
         .join(";")
 }
 
-fn fmt_stmt_dense(stmt: &Stmt) -> String {
+fn fmt_stmt_dense_ctx(
+    stmt: &Stmt,
+    lifted: &LiftedMap<'_>,
+    visiting: &mut HashSet<String>,
+) -> String {
     match stmt {
-        Stmt::Let { name, value } => format!("{}={}", name, fmt_expr(value, FmtMode::Dense)),
+        Stmt::Let { name, value } => {
+            format!(
+                "{}={}",
+                name,
+                fmt_expr_ctx(value, FmtMode::Dense, lifted, visiting)
+            )
+        }
         Stmt::Destructure { bindings, value } => {
             format!(
                 "{{{}}}={}",
                 bindings.join(";"),
-                fmt_expr(value, FmtMode::Dense)
+                fmt_expr_ctx(value, FmtMode::Dense, lifted, visiting)
             )
         }
         Stmt::Guard {
@@ -644,28 +972,28 @@ fn fmt_stmt_dense(stmt: &Stmt) -> String {
                 // Braceless guard: cond expr (single expression, no braces)
                 let body_str = if body.len() == 1 {
                     if let Stmt::Expr(ref e) = body[0].node {
-                        fmt_expr(e, FmtMode::Dense)
+                        fmt_expr_ctx(e, FmtMode::Dense, lifted, visiting)
                     } else {
-                        fmt_body_dense(body)
+                        fmt_body_dense_ctx(body, lifted, visiting)
                     }
                 } else {
-                    fmt_body_dense(body)
+                    fmt_body_dense_ctx(body, lifted, visiting)
                 };
                 format!(
                     "{}{} {}",
                     prefix,
-                    fmt_expr(condition, FmtMode::Dense),
+                    fmt_expr_ctx(condition, FmtMode::Dense, lifted, visiting),
                     body_str
                 )
             } else {
                 let main = format!(
                     "{}{}{{{}}}",
                     prefix,
-                    fmt_expr(condition, FmtMode::Dense),
-                    fmt_body_dense(body)
+                    fmt_expr_ctx(condition, FmtMode::Dense, lifted, visiting),
+                    fmt_body_dense_ctx(body, lifted, visiting)
                 );
                 if let Some(eb) = else_body {
-                    format!("{}{{{}}}", main, fmt_body_dense(eb))
+                    format!("{}{{{}}}", main, fmt_body_dense_ctx(eb, lifted, visiting))
                 } else {
                     main
                 }
@@ -674,9 +1002,13 @@ fn fmt_stmt_dense(stmt: &Stmt) -> String {
         Stmt::Match { subject, arms } => {
             let subj = subject
                 .as_ref()
-                .map(|e| fmt_expr(e, FmtMode::Dense))
+                .map(|e| fmt_expr_ctx(e, FmtMode::Dense, lifted, visiting))
                 .unwrap_or_default();
-            format!("?{}{{{}}}", subj, fmt_arms_dense(arms))
+            format!(
+                "?{}{{{}}}",
+                subj,
+                fmt_arms_dense_ctx(arms, lifted, visiting)
+            )
         }
         Stmt::ForEach {
             binding,
@@ -686,8 +1018,8 @@ fn fmt_stmt_dense(stmt: &Stmt) -> String {
             format!(
                 "@{} {}{{{}}}",
                 binding,
-                fmt_expr(collection, FmtMode::Dense),
-                fmt_body_dense(body)
+                fmt_expr_ctx(collection, FmtMode::Dense, lifted, visiting),
+                fmt_body_dense_ctx(body, lifted, visiting)
             )
         }
         Stmt::ForRange {
@@ -698,28 +1030,30 @@ fn fmt_stmt_dense(stmt: &Stmt) -> String {
             body,
         } => {
             let step_part = if let Some(st) = step {
-                format!(" by {}", fmt_expr(st, FmtMode::Dense))
+                format!(" by {}", fmt_expr_ctx(st, FmtMode::Dense, lifted, visiting))
             } else {
                 String::new()
             };
             format!(
                 "@{} {}..{}{}{{{}}}",
                 binding,
-                fmt_expr(start, FmtMode::Dense),
-                fmt_expr(end, FmtMode::Dense),
+                fmt_expr_ctx(start, FmtMode::Dense, lifted, visiting),
+                fmt_expr_ctx(end, FmtMode::Dense, lifted, visiting),
                 step_part,
-                fmt_body_dense(body)
+                fmt_body_dense_ctx(body, lifted, visiting)
             )
         }
         Stmt::While { condition, body } => {
             format!(
                 "wh {}{{{}}}",
-                fmt_expr(condition, FmtMode::Dense),
-                fmt_body_dense(body)
+                fmt_expr_ctx(condition, FmtMode::Dense, lifted, visiting),
+                fmt_body_dense_ctx(body, lifted, visiting)
             )
         }
-        Stmt::Return(e) => format!("ret {}", fmt_expr(e, FmtMode::Dense)),
-        Stmt::Break(Some(e)) => format!("brk {}", fmt_expr(e, FmtMode::Dense)),
+        Stmt::Return(e) => format!("ret {}", fmt_expr_ctx(e, FmtMode::Dense, lifted, visiting)),
+        Stmt::Break(Some(e)) => {
+            format!("brk {}", fmt_expr_ctx(e, FmtMode::Dense, lifted, visiting))
+        }
         Stmt::Break(None) => "brk".to_string(),
         Stmt::Continue => "cnt".to_string(),
         Stmt::Defer { expr, kind } => {
@@ -727,16 +1061,24 @@ fn fmt_stmt_dense(stmt: &Stmt) -> String {
                 DeferKind::Always => "defer",
                 DeferKind::OnError => "errdefer",
             };
-            format!("{} {}", kw, fmt_expr(expr, FmtMode::Dense))
+            format!(
+                "{} {}",
+                kw,
+                fmt_expr_ctx(expr, FmtMode::Dense, lifted, visiting)
+            )
         }
-        Stmt::Expr(e) => fmt_expr(e, FmtMode::Dense),
+        Stmt::Expr(e) => fmt_expr_ctx(e, FmtMode::Dense, lifted, visiting),
     }
 }
 
-fn fmt_arms_dense(arms: &[MatchArm]) -> String {
+fn fmt_arms_dense_ctx(
+    arms: &[MatchArm],
+    lifted: &LiftedMap<'_>,
+    visiting: &mut HashSet<String>,
+) -> String {
     arms.iter()
         .map(|arm| {
-            let body = fmt_body_dense(&arm.body);
+            let body = fmt_body_dense_ctx(&arm.body, lifted, visiting);
             format!("{}:{}", fmt_pattern(&arm.pattern), body)
         })
         .collect::<Vec<_>>()
@@ -745,20 +1087,32 @@ fn fmt_arms_dense(arms: &[MatchArm]) -> String {
 
 // ---- Expanded body / statement formatting ----
 
-fn fmt_body_expanded(out: &mut String, stmts: &[Spanned<Stmt>], indent_level: usize) {
+fn fmt_body_expanded_ctx(
+    out: &mut String,
+    stmts: &[Spanned<Stmt>],
+    indent_level: usize,
+    lifted: &LiftedMap<'_>,
+    visiting: &mut HashSet<String>,
+) {
     for s in stmts {
-        fmt_stmt_expanded(out, &s.node, indent_level);
+        fmt_stmt_expanded_ctx(out, &s.node, indent_level, lifted, visiting);
     }
 }
 
-fn fmt_stmt_expanded(out: &mut String, stmt: &Stmt, indent_level: usize) {
+fn fmt_stmt_expanded_ctx(
+    out: &mut String,
+    stmt: &Stmt,
+    indent_level: usize,
+    lifted: &LiftedMap<'_>,
+    visiting: &mut HashSet<String>,
+) {
     let ind = INDENT.repeat(indent_level);
     match stmt {
         Stmt::Let { name, value } => {
             out.push_str(&ind);
             out.push_str(name);
             out.push_str(" = ");
-            out.push_str(&fmt_expr(value, FmtMode::Expanded));
+            out.push_str(&fmt_expr_ctx(value, FmtMode::Expanded, lifted, visiting));
             out.push('\n');
         }
         Stmt::Destructure { bindings, value } => {
@@ -766,7 +1120,7 @@ fn fmt_stmt_expanded(out: &mut String, stmt: &Stmt, indent_level: usize) {
             out.push('{');
             out.push_str(&bindings.join(";"));
             out.push_str("} = ");
-            out.push_str(&fmt_expr(value, FmtMode::Expanded));
+            out.push_str(&fmt_expr_ctx(value, FmtMode::Expanded, lifted, visiting));
             out.push('\n');
         }
         Stmt::Guard {
@@ -779,14 +1133,19 @@ fn fmt_stmt_expanded(out: &mut String, stmt: &Stmt, indent_level: usize) {
             let prefix = if *negated { "!" } else { "" };
             out.push_str(&ind);
             out.push_str(prefix);
-            out.push_str(&fmt_expr(condition, FmtMode::Expanded));
+            out.push_str(&fmt_expr_ctx(
+                condition,
+                FmtMode::Expanded,
+                lifted,
+                visiting,
+            ));
             out.push_str(" {\n");
-            fmt_body_expanded(out, body, indent_level + 1);
+            fmt_body_expanded_ctx(out, body, indent_level + 1, lifted, visiting);
             out.push_str(&ind);
             out.push('}');
             if let Some(eb) = else_body {
                 out.push_str(" {\n");
-                fmt_body_expanded(out, eb, indent_level + 1);
+                fmt_body_expanded_ctx(out, eb, indent_level + 1, lifted, visiting);
                 out.push_str(&ind);
                 out.push_str("}\n");
             } else {
@@ -798,14 +1157,14 @@ fn fmt_stmt_expanded(out: &mut String, stmt: &Stmt, indent_level: usize) {
             out.push('?');
             if let Some(e) = subject {
                 out.push(' ');
-                out.push_str(&fmt_expr(e, FmtMode::Expanded));
+                out.push_str(&fmt_expr_ctx(e, FmtMode::Expanded, lifted, visiting));
                 out.push(' ');
             } else {
                 out.push(' ');
             }
             out.push_str("{\n");
             for arm in arms {
-                fmt_arm_expanded(out, arm, indent_level + 1);
+                fmt_arm_expanded_ctx(out, arm, indent_level + 1, lifted, visiting);
             }
             out.push_str(&ind);
             out.push_str("}\n");
@@ -820,9 +1179,14 @@ fn fmt_stmt_expanded(out: &mut String, stmt: &Stmt, indent_level: usize) {
             out.push(' ');
             out.push_str(binding);
             out.push(' ');
-            out.push_str(&fmt_expr(collection, FmtMode::Expanded));
+            out.push_str(&fmt_expr_ctx(
+                collection,
+                FmtMode::Expanded,
+                lifted,
+                visiting,
+            ));
             out.push_str(" {\n");
-            fmt_body_expanded(out, body, indent_level + 1);
+            fmt_body_expanded_ctx(out, body, indent_level + 1, lifted, visiting);
             out.push_str(&ind);
             out.push_str("}\n");
         }
@@ -838,37 +1202,42 @@ fn fmt_stmt_expanded(out: &mut String, stmt: &Stmt, indent_level: usize) {
             out.push(' ');
             out.push_str(binding);
             out.push(' ');
-            out.push_str(&fmt_expr(start, FmtMode::Expanded));
+            out.push_str(&fmt_expr_ctx(start, FmtMode::Expanded, lifted, visiting));
             out.push_str("..");
-            out.push_str(&fmt_expr(end, FmtMode::Expanded));
+            out.push_str(&fmt_expr_ctx(end, FmtMode::Expanded, lifted, visiting));
             if let Some(st) = step {
                 out.push_str(" by ");
-                out.push_str(&fmt_expr(st, FmtMode::Expanded));
+                out.push_str(&fmt_expr_ctx(st, FmtMode::Expanded, lifted, visiting));
             }
             out.push_str(" {\n");
-            fmt_body_expanded(out, body, indent_level + 1);
+            fmt_body_expanded_ctx(out, body, indent_level + 1, lifted, visiting);
             out.push_str(&ind);
             out.push_str("}\n");
         }
         Stmt::While { condition, body } => {
             out.push_str(&ind);
             out.push_str("wh ");
-            out.push_str(&fmt_expr(condition, FmtMode::Expanded));
+            out.push_str(&fmt_expr_ctx(
+                condition,
+                FmtMode::Expanded,
+                lifted,
+                visiting,
+            ));
             out.push_str(" {\n");
-            fmt_body_expanded(out, body, indent_level + 1);
+            fmt_body_expanded_ctx(out, body, indent_level + 1, lifted, visiting);
             out.push_str(&ind);
             out.push_str("}\n");
         }
         Stmt::Return(e) => {
             out.push_str(&ind);
             out.push_str("ret ");
-            out.push_str(&fmt_expr(e, FmtMode::Expanded));
+            out.push_str(&fmt_expr_ctx(e, FmtMode::Expanded, lifted, visiting));
             out.push('\n');
         }
         Stmt::Break(Some(e)) => {
             out.push_str(&ind);
             out.push_str("brk ");
-            out.push_str(&fmt_expr(e, FmtMode::Expanded));
+            out.push_str(&fmt_expr_ctx(e, FmtMode::Expanded, lifted, visiting));
             out.push('\n');
         }
         Stmt::Break(None) => {
@@ -887,23 +1256,29 @@ fn fmt_stmt_expanded(out: &mut String, stmt: &Stmt, indent_level: usize) {
             out.push_str(&ind);
             out.push_str(kw);
             out.push(' ');
-            out.push_str(&fmt_expr(expr, FmtMode::Expanded));
+            out.push_str(&fmt_expr_ctx(expr, FmtMode::Expanded, lifted, visiting));
             out.push('\n');
         }
         Stmt::Expr(e) => {
             out.push_str(&ind);
-            out.push_str(&fmt_expr(e, FmtMode::Expanded));
+            out.push_str(&fmt_expr_ctx(e, FmtMode::Expanded, lifted, visiting));
             out.push('\n');
         }
     }
 }
 
-fn fmt_arm_expanded(out: &mut String, arm: &MatchArm, indent_level: usize) {
+fn fmt_arm_expanded_ctx(
+    out: &mut String,
+    arm: &MatchArm,
+    indent_level: usize,
+    lifted: &LiftedMap<'_>,
+    visiting: &mut HashSet<String>,
+) {
     let ind = INDENT.repeat(indent_level);
     out.push_str(&ind);
     out.push_str(&fmt_pattern(&arm.pattern));
     out.push_str(":\n");
-    fmt_body_expanded(out, &arm.body, indent_level + 1);
+    fmt_body_expanded_ctx(out, &arm.body, indent_level + 1, lifted, visiting);
 }
 
 // ---- Expressions ----
@@ -911,16 +1286,53 @@ fn fmt_arm_expanded(out: &mut String, arm: &MatchArm, indent_level: usize) {
 // In Expanded mode: space between operator and operand (e.g. `>= sp 1000`)
 
 fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
+    let empty = LiftedMap::new();
+    let mut visiting = HashSet::new();
+    fmt_expr_ctx(expr, mode, &empty, &mut visiting)
+}
+
+fn fmt_expr_wrap_variadic(
+    expr: &Expr,
+    mode: FmtMode,
+    lifted: &LiftedMap<'_>,
+    visiting: &mut HashSet<String>,
+) -> String {
+    let rendered = fmt_expr_ctx(expr, mode, lifted, visiting);
+    if is_variadic_call(expr) {
+        format!("({rendered})")
+    } else {
+        rendered
+    }
+}
+
+fn fmt_expr_ctx(
+    expr: &Expr,
+    mode: FmtMode,
+    lifted: &LiftedMap<'_>,
+    visiting: &mut HashSet<String>,
+) -> String {
     match expr {
         Expr::Literal(lit) => fmt_literal(lit),
-        Expr::Ref(name) => name.clone(),
+        Expr::Ref(name) => {
+            if let Some(&lam) = lifted.get(name.as_str())
+                && let Some(inlined) = fmt_inline_lambda(name, lam, 0, lifted, visiting)
+            {
+                return inlined;
+            }
+            name.clone()
+        }
         Expr::Field {
             object,
             field,
             safe,
         } => {
             let dot = if *safe { ".?" } else { "." };
-            format!("{}{}{}", fmt_expr(object, mode), dot, field)
+            format!(
+                "{}{}{}",
+                fmt_expr_ctx(object, mode, lifted, visiting),
+                dot,
+                field
+            )
         }
         Expr::Index {
             object,
@@ -928,7 +1340,12 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
             safe,
         } => {
             let dot = if *safe { ".?" } else { "." };
-            format!("{}{}{}", fmt_expr(object, mode), dot, index)
+            format!(
+                "{}{}{}",
+                fmt_expr_ctx(object, mode, lifted, visiting),
+                dot,
+                index
+            )
         }
         Expr::Call {
             function,
@@ -969,7 +1386,7 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
                 let args_str: Vec<String> = args
                     .iter()
                     .map(|a| {
-                        let rendered = fmt_expr(a, mode);
+                        let rendered = fmt_expr_ctx(a, mode, lifted, visiting);
                         let needs_parens = match a {
                             Expr::Call { args: inner, .. } => !inner.is_empty(),
                             Expr::BinOp { .. }
@@ -992,8 +1409,8 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
         Expr::BinOp { op, left, right } => match mode {
             FmtMode::Dense => {
                 let op_s = fmt_binop(op);
-                let mut left_s = fmt_expr(left, mode);
-                let right_s = fmt_expr(right, mode);
+                let mut left_s = fmt_expr_wrap_variadic(left, mode, lifted, visiting);
+                let right_s = fmt_expr_wrap_variadic(right, mode, lifted, visiting);
                 // Nested `&` / `|` cannot appear directly adjacent even with a space
                 // because the parser treats consecutive `Amp Amp` / `Pipe Pipe` as
                 // C-style `&&` / `||` slips (`ILO-P003`). Parenthesize the inner left.
@@ -1025,13 +1442,13 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
                 format!(
                     "{} {} {}",
                     fmt_binop(op),
-                    fmt_expr(left, mode),
-                    fmt_expr(right, mode)
+                    fmt_expr_wrap_variadic(left, mode, lifted, visiting),
+                    fmt_expr_wrap_variadic(right, mode, lifted, visiting)
                 )
             }
         },
         Expr::UnaryOp { op, operand } => {
-            let inner = fmt_expr(operand, mode);
+            let inner = fmt_expr_wrap_variadic(operand, mode, lifted, visiting);
             match (op, mode) {
                 // Add a space to avoid "--" being lexed as a comment token.
                 (UnaryOp::Negate, _) => format!("- {}", inner),
@@ -1040,21 +1457,24 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
             }
         }
         Expr::Ok(inner) => match mode {
-            FmtMode::Dense => format!("~{}", fmt_expr(inner, mode)),
-            FmtMode::Expanded => format!("~ {}", fmt_expr(inner, mode)),
+            FmtMode::Dense => format!("~{}", fmt_expr_ctx(inner, mode, lifted, visiting)),
+            FmtMode::Expanded => format!("~ {}", fmt_expr_ctx(inner, mode, lifted, visiting)),
         },
         Expr::Err(inner) => match mode {
-            FmtMode::Dense => format!("^{}", fmt_expr(inner, mode)),
-            FmtMode::Expanded => format!("^ {}", fmt_expr(inner, mode)),
+            FmtMode::Dense => format!("^{}", fmt_expr_ctx(inner, mode, lifted, visiting)),
+            FmtMode::Expanded => format!("^ {}", fmt_expr_ctx(inner, mode, lifted, visiting)),
         },
         Expr::List(items) => {
-            let items_str: Vec<String> = items.iter().map(|i| fmt_expr(i, mode)).collect();
+            let items_str: Vec<String> = items
+                .iter()
+                .map(|i| fmt_expr_ctx(i, mode, lifted, visiting))
+                .collect();
             format!("[{}]", items_str.join(", "))
         }
         Expr::AnonRecord { fields } => {
             let fields_str: Vec<String> = fields
                 .iter()
-                .map(|(n, v)| format!("{}:{}", n, fmt_expr(v, mode)))
+                .map(|(n, v)| format!("{}:{}", n, fmt_expr_ctx(v, mode, lifted, visiting)))
                 .collect();
             format!("{{{}}}", fields_str.join(" "))
         }
@@ -1064,7 +1484,7 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
             }
             let fields_str: Vec<String> = fields
                 .iter()
-                .map(|(n, v)| format!("{}:{}", n, fmt_expr(v, mode)))
+                .map(|(n, v)| format!("{}:{}", n, fmt_expr_ctx(v, mode, lifted, visiting)))
                 .collect();
             format!("{} {}", type_name, fields_str.join(" "))
         }
@@ -1072,12 +1492,20 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
         Expr::Match { subject, arms } => {
             let subj = subject
                 .as_ref()
-                .map(|e| fmt_expr(e, mode))
+                .map(|e| fmt_expr_ctx(e, mode, lifted, visiting))
                 .unwrap_or_default();
-            format!("?{}{{{}}}", subj, fmt_arms_dense(arms))
+            format!(
+                "?{}{{{}}}",
+                subj,
+                fmt_arms_dense_ctx(arms, lifted, visiting)
+            )
         }
         Expr::NilCoalesce { value, default } => {
-            format!("{}??{}", fmt_expr(value, mode), fmt_expr(default, mode))
+            format!(
+                "{}??{}",
+                fmt_expr_ctx(value, mode, lifted, visiting),
+                fmt_expr_ctx(default, mode, lifted, visiting)
+            )
         }
         Expr::Ternary {
             condition,
@@ -1086,30 +1514,39 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
         } => {
             format!(
                 "?{} {} {}",
-                fmt_expr(condition, mode),
-                fmt_expr(then_expr, mode),
-                fmt_expr(else_expr, mode)
+                fmt_expr_wrap_variadic(condition, mode, lifted, visiting),
+                fmt_expr_wrap_variadic(then_expr, mode, lifted, visiting),
+                fmt_expr_wrap_variadic(else_expr, mode, lifted, visiting)
             )
         }
         Expr::With { object, updates } => {
             let updates_str: Vec<String> = updates
                 .iter()
-                .map(|(n, v)| format!("{}:{}", n, fmt_expr(v, mode)))
+                .map(|(n, v)| format!("{}:{}", n, fmt_expr_ctx(v, mode, lifted, visiting)))
                 .collect();
-            format!("{} with {}", fmt_expr(object, mode), updates_str.join(" "))
+            format!(
+                "{} with {}",
+                fmt_expr_ctx(object, mode, lifted, visiting),
+                updates_str.join(" ")
+            )
         }
         Expr::MakeClosure { fn_name, captures } => {
-            // Synthetic node from inline-lambda lifting. There is no surface
-            // syntax for `MakeClosure` because the user wrote `(p>r;body)`
-            // and the lifter rewrote it. Render as the lifted fn name plus a
-            // bracketed capture list — useful for ast-dump / debug; the
-            // round-trip parse won't reproduce this exact form but it keeps
-            // the printer total.
-            let caps: Vec<String> = captures.iter().map(|c| fmt_expr(c, mode)).collect();
+            if let Some(&lam) = lifted.get(fn_name.as_str())
+                && is_inlineable_closure_captures(lam, captures)
+                && let Some(inlined) =
+                    fmt_inline_lambda(fn_name, lam, captures.len(), lifted, visiting)
+            {
+                return inlined;
+            }
+            // Fallback for standalone `format_decl` or non-inlineable closures.
+            let caps: Vec<String> = captures
+                .iter()
+                .map(|c| fmt_expr_ctx(c, mode, lifted, visiting))
+                .collect();
             format!("{}[{}]", fn_name, caps.join(" "))
         }
-        Expr::Todo(reason) => format!("todo {}", fmt_expr(reason, mode)),
-        Expr::Panic(reason) => format!("panic {}", fmt_expr(reason, mode)),
+        Expr::Todo(reason) => format!("todo {}", fmt_expr_ctx(reason, mode, lifted, visiting)),
+        Expr::Panic(reason) => format!("panic {}", fmt_expr_ctx(reason, mode, lifted, visiting)),
     }
 }
 

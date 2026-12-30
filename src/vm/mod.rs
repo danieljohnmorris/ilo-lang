@@ -632,6 +632,155 @@ pub(crate) const OP_PANIC_UNWRAP: u8 = 164;
 // the number of bytes written.
 pub(crate) const OP_PRNT_U32_LE: u8 = 196;
 
+/// Opcodes whose destination register `R[A]` is guaranteed to be a NanVal number.
+/// Shared by both Cranelift JIT and Cranelift AOT pre-pass and post-instruction
+/// F64 shadow synchronization so `cur_num`/`f64_vars` can never desync.
+#[cfg(feature = "cranelift")]
+pub(crate) fn is_guaranteed_num_write_op(op: u8) -> bool {
+    matches!(
+        op,
+        OP_ADD_NN
+            | OP_SUB_NN
+            | OP_MUL_NN
+            | OP_DIV_NN
+            | OP_ADDK_N
+            | OP_SUBK_N
+            | OP_MULK_N
+            | OP_DIVK_N
+            | OP_LEN
+            | OP_LEN_HAS_K_COUNT
+            | OP_ABS
+            | OP_MIN
+            | OP_MAX
+            | OP_FLR
+            | OP_CEL
+            | OP_ROU
+            | OP_RND0
+            | OP_RND2
+            | OP_RNDN
+            | OP_NOW
+            | OP_NOWMS
+            | OP_MOD
+            | OP_FMOD
+            | OP_CLAMP
+            | OP_POW
+            | OP_SQRT
+            | OP_LOG
+            | OP_EXP
+            | OP_SIN
+            | OP_COS
+            | OP_TAN
+            | OP_LOG10
+            | OP_LOG2
+            | OP_ASIN
+            | OP_ACOS
+            | OP_ATAN
+            | OP_ATAN2
+            | OP_MEDIAN
+            | OP_MIN_LST
+            | OP_MAX_LST
+            | OP_QUANTILE
+            | OP_STDEV
+            | OP_VARIANCE
+            | OP_SUM
+            | OP_AVG
+            | OP_DOT
+            | OP_DET
+            | OP_ORD
+            | OP_PROD
+    )
+}
+
+/// Probe the exact byte offsets `(len_offset, data_ptr_offset)` of the `Vec<NanVal>`
+/// fields inside `HeapObj::List` for the active Rust compiler and target ABI.
+///
+/// Computes the `Vec<NanVal>` payload base via safe pattern matching on a live
+/// `HeapObj::List` (never reading enum padding or inactive-variant bytes) and
+/// inspects only the 3 initialized `usize`-sized fields of `Vec<NanVal>` (`ptr`,
+/// `cap`, `len`) across two distinct `(len, cap)` samples to locate `len` and
+/// `data_ptr` uniquely regardless of rustc field ordering.
+#[cfg(feature = "cranelift")]
+pub(crate) fn heap_list_offsets() -> (i32, i32) {
+    static OFFSETS: std::sync::OnceLock<(i32, i32)> = std::sync::OnceLock::new();
+    *OFFSETS.get_or_init(|| {
+        let word_sz = std::mem::size_of::<usize>();
+        assert_eq!(
+            std::mem::size_of::<Vec<NanVal>>(),
+            3 * word_sz,
+            "expected Vec<NanVal> to consist of 3 initialized usize-sized fields"
+        );
+        assert_eq!(
+            std::mem::align_of::<Vec<NanVal>>(),
+            std::mem::align_of::<usize>(),
+            "expected Vec<NanVal> to be usize-aligned"
+        );
+
+        let mut v1: Vec<NanVal> = Vec::with_capacity(17);
+        v1.push(NanVal::number(1.0));
+        v1.push(NanVal::number(2.0));
+        v1.push(NanVal::number(3.0));
+        let p1 = v1.as_ptr() as usize;
+        let l1 = v1.len();
+
+        let mut v2: Vec<NanVal> = Vec::with_capacity(29);
+        for k in 0..5 {
+            v2.push(NanVal::number(k as f64));
+        }
+        let p2 = v2.as_ptr() as usize;
+        let l2 = v2.len();
+
+        let o1 = HeapObj::List(v1);
+        let o2 = HeapObj::List(v2);
+
+        let (base1, inner1) = match &o1 {
+            HeapObj::List(inner) => (
+                (inner as *const Vec<NanVal>) as usize - (&o1 as *const HeapObj) as usize,
+                inner as *const Vec<NanVal>,
+            ),
+            _ => unreachable!(),
+        };
+        let (base2, inner2) = match &o2 {
+            HeapObj::List(inner) => (
+                (inner as *const Vec<NanVal>) as usize - (&o2 as *const HeapObj) as usize,
+                inner as *const Vec<NanVal>,
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            base1, base2,
+            "HeapObj::List payload offset must be constant"
+        );
+
+        // SAFETY: `inner1` and `inner2` point directly to live, initialized `Vec<NanVal>`
+        // payloads (asserted above to be exactly 3 `usize`-aligned words with no padding
+        // or inactive-variant bytes). Reading those 3 words inspects only initialized
+        // `Vec` fields (`ptr`, `cap`, `len`).
+        let w1: [usize; 3] = unsafe { std::ptr::read(inner1.cast::<[usize; 3]>()) };
+        let w2: [usize; 3] = unsafe { std::ptr::read(inner2.cast::<[usize; 3]>()) };
+
+        let len_matches: Vec<usize> = (0..3)
+            .filter(|&idx| w1[idx] == l1 && w2[idx] == l2)
+            .collect();
+        let ptr_matches: Vec<usize> = (0..3)
+            .filter(|&idx| w1[idx] == p1 && w2[idx] == p2)
+            .collect();
+        assert_eq!(
+            len_matches.len(),
+            1,
+            "failed to uniquely locate Vec::len inside HeapObj::List"
+        );
+        assert_eq!(
+            ptr_matches.len(),
+            1,
+            "failed to uniquely locate Vec::data_ptr inside HeapObj::List"
+        );
+        let len_off = (base1 + len_matches[0] * word_sz) as i32;
+        let ptr_off = (base1 + ptr_matches[0] * word_sz) as i32;
+        assert_ne!(len_off, ptr_off);
+        (len_off, ptr_off)
+    })
+}
+
 /// Builtins eligible for tree-bridge dispatch when no specialised VM opcode
 /// matches the call shape. The list is deliberately narrow: it covers the
 /// regex/format/file-format family that has no FnRef args, so NanVal↔Value

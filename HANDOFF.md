@@ -28,6 +28,7 @@ Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/compa
 - **PR #853 (`7e471898`)**: `chore: remove stale Zero v1 compat files and doc references`
 - **PR #854 (`f49a756f`)**: `feat(rust-backend,fmt): add rdin/rdinl/slc/fmt2/default-on-err to --rs and fix dense call-arg parens`
 - **PR #855 (`36bc7dbb`)**: `feat(clear,fmt,rust-backend): expose ilo -ai --clear, fix dense fmt, and support untyped brace lambdas + flat in --rs`
+- **PR #856 (`84ef9405`)**: `docs(bench): add iloBench v2 harness, results report, and update HANDOFF`
 
 ## Benchmarks
 
@@ -48,11 +49,12 @@ Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/compa
 - **`iloBench v2` (6 real-world domains × 11 installed languages + prompt ablation + native AOT/`--rs`)** — harness in `bench/ilobench_v2/`, full report in `bench/results/ilobench-v2-report.md`:
   - **11-language matrix (`agy_helium`, 66 jobs, `65/66` verified)**: `ilo` (`10.65 ms`) and `ilo_clear` (`10.87 ms`) are the **#1 fastest check+exec loop** (beating Bash `15.2 ms`, Ruby `18.1 ms`, Node `56.1 ms`, Python `66.5 ms`, Go `137.1 ms`, TypeScript `137.1 ms`, Rust `191.4 ms`, Zig `4,791 ms`). Dense `ilo` (`379` median `o200k_base` tokens) is smaller than TypeScript (`390`), PHP (`392`), Rust (`416`), Go (`560`), and Zig (`826`).
   - **Prompt ablation (`zero` / `minimal` / `full ai.txt`)**: `full ai.txt` (~1,200 tok) beats `minimal` (~200 tok) on both pass rate and total generation cost (`3/3` first-pass, `0` repairs, `3.1×` fewer emitted tokens on `agy_helium`). Zero-prompt dense `.@` is `0/6` across Helium & Hydrogen.
-  - **Official `ilo -ai --clear` spec (`clear-spec.md`, PR #855)**: across all 6 domains (`agy_helium`), maintained **6/6 verified** while cutting avg repairs `-45%` (`1.83 → 1.00`), emitted tokens `T5` `-44%` (`4,472 → 2,511`), reasoning tokens `T6` `-31%` (`5,181 → 3,574`), source `o200k_base` `-27%` (`651 → 473`), and VM exec `-22%` (`5.27 → 4.13 ms`).
-  - **Native speed across all 6 domains (`n=9` median, exact stdout verified)**: **`ilo build --rs`** compiled **6/6 domains** at **`2.14 ms` median** — outright beating hand-generated **Rust (`2.52 ms`)**, **Zig (`2.32 ms`)**, and **Go (`2.95 ms`)**; standalone **Cranelift AOT (`ilo build`)** hit **`5.55 ms` median** (`3.5×` faster than Python `19.72 ms`).
+  - **Official `ilo -ai --clear` spec (`clear-spec.md`, v2)**: across all 6 domains (`agy_helium`), hit **6/6 (100%) first-pass verified** with **`0.00` avg repairs** (`-100%` vs `1.83`), cutting emitted tokens `T5` `-73%` (`4,472 → 1,216`, beating Go `1,465`), reasoning tokens `T6` `-64%` (`5,181 → 1,876`, matching Bash `1,820`), and source `o200k_base` `-31%` (`651 → 448`).
+  - **Native speed across all 6 domains (`n=9` median, exact stdout verified)**: **`ilo build --rs`** compiled **6/6 domains** at **`1.87 ms` median** — outright beating hand-generated **Zig (`2.36 ms`)**, **Rust (`2.47 ms`)**, and **Go (`3.13 ms`)**; standalone **Cranelift AOT (`ilo build`, zero `rustc`)** now covers **6/6 domains** at **`3.18 ms` median** (`2.41–3.71 ms`, matching Go `3.13 ms` and `5.6×` faster than Python `17.72 ms`).
 
-## Ecosystem / Playground
+## Ecosystem / Playground (Deferred — On Hold Until Requested)
 
 - `/Users/dan/code/future-of-agents/ilo-site/src/pages/playground.astro`: Emery-style live split-pane playground wired to `POST /api/prove` with live `dense` updates and offline fallback.
 - `/Users/dan/code/future-of-agents/ilo-site/src/pages/api/prove.ts`: `schemaVersion: 1` endpoint wired to real `ilo fmt --dense` / `ilo prove --json --compact`.
-- `docs/agentlanguages-dev-update.md`: local-only draft (`docs/` is in `.gitignore`).
+- `docs/agentlanguages-dev-update.md`: local-only draft (`docs/` is in `.gitignore`) — update with `iloBench v2` + `emery-cars` numbers when ready to submit.
+- `crmne/emery-cars`: keep local comparison + visuals unpublished until explicitly requested (upstream PR vs blog post decision deferred).

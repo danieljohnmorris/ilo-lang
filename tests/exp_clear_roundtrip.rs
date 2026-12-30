@@ -325,3 +325,155 @@ fn clear_to_dense_preserves_nested_call_argument_parens() {
         );
     }
 }
+
+#[test]
+fn clear_fmt_dense_inlines_closures_and_variadic_fmt_and_build_accepts_iloc() {
+    let td = tempfile::tempdir().unwrap();
+
+    // 1. Untyped closure, capturing closure, and variadic `format(...)` inside `+`
+    let clear_src = r#"fn main() -> text {
+  let limit = 1;
+  let xs = [1, 2, 3, 4];
+  let gt = filter(|x| x > 1, xs);
+  let gt_cap = filter(|x| x > limit, xs);
+  let avg = sum(gt) / len(gt);
+  "sum=" + to_str(sum(gt_cap)) + " avg=" + format("{:.2f}", avg)
+}
+"#;
+    let iloc_path = td.path().join("closures.iloc");
+    std::fs::write(&iloc_path, clear_src).unwrap();
+
+    let fmt_out = Command::new(ilo_bin())
+        .args(["fmt", "--dense", iloc_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        fmt_out.status.success(),
+        "fmt --dense failed: {}",
+        String::from_utf8_lossy(&fmt_out.stderr)
+    );
+    let dense_src = String::from_utf8_lossy(&fmt_out.stdout);
+    assert!(
+        !dense_src.contains("__lit_"),
+        "synthetic __lit_ must be inlined in dense output:\n{dense_src}"
+    );
+    assert!(
+        dense_src.contains("{x> >x 1}") && dense_src.contains("{x> >x limit}"),
+        "expected inline brace lambdas in dense output:\n{dense_src}"
+    );
+
+    let dense_path = td.path().join("closures.@");
+    std::fs::write(&dense_path, dense_src.as_ref()).unwrap();
+    let chk = Command::new(ilo_bin())
+        .args(["check", "--json", dense_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "re-checking dense closures failed:\n{dense_src}\n{}\n{}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    let run_clear = Command::new(ilo_bin())
+        .args(["--no-hints", iloc_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let run_dense = Command::new(ilo_bin())
+        .args(["--no-hints", dense_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(run_clear.status.success() && run_dense.status.success());
+    let expected = "sum=9 avg=3.00";
+    assert_eq!(String::from_utf8_lossy(&run_clear.stdout).trim(), expected);
+    assert_eq!(String::from_utf8_lossy(&run_dense.stdout).trim(), expected);
+
+    // 2. `ilo build --rs <file.iloc>` compiles `.iloc` directly (without manual fmt --dense)
+    let rs_iloc = td.path().join("direct_rs.iloc");
+    std::fs::write(
+        &rs_iloc,
+        r#"fn main() -> text {
+  let xs = [1, 2, 3, 4];
+  let gt = filter(|x| x > 1, xs);
+  "sum=" + to_str(sum(gt))
+}
+"#,
+    )
+    .unwrap();
+    let rs_bin = td.path().join("direct_rs_bin");
+    let build_rs = Command::new(ilo_bin())
+        .args([
+            "build",
+            "--rs",
+            rs_iloc.to_str().unwrap(),
+            "-o",
+            rs_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_rs.status.success(),
+        "ilo build --rs .iloc failed:\n{}\n{}",
+        String::from_utf8_lossy(&build_rs.stdout),
+        String::from_utf8_lossy(&build_rs.stderr)
+    );
+    let rs_run = Command::new(&rs_bin).output().unwrap();
+    assert!(rs_run.status.success());
+    assert_eq!(String::from_utf8_lossy(&rs_run.stdout).trim(), "sum=9");
+
+    // 3. `ilo build <file.iloc>` (Cranelift AOT) also compiles `.iloc` directly
+    #[cfg(feature = "cranelift")]
+    {
+        let aot_bin = td.path().join("direct_aot_bin");
+        let build_aot = Command::new(ilo_bin())
+            .args([
+                "build",
+                rs_iloc.to_str().unwrap(),
+                "-o",
+                aot_bin.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            build_aot.status.success(),
+            "ilo build .iloc (Cranelift AOT) failed:\n{}\n{}",
+            String::from_utf8_lossy(&build_aot.stdout),
+            String::from_utf8_lossy(&build_aot.stderr)
+        );
+        let aot_run = Command::new(&aot_bin).output().unwrap();
+        assert!(aot_run.status.success());
+        assert_eq!(String::from_utf8_lossy(&aot_run.stdout).trim(), "sum=9");
+    }
+
+    // 4. Zero-parameter lambda formats as `(>_;42)`, not invalid `{> 42}`, and re-parses cleanly
+    let zero_lam_path = td.path().join("zero_lam.@");
+    std::fs::write(&zero_lam_path, "apply g:F n>n;g()\nmain>n;apply (>_;42)\n").unwrap();
+    let zero_fmt = Command::new(ilo_bin())
+        .args(["fmt", "--dense", zero_lam_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(zero_fmt.status.success());
+    let zero_dense = String::from_utf8_lossy(&zero_fmt.stdout);
+    assert!(
+        zero_dense.contains("(>_;42)") && !zero_dense.contains("{>"),
+        "expected paren form (>_;42) for zero-param lambda, got:\n{zero_dense}"
+    );
+    let tokens = ilo::lexer::lex(&zero_dense).expect("zero-param lambda dense output must lex");
+    let spans: Vec<_> = tokens
+        .into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                ilo::ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (_, parse_errs) = ilo::parser::parse(spans);
+    assert!(
+        parse_errs.is_empty(),
+        "re-parsing zero-param lambda failed:\n{zero_dense}\n{parse_errs:?}"
+    );
+}
