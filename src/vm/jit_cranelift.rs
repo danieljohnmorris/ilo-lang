@@ -5527,6 +5527,14 @@ pub fn call(
     // and the guard's drop.
     crate::vm::jit_clear_call_stack();
 
+    if let Err(msg) = crate::vm::flush_u32_le_stdout() {
+        return Err(JitCallError::Runtime(VmRuntimeError {
+            error: VmError::Runtime(msg),
+            span: None,
+            call_stack: Vec::new(),
+        }));
+    }
+
     Ok(result)
 }
 

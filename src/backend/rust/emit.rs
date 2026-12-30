@@ -224,7 +224,7 @@ pub fn emit_program(program: &Program, entry: &str) -> Result<String, BackendErr
             let _ = write!(out, "mut {}: {}", var_ident(pname), pty.rust_type_str()?);
         }
         let _ = writeln!(out, ") -> {} {{", sig.ret.rust_type_str()?);
-        let body_code = emitter.emit_stmts(body, true, 1)?;
+        let body_code = emitter.emit_stmts(body, TailMode::Return, 1)?;
         out.push_str(&body_code);
         out.push_str("}\n\n");
     }
@@ -354,6 +354,16 @@ impl<'a> __IloOut<'a> {
             self.flush();
         }
     }
+}
+
+#[inline(always)]
+fn __ilo_len_f64(xs: &[f64]) -> f64 {
+    xs.len() as f64
+}
+
+#[inline(always)]
+fn __ilo_sum_f64(xs: &[f64]) -> f64 {
+    xs.iter().copied().sum::<f64>()
 }
 
 #[inline(always)]
@@ -596,6 +606,23 @@ fn is_pure_bound_expr(expr: &Expr) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TailMode<'s> {
+    Discard,
+    Return,
+    Assign(&'s str),
+}
+
+impl TailMode<'_> {
+    fn is_discard(self) -> bool {
+        matches!(self, TailMode::Discard)
+    }
+}
+
+fn ty_matches_ret(val_ty: &RustTy, ret_ty: &RustTy) -> bool {
+    val_ty == ret_ty || matches!((val_ty, ret_ty), (RustTy::ListUnknown, RustTy::List(_)))
+}
+
 struct FnEmitter<'a> {
     fn_sigs: &'a HashMap<String, FnSig>,
     fn_ret: RustTy,
@@ -633,14 +660,14 @@ impl<'a> FnEmitter<'a> {
     fn emit_stmts(
         &mut self,
         stmts: &[Spanned<Stmt>],
-        is_tail: bool,
+        mode: TailMode<'_>,
         indent: usize,
     ) -> Result<String, BackendError> {
         let mut out = String::new();
         let pad = "    ".repeat(indent);
 
         if stmts.is_empty() {
-            if is_tail {
+            if matches!(mode, TailMode::Return) {
                 let _ = writeln!(out, "{pad}return {};", self.fn_ret.default_expr()?);
             }
             return Ok(out);
@@ -648,10 +675,14 @@ impl<'a> FnEmitter<'a> {
 
         let last_idx = stmts.len() - 1;
         for (idx, spanned) in stmts.iter().enumerate() {
-            let tail = is_tail && idx == last_idx;
+            let stmt_mode = if idx == last_idx {
+                mode
+            } else {
+                TailMode::Discard
+            };
             // Pre-size `xs = []` when immediately followed by a unit-step ForRange loop
             // whose bounds are side-effect-free, avoiding repeated Vec reallocations.
-            if !tail
+            if stmt_mode.is_discard()
                 && let Stmt::Let {
                     name,
                     value: Expr::List(items),
@@ -681,16 +712,45 @@ impl<'a> FnEmitter<'a> {
                 );
                 continue;
             }
-            let chunk = self.emit_stmt(&spanned.node, tail, indent)?;
+            let chunk = self.emit_stmt(&spanned.node, stmt_mode, indent)?;
             out.push_str(&chunk);
         }
         Ok(out)
     }
 
+    fn emit_tail_var(
+        &self,
+        var_name: &str,
+        var_ty: &RustTy,
+        mode: TailMode<'_>,
+        pad: &str,
+        out: &mut String,
+    ) {
+        match mode {
+            TailMode::Discard => {}
+            TailMode::Return => {
+                if var_ty.is_copy() {
+                    let _ = writeln!(out, "{pad}return {var_name};");
+                } else {
+                    let _ = writeln!(out, "{pad}return {var_name}.clone();");
+                }
+            }
+            TailMode::Assign(acc) => {
+                if ty_matches_ret(var_ty, &self.fn_ret) {
+                    if var_ty.is_copy() {
+                        let _ = writeln!(out, "{pad}{acc} = {var_name};");
+                    } else {
+                        let _ = writeln!(out, "{pad}{acc} = {var_name}.clone();");
+                    }
+                }
+            }
+        }
+    }
+
     fn emit_stmt(
         &mut self,
         stmt: &Stmt,
-        is_tail: bool,
+        mode: TailMode<'_>,
         indent: usize,
     ) -> Result<String, BackendError> {
         let pad = "    ".repeat(indent);
@@ -710,18 +770,21 @@ impl<'a> FnEmitter<'a> {
                     && matches!(existing_ty, RustTy::List(_) | RustTy::ListUnknown)
                 {
                     let (item_code, item_ty) = self.emit_expr(right, true)?;
-                    if existing_ty == RustTy::ListUnknown {
-                        self.update_var_ty(name, RustTy::List(Box::new(item_ty)));
-                    }
-                    let _ = writeln!(out, "{pad}{}.push({item_code});", var_ident(name));
-                    if is_tail {
-                        let _ = writeln!(out, "{pad}return {};", var_ident(name));
-                    }
+                    let final_ty = if existing_ty == RustTy::ListUnknown {
+                        let t = RustTy::List(Box::new(item_ty));
+                        self.update_var_ty(name, t.clone());
+                        t
+                    } else {
+                        existing_ty
+                    };
+                    let ident = var_ident(name);
+                    let _ = writeln!(out, "{pad}{ident}.push({item_code});");
+                    self.emit_tail_var(&ident, &final_ty, mode, &pad, &mut out);
                     return Ok(out);
                 }
 
                 let (val_code, val_ty) = self.emit_expr(value, true)?;
-                if let Some(existing_ty) = self.lookup_var(name).cloned() {
+                let final_ty = if let Some(existing_ty) = self.lookup_var(name).cloned() {
                     if existing_ty == val_ty
                         || matches!(
                             (&existing_ty, &val_ty),
@@ -729,22 +792,35 @@ impl<'a> FnEmitter<'a> {
                                 | (RustTy::ListUnknown, RustTy::List(_))
                         )
                     {
-                        if existing_ty == RustTy::ListUnknown && matches!(val_ty, RustTy::List(_)) {
-                            self.update_var_ty(name, val_ty);
-                        }
+                        let resolved = if existing_ty == RustTy::ListUnknown
+                            && matches!(val_ty, RustTy::List(_))
+                        {
+                            self.update_var_ty(name, val_ty.clone());
+                            val_ty
+                        } else {
+                            existing_ty
+                        };
                         let _ = writeln!(out, "{pad}{} = {val_code};", var_ident(name));
+                        resolved
                     } else {
                         // Type changed in current scope — shadow with a fresh binding.
-                        self.scopes.last_mut().unwrap().insert(name.clone(), val_ty);
+                        self.scopes
+                            .last_mut()
+                            .unwrap()
+                            .insert(name.clone(), val_ty.clone());
                         let _ = writeln!(out, "{pad}let mut {} = {val_code};", var_ident(name));
+                        val_ty
                     }
                 } else {
-                    self.scopes.last_mut().unwrap().insert(name.clone(), val_ty);
+                    self.scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(name.clone(), val_ty.clone());
                     let _ = writeln!(out, "{pad}let mut {} = {val_code};", var_ident(name));
-                }
-                if is_tail {
-                    let _ = writeln!(out, "{pad}return {};", var_ident(name));
-                }
+                    val_ty
+                };
+                let ident = var_ident(name);
+                self.emit_tail_var(&ident, &final_ty, mode, &pad, &mut out);
             }
             Stmt::Return(expr) => {
                 let (code, _) = self.emit_expr(expr, true)?;
@@ -770,21 +846,21 @@ impl<'a> FnEmitter<'a> {
                 if let Some(else_b) = else_body {
                     let _ = writeln!(out, "{pad}if {cond_code} {{");
                     self.scopes.push(HashMap::new());
-                    out.push_str(&self.emit_stmts(body, is_tail, indent + 1)?);
+                    out.push_str(&self.emit_stmts(body, mode, indent + 1)?);
                     self.scopes.pop();
                     let _ = writeln!(out, "{pad}}} else {{");
                     self.scopes.push(HashMap::new());
-                    out.push_str(&self.emit_stmts(else_b, is_tail, indent + 1)?);
+                    out.push_str(&self.emit_stmts(else_b, mode, indent + 1)?);
                     self.scopes.pop();
                     let _ = writeln!(out, "{pad}}}");
                 } else if *braceless {
                     // Braceless guard always early-returns from the enclosing function.
                     let _ = writeln!(out, "{pad}if {cond_code} {{");
                     self.scopes.push(HashMap::new());
-                    out.push_str(&self.emit_stmts(body, true, indent + 1)?);
+                    out.push_str(&self.emit_stmts(body, TailMode::Return, indent + 1)?);
                     self.scopes.pop();
                     let _ = writeln!(out, "{pad}}}");
-                    if is_tail {
+                    if matches!(mode, TailMode::Return) {
                         let _ = writeln!(out, "{pad}return {};", self.fn_ret.default_expr()?);
                     }
                 } else {
@@ -792,10 +868,10 @@ impl<'a> FnEmitter<'a> {
                     // unless an inner `ret` or braceless guard executes.
                     let _ = writeln!(out, "{pad}if {cond_code} {{");
                     self.scopes.push(HashMap::new());
-                    out.push_str(&self.emit_stmts(body, is_tail, indent + 1)?);
+                    out.push_str(&self.emit_stmts(body, mode, indent + 1)?);
                     self.scopes.pop();
                     let _ = writeln!(out, "{pad}}}");
-                    if is_tail {
+                    if matches!(mode, TailMode::Return) {
                         let _ = writeln!(out, "{pad}return {};", self.fn_ret.default_expr()?);
                     }
                 }
@@ -812,6 +888,22 @@ impl<'a> FnEmitter<'a> {
                 if start_ty != RustTy::Num || end_ty != RustTy::Num {
                     return Err(unsupported("non_numeric_range"));
                 }
+                let loop_acc = if mode.is_discard() {
+                    None
+                } else {
+                    let acc = self.fresh_tmp("loop_last");
+                    let _ = writeln!(
+                        out,
+                        "{pad}let mut {acc}: {} = {};",
+                        self.fn_ret.rust_type_str()?,
+                        self.fn_ret.default_expr()?
+                    );
+                    Some(acc)
+                };
+                let body_mode = match loop_acc.as_deref() {
+                    Some(acc) => TailMode::Assign(acc),
+                    None => TailMode::Discard,
+                };
                 let loop_var = self.fresh_tmp("i");
                 if let Some(step_expr) = step {
                     let (step_code, step_ty) = self.emit_expr(step_expr, false)?;
@@ -844,7 +936,7 @@ impl<'a> FnEmitter<'a> {
                         "{pad}        let mut {}: f64 = {loop_var} as f64;",
                         var_ident(binding)
                     );
-                    out.push_str(&self.emit_stmts(body, false, indent + 2)?);
+                    out.push_str(&self.emit_stmts(body, body_mode, indent + 2)?);
                     self.scopes.pop();
                     let _ = writeln!(out, "{pad}    }}");
                     let _ = writeln!(out, "{pad}}}");
@@ -863,12 +955,20 @@ impl<'a> FnEmitter<'a> {
                         "{pad}    let mut {}: f64 = {loop_var} as f64;",
                         var_ident(binding)
                     );
-                    out.push_str(&self.emit_stmts(body, false, indent + 1)?);
+                    out.push_str(&self.emit_stmts(body, body_mode, indent + 1)?);
                     self.scopes.pop();
                     let _ = writeln!(out, "{pad}}}");
                 }
-                if is_tail {
-                    let _ = writeln!(out, "{pad}return {};", self.fn_ret.default_expr()?);
+                if let Some(acc) = loop_acc {
+                    match mode {
+                        TailMode::Return => {
+                            let _ = writeln!(out, "{pad}return {acc};");
+                        }
+                        TailMode::Assign(outer) => {
+                            let _ = writeln!(out, "{pad}{outer} = {acc};");
+                        }
+                        TailMode::Discard => {}
+                    }
                 }
             }
             Stmt::ForEach {
@@ -877,15 +977,45 @@ impl<'a> FnEmitter<'a> {
                 body,
             } => {
                 let (coll_code, coll_ty) = self.emit_expr(collection, false)?;
-                let elem_ty = match coll_ty {
-                    RustTy::List(inner) => *inner,
-                    RustTy::ListUnknown => RustTy::Num,
+                let (elem_ty, iter_expr) = match coll_ty {
+                    RustTy::List(inner) => {
+                        // Always iterate an owned snapshot so mutating/appending to the
+                        // collection variable inside the loop body never conflicts with
+                        // Rust's borrow checker and matches ilo's snapshot semantics.
+                        let expr = if matches!(collection, Expr::Ref(_)) {
+                            format!("({coll_code}).clone().into_iter()")
+                        } else {
+                            format!("({coll_code}).into_iter()")
+                        };
+                        (*inner, expr)
+                    }
+                    RustTy::ListUnknown => {
+                        let expr = if matches!(collection, Expr::Ref(_)) {
+                            format!(
+                                "{{ let __c: Vec<f64> = ({coll_code}).clone(); __c }}.into_iter()"
+                            )
+                        } else {
+                            format!("{{ let __c: Vec<f64> = ({coll_code}); __c }}.into_iter()")
+                        };
+                        (RustTy::Num, expr)
+                    }
                     _ => return Err(unsupported("foreach_non_list")),
                 };
-                let iter_expr = if matches!(collection, Expr::Ref(_)) {
-                    format!("({coll_code}).iter().cloned()")
+                let loop_acc = if mode.is_discard() {
+                    None
                 } else {
-                    format!("({coll_code}).into_iter()")
+                    let acc = self.fresh_tmp("loop_last");
+                    let _ = writeln!(
+                        out,
+                        "{pad}let mut {acc}: {} = {};",
+                        self.fn_ret.rust_type_str()?,
+                        self.fn_ret.default_expr()?
+                    );
+                    Some(acc)
+                };
+                let body_mode = match loop_acc.as_deref() {
+                    Some(acc) => TailMode::Assign(acc),
+                    None => TailMode::Discard,
                 };
                 let _ = writeln!(out, "{pad}for mut {} in {iter_expr} {{", var_ident(binding));
                 self.scopes.push(HashMap::new());
@@ -893,30 +1023,79 @@ impl<'a> FnEmitter<'a> {
                     .last_mut()
                     .unwrap()
                     .insert(binding.clone(), elem_ty);
-                out.push_str(&self.emit_stmts(body, false, indent + 1)?);
+                out.push_str(&self.emit_stmts(body, body_mode, indent + 1)?);
                 self.scopes.pop();
                 let _ = writeln!(out, "{pad}}}");
-                if is_tail {
-                    let _ = writeln!(out, "{pad}return {};", self.fn_ret.default_expr()?);
+                if let Some(acc) = loop_acc {
+                    match mode {
+                        TailMode::Return => {
+                            let _ = writeln!(out, "{pad}return {acc};");
+                        }
+                        TailMode::Assign(outer) => {
+                            let _ = writeln!(out, "{pad}{outer} = {acc};");
+                        }
+                        TailMode::Discard => {}
+                    }
                 }
             }
             Stmt::While { condition, body } => {
                 let cond_code = self.emit_bool_cond(condition, false)?;
+                let loop_acc = if mode.is_discard() {
+                    None
+                } else {
+                    let acc = self.fresh_tmp("loop_last");
+                    let _ = writeln!(
+                        out,
+                        "{pad}let mut {acc}: {} = {};",
+                        self.fn_ret.rust_type_str()?,
+                        self.fn_ret.default_expr()?
+                    );
+                    Some(acc)
+                };
+                let body_mode = match loop_acc.as_deref() {
+                    Some(acc) => TailMode::Assign(acc),
+                    None => TailMode::Discard,
+                };
                 let _ = writeln!(out, "{pad}while {cond_code} {{");
                 self.scopes.push(HashMap::new());
-                out.push_str(&self.emit_stmts(body, false, indent + 1)?);
+                out.push_str(&self.emit_stmts(body, body_mode, indent + 1)?);
                 self.scopes.pop();
                 let _ = writeln!(out, "{pad}}}");
-                if is_tail {
-                    let _ = writeln!(out, "{pad}return {};", self.fn_ret.default_expr()?);
+                if let Some(acc) = loop_acc {
+                    match mode {
+                        TailMode::Return => {
+                            let _ = writeln!(out, "{pad}return {acc};");
+                        }
+                        TailMode::Assign(outer) => {
+                            let _ = writeln!(out, "{pad}{outer} = {acc};");
+                        }
+                        TailMode::Discard => {}
+                    }
                 }
             }
             Stmt::Expr(expr) => {
-                let (code, _) = self.emit_expr(expr, is_tail)?;
-                if is_tail {
-                    let _ = writeln!(out, "{pad}return {code};");
-                } else {
-                    let _ = writeln!(out, "{pad}let _ = {code};");
+                let need_owned = !mode.is_discard();
+                let (code, ty) = self.emit_expr(expr, need_owned)?;
+                match mode {
+                    TailMode::Discard => {
+                        if ty == RustTy::ListUnknown {
+                            let _ = writeln!(out, "{pad}let _: Vec<f64> = {code};");
+                        } else {
+                            let _ = writeln!(out, "{pad}let _ = {code};");
+                        }
+                    }
+                    TailMode::Return => {
+                        let _ = writeln!(out, "{pad}return {code};");
+                    }
+                    TailMode::Assign(acc) => {
+                        if ty_matches_ret(&ty, &self.fn_ret) {
+                            let _ = writeln!(out, "{pad}{acc} = {code};");
+                        } else if ty == RustTy::ListUnknown {
+                            let _ = writeln!(out, "{pad}let _: Vec<f64> = {code};");
+                        } else {
+                            let _ = writeln!(out, "{pad}let _ = {code};");
+                        }
+                    }
                 }
             }
             Stmt::Match { .. } => return Err(unsupported("match_stmt")),
@@ -933,7 +1112,8 @@ impl<'a> FnEmitter<'a> {
             RustTy::Bool => code,
             RustTy::Num => format!("(({code}) != 0.0)"),
             RustTy::Text => format!("(!({code}).is_empty())"),
-            RustTy::List(_) | RustTy::ListUnknown => format!("(!({code}).is_empty())"),
+            RustTy::List(_) => format!("(!({code}).is_empty())"),
+            RustTy::ListUnknown => format!("(__ilo_len_f64(&({code})) != 0.0)"),
         };
         if negated {
             Ok(format!("!({b})"))
@@ -1202,13 +1382,31 @@ impl<'a> FnEmitter<'a> {
                     sig.params.len()
                 )));
             }
-            let mut emitted_args = Vec::with_capacity(args.len() + 1);
             if sig.uses_io {
                 if !self.uses_io {
                     return Err(unsupported(format!("io_call_in_pure_fn:{function}")));
                 }
-                emitted_args.push("__ilo_out".to_string());
+                // Evaluate all arguments into temporaries before borrowing `__ilo_out`
+                // so nested `/io` calls like `f (f 5)` never double-borrow `__ilo_out`.
+                let mut lets = String::new();
+                let mut call_args = vec!["__ilo_out".to_string()];
+                for (arg, (_, pty)) in args.iter().zip(sig.params.iter()) {
+                    let (code, _) = self.emit_expr(arg, !pty.is_copy())?;
+                    let tmp = self.fresh_tmp("arg");
+                    let ty_str = pty.rust_type_str()?;
+                    let _ = write!(lets, "let {tmp}: {ty_str} = {code}; ");
+                    call_args.push(tmp);
+                }
+                return Ok((
+                    format!(
+                        "{{ {lets}{}({}) }}",
+                        fn_ident(function),
+                        call_args.join(", ")
+                    ),
+                    sig.ret,
+                ));
             }
+            let mut emitted_args = Vec::with_capacity(args.len());
             for (arg, (_, pty)) in args.iter().zip(sig.params.iter()) {
                 let (code, _) = self.emit_expr(arg, !pty.is_copy())?;
                 emitted_args.push(code);
@@ -1320,19 +1518,30 @@ impl<'a> FnEmitter<'a> {
                 Ok((format!("__ilo_clamp({x}, {lo}, {hi})"), RustTy::Num))
             }
             ("within", 3) => {
+                // Evaluate all 3 arguments eagerly to match Tree/VM/JIT/AOT call semantics.
                 let (v, _) = self.emit_expr(&args[0], false)?;
                 let (lo, _) = self.emit_expr(&args[1], false)?;
                 let (hi, _) = self.emit_expr(&args[2], false)?;
                 Ok((
-                    format!("{{ let __w = ({v}); __w >= ({lo}) && __w <= ({hi}) }}"),
+                    format!(
+                        "{{ let __w = ({v}); let __lo = ({lo}); let __hi = ({hi}); __w >= __lo && __w <= __hi }}"
+                    ),
                     RustTy::Bool,
                 ))
             }
             ("len", 1) => {
                 let (a, ty) = self.emit_expr(&args[0], false)?;
                 match ty {
-                    RustTy::List(_) | RustTy::ListUnknown => {
-                        Ok((format!("(({a}).len() as f64)"), RustTy::Num))
+                    RustTy::List(_) => Ok((format!("(({a}).len() as f64)"), RustTy::Num)),
+                    RustTy::ListUnknown => {
+                        if matches!(&args[0], Expr::Ref(_)) {
+                            Ok((format!("__ilo_len_f64(&({a}))"), RustTy::Num))
+                        } else {
+                            Ok((
+                                format!("{{ let __l: Vec<f64> = ({a}); __l.len() as f64 }}"),
+                                RustTy::Num,
+                            ))
+                        }
                     }
                     RustTy::Text => Ok((format!("(({a}).chars().count() as f64)"), RustTy::Num)),
                     _ => Err(unsupported("len_non_collection")),
@@ -1344,13 +1553,37 @@ impl<'a> FnEmitter<'a> {
                     RustTy::List(inner) if *inner == RustTy::Num => {
                         Ok((format!("({a}).iter().copied().sum::<f64>()"), RustTy::Num))
                     }
-                    RustTy::ListUnknown => Ok(("0.0_f64".to_string(), RustTy::Num)),
+                    RustTy::ListUnknown => {
+                        if matches!(&args[0], Expr::Ref(_)) {
+                            Ok((format!("__ilo_sum_f64(&({a}))"), RustTy::Num))
+                        } else {
+                            Ok((
+                                format!(
+                                    "{{ let __s: Vec<f64> = ({a}); __s.iter().copied().sum::<f64>() }}"
+                                ),
+                                RustTy::Num,
+                            ))
+                        }
+                    }
                     _ => Err(unsupported("sum_non_num_list")),
                 }
             }
             ("prnt", 1) => {
+                // Evaluate argument into a temporary before borrowing `__ilo_out`
+                // so nested calls like `prnt (prnt 5)` compile cleanly.
                 let (a, ty) = self.emit_expr(&args[0], true)?;
-                Ok((format!("__ilo_prnt(__ilo_out, {a})"), ty))
+                let tmp = self.fresh_tmp("prnt");
+                if ty == RustTy::ListUnknown {
+                    Ok((
+                        format!("{{ let {tmp}: Vec<f64> = ({a}); __ilo_prnt(__ilo_out, {tmp}) }}"),
+                        RustTy::List(Box::new(RustTy::Num)),
+                    ))
+                } else {
+                    Ok((
+                        format!("{{ let {tmp} = ({a}); __ilo_prnt(__ilo_out, {tmp}) }}"),
+                        ty,
+                    ))
+                }
             }
             ("prnt-u32-le", 1) => {
                 let (a, ty) = self.emit_expr(&args[0], false)?;
@@ -1359,7 +1592,17 @@ impl<'a> FnEmitter<'a> {
                 {
                     return Err(unsupported("prnt_u32_le_non_num_list"));
                 }
-                Ok((format!("__ilo_prnt_u32_le(__ilo_out, &({a}))"), RustTy::Num))
+                if matches!(&args[0], Expr::Ref(_)) {
+                    Ok((format!("__ilo_prnt_u32_le(__ilo_out, &({a}))"), RustTy::Num))
+                } else {
+                    let tmp = self.fresh_tmp("u32s");
+                    Ok((
+                        format!(
+                            "{{ let {tmp}: Vec<f64> = ({a}); __ilo_prnt_u32_le(__ilo_out, &{tmp}) }}"
+                        ),
+                        RustTy::Num,
+                    ))
+                }
             }
             ("str", 1) => {
                 let (a, _) = self.emit_expr(&args[0], false)?;

@@ -9399,6 +9399,9 @@ impl<'a> VM<'a> {
                 self.stack.truncate(base);
                 self.frames.pop();
                 if self.frames.is_empty() {
+                    if let Err(msg) = flush_u32_le_stdout() {
+                        return Err(VmError::Runtime(msg));
+                    }
                     return Ok(result.to_value());
                 }
                 // SAFETY: we just checked !self.frames.is_empty().
@@ -11425,6 +11428,9 @@ impl<'a> VM<'a> {
                             // depth requested by OP_DEFER_DRAIN's thunk runner.
                             if stop == 0 {
                                 self.arena.reset();
+                                if let Err(msg) = flush_u32_le_stdout() {
+                                    vm_err!(VmError::Runtime(msg));
+                                }
                             }
                             return Ok(result.to_value_with_program(&self.program.func_names));
                         }
@@ -11456,6 +11462,10 @@ impl<'a> VM<'a> {
                             }
                             if stop == 0 {
                                 self.arena.reset();
+                                if let Err(msg) = flush_u32_le_stdout() {
+                                    result.drop_rc();
+                                    vm_err!(VmError::Runtime(msg));
+                                }
                             }
                             let val = result.to_value_with_program(&self.program.func_names);
                             result.drop_rc();
@@ -14365,6 +14375,16 @@ impl<'a> VM<'a> {
                             ));
                         }
                     };
+                    if matches!(
+                        builtin,
+                        crate::builtins::Builtin::Rdin
+                            | crate::builtins::Builtin::Rdinl
+                            | crate::builtins::Builtin::Prnt
+                            | crate::builtins::Builtin::PrntU32Le
+                    ) && let Err(msg) = flush_u32_le_stdout()
+                    {
+                        vm_err!(VmError::Runtime(msg));
+                    }
 
                     // Collect args as owned Values. We deliberately do not
                     // mutate the source registers — the bridge owns its copies
@@ -18865,6 +18885,17 @@ pub(crate) extern "C" fn jit_call_builtin_tree(
         Some(b) => b,
         None => return TAG_NIL,
     };
+    if matches!(
+        builtin,
+        crate::builtins::Builtin::Rdin
+            | crate::builtins::Builtin::Rdinl
+            | crate::builtins::Builtin::Prnt
+            | crate::builtins::Builtin::PrntU32Le
+    ) && let Err(msg) = flush_u32_le_stdout()
+    {
+        jit_set_runtime_error_with_span(VmError::Runtime(msg), span_bits);
+        return TAG_NIL;
+    }
     // SAFETY: caller guarantees `regs_ptr` points to `argc` valid NanVals.
     // NanVal is Copy (u64); reading by value never aliases.
     let regs: &[NanVal] = unsafe {
@@ -20851,8 +20882,12 @@ pub(crate) extern "C" fn jit_prnt_u32_le(v: u64, span_bits: u64) -> u64 {
 #[cfg(feature = "cranelift")]
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn jit_prt_main_result(v: u64) -> u64 {
-    let _ = flush_u32_le_stdout();
     let nv = NanVal(v);
+    if let Err(e) = flush_u32_le_stdout() {
+        eprintln!("runtime error[ILO-R019]: {e}");
+        nv.clone_rc();
+        return 1;
+    }
     // Decide based on tag before reifying to a Value (cheap and avoids a
     // pointless heap clone for the common Number/Bool/Nil case).
     let tag = v & TAG_MASK;
@@ -20890,8 +20925,12 @@ pub(crate) extern "C" fn jit_prt_main_result(v: u64) -> u64 {
 #[cfg(feature = "cranelift")]
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn jit_prt_main_result_suppress(v: u64) -> u64 {
-    let _ = flush_u32_le_stdout();
     let nv = NanVal(v);
+    if let Err(e) = flush_u32_le_stdout() {
+        eprintln!("runtime error[ILO-R019]: {e}");
+        nv.clone_rc();
+        return 1;
+    }
     let tag = v & TAG_MASK;
     if tag == TAG_ERR {
         // Err must always print to stderr — see `print_value` comment.

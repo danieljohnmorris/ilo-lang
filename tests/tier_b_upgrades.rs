@@ -541,7 +541,8 @@ main>n /io
         "--rs binary stdout != Tree oracle"
     );
 
-    // 5. Cranelift AOT (`ilo build -o ...`) when libilo.a is available
+    // 5. Cranelift AOT (`ilo build -o ...`) — skip ONLY when libilo.a is absent;
+    // any other AOT build failure must fail the test loudly.
     let aot_bin_path = dir.path().join("voxel_mini_aot");
     let build_aot = Command::new(ilo_bin())
         .args([
@@ -552,7 +553,12 @@ main>n /io
         ])
         .output()
         .unwrap();
-    if build_aot.status.success() {
+    let aot_stderr = String::from_utf8_lossy(&build_aot.stderr);
+    if !aot_stderr.contains("cannot find libilo.a") {
+        assert!(
+            build_aot.status.success(),
+            "Cranelift AOT build failed: {aot_stderr}"
+        );
         let aot_run = Command::new(&aot_bin_path).output().unwrap();
         assert!(
             aot_run.status.success(),
@@ -643,4 +649,112 @@ fn prnt_u32_le_flushes_before_text_prnt_in_vm_and_jit() {
             "interleaved stdout mismatch on engine {extra:?}"
         );
     }
+}
+
+#[test]
+fn rust_backend_edge_cases_match_vm_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases: &[(&str, &str, &str)] = &[
+        // Nested /io calls (prnt inside prnt + user /io fn inside user /io fn)
+        (
+            "nested_io",
+            "say x:n>n /io;prnt x\nmain>n /io;prnt (say (prnt 5))\n",
+            "5\n5\n5\n",
+        ),
+        // Tail loops return last iteration's value (ForRange, ForEach, While)
+        (
+            "tail_loops",
+            "f1>n;@i 0..3{i}\nf2>n;@x [10 20 30]{x}\nf3>n;k=0;wh (<k 4){k=+k 1;k}\nmain>n;+ (+ (f1) (f2)) (f3)\n",
+            "36\n",
+        ),
+        // `within` evaluates all 3 args eagerly even when v < lo
+        (
+            "within_eager",
+            "main>b /io;within 0 1 (prnt 2)\n",
+            "2\nfalse\n",
+        ),
+        // `sum (prnt [])` evaluates its argument and prints [] before returning 0
+        (
+            "sum_empty_side_effect",
+            "main>n /io;sum (prnt [])\n",
+            "[]\n0\n",
+        ),
+        // Empty list literal in `len []` compiles with concrete Rust type
+        ("len_empty", "main>n;len []\n", "0\n"),
+    ];
+
+    for (name, src, expected) in cases {
+        let src_path = dir.path().join(format!("{name}.@"));
+        let bin_path = dir.path().join(format!("{name}_rs"));
+        std::fs::write(&src_path, src).unwrap();
+
+        let vm = Command::new(ilo_bin())
+            .args(["run", src_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            vm.status.success(),
+            "vm failed for {name}: {}",
+            String::from_utf8_lossy(&vm.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&vm.stdout),
+            *expected,
+            "vm mismatch for {name}"
+        );
+
+        let build = Command::new(ilo_bin())
+            .args([
+                "build",
+                src_path.to_str().unwrap(),
+                "--rs",
+                "-o",
+                bin_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "--rs build failed for {name}: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        let run = Command::new(&bin_path).output().unwrap();
+        assert!(
+            run.status.success(),
+            "--rs run failed for {name}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            *expected,
+            "--rs stdout mismatch for {name}"
+        );
+    }
+
+    // Mutating the iterated list inside ForEach (`xs=[1 2];@x xs{xs=+=xs x};xs`)
+    // must snapshot the collection so Rust's borrow checker accepts it and
+    // output matches the tree interpreter oracle (`[1, 2, 1, 2]`).
+    let mut_src = "main>L n;xs=[1 2];@x xs{xs=+=xs x};xs\n";
+    let mut_path = dir.path().join("foreach_mutate.@");
+    let mut_bin = dir.path().join("foreach_mutate_rs");
+    std::fs::write(&mut_path, mut_src).unwrap();
+    let build_mut = Command::new(ilo_bin())
+        .args([
+            "build",
+            mut_path.to_str().unwrap(),
+            "--rs",
+            "-o",
+            mut_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_mut.status.success(),
+        "--rs build failed for foreach_mutate: {}",
+        String::from_utf8_lossy(&build_mut.stderr)
+    );
+    let run_mut = Command::new(&mut_bin).output().unwrap();
+    assert!(run_mut.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_mut.stdout), "[1, 2, 1, 2]\n");
 }
