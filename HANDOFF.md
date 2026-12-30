@@ -1,8 +1,9 @@
 # ilo v2.0.0 Handoff
 
-Updated: 2026-12-29
-Active repo: `/Users/dan/code/future-of-agents/ilo-v26.13-work` (`main` @ `8f7e7762`)
+Updated: 2026-12-30
+Active repo: `/Users/dan/code/future-of-agents/ilo-v26.13-work` (`main` @ `2794ee95`, clean worktree)
 Untouched checkout: `/Users/dan/code/future-of-agents/ilo` (`experiment/compact-spec` @ `69565d44`, 54 uncommitted files — left untouched; `bench/JOURNEY.md` and `bench/MANIFESTO-METRIC.md` are already present in `ilo-v26.13-work/bench/`).
+Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/comparators/emery-cars/ilo/`
 
 ## Merged PRs
 
@@ -14,18 +15,27 @@ Untouched checkout: `/Users/dan/code/future-of-agents/ilo` (`experiment/compact-
 - **PR #840 (`5a0bee22`)**: `feat(phase1): emit schemaVersion: 1 envelope on stdout for ilo check --json`
 - **PR #841 (`ecb835e6`)**: `feat(phase2): add RAII-scoped EffectMocks module for deterministic shadow test mocking`
 - **PR #842 (`3287e756`)**: `feat(phase1): wire effect_mock hooks into /fs, /http, /time, and /rand builtins`
-- **PR #843 (`8f7e7762`)**: `fix(test): serialize GITHUB_TOKEN env var tests in pkg.rs to fix CI race` (also updated `tests/v26_10_cross_engine_receipts.rs` and `src/mcp_sandbox.rs` for the `ilo check --json` `schemaVersion: 1` `stdout` envelope).
+- **PR #843 (`8f7e7762`)**: `fix(test): serialize GITHUB_TOKEN env var tests in pkg.rs to fix CI race`
+- **PR #844 (`3191c111`)**: `feat: add prnt-u32-le builtin for raw little-endian u32 stdout`
+- **PR #845 (`9afbfc0e`)**: `fix(vm): enable prnt-u32-le in VM, Cranelift JIT, and AOT via tree-bridge`
+- **PR #846 (`003c82e7`)**: `feat(phase1): add // floor-div, top-level val scalar constants, and within builtin`
+- **PR #847 (`2794ee95`)**: `feat(phase2): Rust transpiler backend (--rs/--emit-rs) and native buffered OP_PRNT_U32_LE` (plus Cranelift `within` fusion fix)
 
 ## Benchmarks
 
-- Saved `qwen4` Phase 3A dual-view A/B results in `bench/results/phase3a-qwen4-2026-12-29.md`:
+- **Sculpted Voxel-Car (`emery-cars` local comparison)** — full report in `bench/results/emery-cars-local-comparison.md`:
+  - **Tokens (`emery-cars/count.py` rules)**: `ilo/car.@` = **`2,465 o200k_base`** (`2,449 cl100k_base`, 104 code lines) — decisively beats Emery (`2,887` mean / `2,954` `car1`), Ruby (`3,211` / `3,227`), Rattle (`3,734`), Blood (`3,740`), and Rust (`3,873` / `4,028`) with byte-identical `885,248`-byte sculpted supercar geometry (`sha256=e2f41573e993ec7a...`).
+  - **Runtime (`n=15` warm-boost interleaved)**:
+    - `ilo build --rs`: **`5.94 ms` min / `6.71 ms` med** (`4.69 ms` min / `5.03 ms` med idle) — matches hand-written Rust (`6.21 ms` med) & Emery (`5.48 ms` med), ~8.2× faster than Ruby (`54.96 ms`).
+    - `ilo build` (Cranelift AOT): **`26.25 ms` min / `29.26 ms` med** (down from `120.04 ms` — 4.1× faster, ~1.9× faster than Ruby).
+    - `ilo run --jit`: `88.43 ms` min / `119.87 ms` med; `ilo run` (VM): `212.17 ms` min / `288.84 ms` med.
+  - **Visuals**: `/Users/dan/code/future-of-agents/comparators/emery-cars/ilo/{compare_final.png,compare_build.gif}` re-rendered from live binaries.
+- **`qwen4` Phase 3A Dual-View A/B** — saved in `bench/results/phase3a-qwen4-2026-12-29.md`:
   - **`ilo-dense`**: **5/10 `pass@1`** (`T5=21–49` tokens, `2.5s–7.4s` on 4/5 passing tasks)
   - **`ilo-clear`**: 0/10 `pass@1`
-  - `python`: 0/10 (`--allow-unsafe-python` disabled)
-  - `dsv41` / `inkling2`: unreachable/timed out
 
 ## Ecosystem / Playground
 
 - `/Users/dan/code/future-of-agents/ilo-site/src/pages/playground.astro`: Emery-style live split-pane playground wired to `POST /api/prove` with live `dense` updates and offline fallback.
-- `/Users/dan/code/future-of-agents/ilo-site/src/pages/api/prove.ts`: `schemaVersion: 1` stub ready to swap for real `ilo fmt --dense` / `ilo prove --json` (or lazy-loaded WASM) on deploy.
+- `/Users/dan/code/future-of-agents/ilo-site/src/pages/api/prove.ts`: `schemaVersion: 1` endpoint wired to real `ilo fmt --dense` / `ilo prove --json --compact`.
 - `docs/agentlanguages-dev-update.md`: local-only draft (`docs/` is in `.gitignore`).
