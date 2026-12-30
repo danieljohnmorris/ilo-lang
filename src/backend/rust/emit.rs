@@ -1297,6 +1297,122 @@ fn stmts_reassign_var(stmts: &[Spanned<Stmt>], name: &str) -> bool {
     false
 }
 
+fn stmts_constrains_map(stmts: &[Spanned<Stmt>], name: &str) -> bool {
+    stmts.iter().any(|s| stmt_constrains_map(&s.node, name))
+}
+
+fn stmt_constrains_map(stmt: &Stmt, name: &str) -> bool {
+    match stmt {
+        Stmt::Let { value, .. }
+        | Stmt::Return(value)
+        | Stmt::Expr(value)
+        | Stmt::Destructure { value, .. } => expr_constrains_map(value, name),
+        Stmt::Guard {
+            condition,
+            body,
+            else_body,
+            ..
+        } => {
+            expr_constrains_map(condition, name)
+                || stmts_constrains_map(body, name)
+                || else_body
+                    .as_ref()
+                    .is_some_and(|eb| stmts_constrains_map(eb, name))
+        }
+        Stmt::ForRange {
+            start,
+            end,
+            step,
+            body,
+            ..
+        } => {
+            expr_constrains_map(start, name)
+                || expr_constrains_map(end, name)
+                || step.as_ref().is_some_and(|e| expr_constrains_map(e, name))
+                || stmts_constrains_map(body, name)
+        }
+        Stmt::ForEach {
+            collection, body, ..
+        } => expr_constrains_map(collection, name) || stmts_constrains_map(body, name),
+        Stmt::While { condition, body } => {
+            expr_constrains_map(condition, name) || stmts_constrains_map(body, name)
+        }
+        Stmt::Match { subject, arms } => {
+            subject
+                .as_ref()
+                .is_some_and(|e| expr_constrains_map(e, name))
+                || arms.iter().any(|a| stmts_constrains_map(&a.body, name))
+        }
+        Stmt::Break(opt) => opt.as_ref().is_some_and(|e| expr_constrains_map(e, name)),
+        Stmt::Defer { expr, .. } => expr_constrains_map(expr, name),
+        Stmt::Continue => false,
+    }
+}
+
+fn expr_constrains_map(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Call { function, args, .. } => {
+            if function == "mset" && matches!(args.first(), Some(Expr::Ref(r)) if r == name) {
+                return true;
+            }
+            if !matches!(
+                function.as_str(),
+                "mget" | "mget-or" | "mhas" | "mkeys" | "mvals" | "mdel" | "len" | "prnt"
+            ) && args.iter().any(|a| matches!(a, Expr::Ref(r) if r == name))
+            {
+                return true;
+            }
+            args.iter().any(|a| expr_constrains_map(a, name))
+        }
+        Expr::BinOp { left, right, .. } => {
+            expr_constrains_map(left, name) || expr_constrains_map(right, name)
+        }
+        Expr::UnaryOp { operand, .. }
+        | Expr::Index {
+            object: operand, ..
+        }
+        | Expr::Field {
+            object: operand, ..
+        }
+        | Expr::Ok(operand)
+        | Expr::Err(operand)
+        | Expr::Todo(operand)
+        | Expr::Panic(operand) => expr_constrains_map(operand, name),
+        Expr::Ternary {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            expr_constrains_map(condition, name)
+                || expr_constrains_map(then_expr, name)
+                || expr_constrains_map(else_expr, name)
+        }
+        Expr::List(items)
+        | Expr::MakeClosure {
+            captures: items, ..
+        } => items.iter().any(|a| expr_constrains_map(a, name)),
+        Expr::Record { fields, .. } | Expr::AnonRecord { fields } => fields
+            .iter()
+            .any(|(_, e)| matches!(e, Expr::Ref(r) if r == name) || expr_constrains_map(e, name)),
+        Expr::With { object, updates } => {
+            expr_constrains_map(object, name)
+                || updates.iter().any(|(_, e)| {
+                    matches!(e, Expr::Ref(r) if r == name) || expr_constrains_map(e, name)
+                })
+        }
+        Expr::NilCoalesce { value, default } => {
+            expr_constrains_map(value, name) || expr_constrains_map(default, name)
+        }
+        Expr::Match { subject, arms } => {
+            subject
+                .as_ref()
+                .is_some_and(|e| expr_constrains_map(e, name))
+                || arms.iter().any(|a| stmts_constrains_map(&a.body, name))
+        }
+        Expr::Ref(_) | Expr::Literal(_) => false,
+    }
+}
+
 fn is_pure_bound_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(Literal::Number(_)) | Expr::Ref(_) => true,
@@ -1588,6 +1704,36 @@ impl<'a> FnEmitter<'a> {
             } else {
                 TailMode::Discard
             };
+            // Empty `m = mmap` that is never constrained by a later `mset` / typed call
+            // gets an explicit default `BTreeMap<String, f64>` annotation so rustc does
+            // not fail with E0282 when only read via `mget`.
+            if stmt_mode.is_discard()
+                && let Stmt::Let {
+                    name,
+                    value:
+                        Expr::Call {
+                            function,
+                            args,
+                            unwrap: UnwrapMode::None,
+                        },
+                } = &spanned.node
+                && function == "mmap"
+                && args.is_empty()
+                && self.lookup_var(name).is_none()
+                && !stmts_constrains_map(&stmts[idx + 1..], name)
+            {
+                self.scopes
+                    .last_mut()
+                    .unwrap()
+                    .insert(name.clone(), RustTy::MapUnknown);
+                let _ = writeln!(
+                    out,
+                    "{pad}let mut {}: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();",
+                    var_ident(name)
+                );
+                idx += 1;
+                continue;
+            }
             // Pre-size `xs = []` when immediately followed by a unit-step ForRange loop
             // whose bounds are side-effect-free, avoiding repeated Vec reallocations.
             if stmt_mode.is_discard()
@@ -2773,29 +2919,46 @@ impl<'a> FnEmitter<'a> {
                 args,
                 unwrap: UnwrapMode::PipePropagate,
             } if !args.is_empty() => {
-                // PipePropagate unwraps the piped-in value (last arg) BEFORE calling
-                // the function, leaving the call's return value untouched.
+                // PipePropagate evaluates ALL arguments in stored order first, then
+                // unwraps the piped-in value (last arg) before calling the function,
+                // leaving the call's return value untouched.
                 let last_idx = args.len() - 1;
+                let is_hof = matches!(function.as_str(), "map" | "flt" | "fld" | "flatmap");
+                let user_sig = self.fn_sigs.get(function).cloned();
+                let mut pre_lets = String::new();
+                let mut patched_args: Vec<Expr> = Vec::with_capacity(args.len());
+                self.scopes.push(HashMap::new());
+                for (i, arg) in args[..last_idx].iter().enumerate() {
+                    if is_hof && i == 0 {
+                        patched_args.push(arg.clone());
+                        continue;
+                    }
+                    let arg_hint = user_sig
+                        .as_ref()
+                        .and_then(|s| s.params.get(i).map(|(_, t)| t));
+                    let (ac, at) = self.emit_expr_hint(arg, true, arg_hint)?;
+                    let tmp_name = self.fresh_tmp("pa");
+                    let _ = write!(pre_lets, "let {} = {ac}; ", var_ident(&tmp_name));
+                    self.scopes.last_mut().unwrap().insert(tmp_name.clone(), at);
+                    patched_args.push(Expr::Ref(tmp_name));
+                }
                 let (last_code, last_ty) = self.emit_expr(&args[last_idx], true)?;
                 let (unwrapped_code, unwrapped_ty) =
                     self.apply_pipe_arg_unwrap(last_code, last_ty)?;
                 let pipe_var = self.fresh_tmp("pipe");
-                let mut patched_args: Vec<Expr> = args[..last_idx].to_vec();
-                patched_args.push(Expr::Ref(pipe_var.clone()));
-                self.scopes.push(HashMap::new());
+                let _ = write!(
+                    pre_lets,
+                    "let {} = {unwrapped_code}; ",
+                    var_ident(&pipe_var)
+                );
                 self.scopes
                     .last_mut()
                     .unwrap()
                     .insert(pipe_var.clone(), unwrapped_ty);
+                patched_args.push(Expr::Ref(pipe_var));
                 let (call_code, call_ty) = self.emit_call(function, &patched_args, expected)?;
                 self.scopes.pop();
-                Ok((
-                    format!(
-                        "{{ let {} = {unwrapped_code}; {call_code} }}",
-                        var_ident(&pipe_var)
-                    ),
-                    call_ty,
-                ))
+                Ok((format!("{{ {pre_lets}{call_code} }}"), call_ty))
             }
             Expr::Call {
                 function,
@@ -3782,18 +3945,26 @@ impl<'a> FnEmitter<'a> {
                         Ok((format!("({m}).get(&({kc})).cloned()"), RustTy::Optional(ev)))
                     }
                     RustTy::MapUnknown => {
-                        let val_ty = match expected {
-                            Some(RustTy::Optional(inner)) => (**inner).clone(),
-                            _ => RustTy::Num,
-                        };
-                        let k_str = kty.rust_type_str()?;
-                        let v_str = val_ty.rust_type_str()?;
-                        Ok((
-                            format!(
-                                "{{ let __m: &std::collections::BTreeMap<{k_str}, {v_str}> = &({m}); __m.get(&({k})).cloned() }}"
+                        // An empty `mmap` always misses; avoid pinning a local `MapUnknown`
+                        // variable's value type here so a subsequent `mset m k v` with any
+                        // value type (e.g. String) still compiles cleanly.
+                        let (opt_ty, none_expr) = match expected {
+                            Some(t @ RustTy::Optional(inner)) => (
+                                t.clone(),
+                                format!("Option::<{}>::None", inner.rust_type_str()?),
                             ),
-                            RustTy::Optional(Box::new(val_ty)),
-                        ))
+                            _ => (RustTy::NilUnknown, "Option::<f64>::None".to_string()),
+                        };
+                        if matches!(&args[0], Expr::Ref(_)) {
+                            Ok((format!("{{ let _ = ({k}); {none_expr} }}"), opt_ty))
+                        } else {
+                            Ok((
+                                format!(
+                                    "{{ let _: std::collections::BTreeMap<String, f64> = ({m}); let _ = ({k}); {none_expr} }}"
+                                ),
+                                opt_ty,
+                            ))
+                        }
                     }
                     _ => Err(unsupported("mget_non_map")),
                 }

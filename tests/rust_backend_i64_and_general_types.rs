@@ -503,6 +503,34 @@ main>n /io
         "B\nA\n13\n",
         "expected source-order record eval (B then A) and match-expr ret yielding 2 (+ 1 + 10 = 13)"
     );
+
+    // Empty map `mget` followed by String-valued `mset` must compile and match VM.
+    let empty_map_str_src = r#"
+main>t
+  m = mmap
+  miss = mget m "missing"
+  m = mset m "k" "hi"
+  a = miss ?? "none"
+  b = mget m "k" ?? ""
+  + (+ a "|") b
+"#;
+    assert_vm_and_rs_eq("empty_map_then_str_mset", empty_map_str_src, &[]);
+
+    // PipePropagate must evaluate earlier arguments (and their effects) before
+    // unwrapping/propagating the last (piped) argument.
+    let pipe_effect_src = r#"
+add2 a:n b:n>n; + a b
+run-pipe>R n t /io
+  r = num "bad" >> add2 (prnt 1)
+  ~r
+main>t /io
+  res = run-pipe
+  ?res {
+    ~v: str v
+    ^msg: + "err:" msg
+  }
+"#;
+    assert_vm_and_rs_eq("pipe_arg_effect_order", pipe_effect_src, &[]);
 }
 
 #[test]
