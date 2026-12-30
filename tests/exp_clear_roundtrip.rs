@@ -220,3 +220,41 @@ fn clear_parser_rejects_deeply_nested_input_with_p103() {
         .expect_err("deeply nested else-if chain must be rejected with ILO-P103");
     assert!(err_elif.contains("ILO-P103"), "got: {err_elif}");
 }
+
+#[test]
+fn clear_to_dense_preserves_nested_call_argument_parens() {
+    let td = tempfile::tempdir().unwrap();
+    let clear_src = r#"fn step(xs: List<text>, parts: List<text>) -> text {
+  if len(xs) == 0 {
+    return join(parts, "/");
+  }
+  return step(slice(xs, 1, -1), take(-1, parts));
+}
+"#;
+    let iloc_path = td.path().join("nested.iloc");
+    std::fs::write(&iloc_path, clear_src).unwrap();
+
+    let dense = Command::new(ilo_bin())
+        .args(["fmt", "--dense", iloc_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        dense.status.success(),
+        "ilo fmt --dense failed: {}",
+        String::from_utf8_lossy(&dense.stderr)
+    );
+    let dense_src = String::from_utf8_lossy(&dense.stdout);
+    let dense_path = td.path().join("nested.@");
+    std::fs::write(&dense_path, dense_src.as_ref()).unwrap();
+
+    let chk = Command::new(ilo_bin())
+        .args(["check", "--json", dense_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "re-checking dense output failed:\ndense:\n{dense_src}\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr)
+    );
+}

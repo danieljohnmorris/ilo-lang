@@ -677,3 +677,129 @@ fn runtime_error_parity_for_list_range_and_mod_edge_cases() {
         );
     }
 }
+
+#[test]
+fn rust_backend_slc_fmt2_default_on_err_and_stdin_parity() {
+    let pure_src = r#"
+main>t
+  s = "hello world"
+  a = slc s 0 5
+  b = slc s 6 -1
+  c = slc s -5 -1
+  xs = slc ["a" "b" "c" "d"] 1 -1
+  ys = slc ["a" "b" "c" "d"] -2 4
+  f1 = fmt2 3.14159 2
+  f2 = fmt2 5 0
+  n1 = default-on-err (num "42") -1
+  n2 = default-on-err (num "bad") -1
+  cat [a b c (cat xs ",") (cat ys ",") f1 f2 (str n1) (str n2)] "|"
+"#;
+    assert_vm_and_rs_eq("slc_fmt2_default", pure_src, &[]);
+
+    let stdin_src = r#"
+main>t /io
+  lines = default-on-err rdinl []
+  raw = default-on-err rdin ""
+  + (+ (cat lines ";") "|") (str (len raw))
+"#;
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let src_path = dir.path().join("stdin_test.@");
+    let bin_path = dir.path().join("stdin_test.bin");
+    std::fs::write(&src_path, stdin_src).expect("write stdin_src");
+
+    let build = ilo()
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "--rs",
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build --rs stdin");
+    assert!(
+        build.status.success(),
+        "build --rs stdin failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut vm_child = ilo()
+        .arg(&src_path)
+        .arg("--vm")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vm");
+    vm_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"alpha\nbeta\n")
+        .unwrap();
+    let vm_out = vm_child.wait_with_output().expect("vm wait");
+    assert!(vm_out.status.success());
+
+    let mut rs_child = Command::new(&bin_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rs");
+    rs_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"alpha\nbeta\n")
+        .unwrap();
+    let rs_out = rs_child.wait_with_output().expect("rs wait");
+    assert!(rs_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&rs_out.stdout),
+        String::from_utf8_lossy(&vm_out.stdout)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&rs_out.stdout).trim(),
+        "alpha;beta|0"
+    );
+
+    // Sandbox fail-closed check for rdin/rdinl
+    let sandbox_src = r#"
+main>t /io
+  r = rdin
+  ?r {
+    ~s: s
+    ^e: e
+  }
+"#;
+    let sb_path = dir.path().join("stdin_sb.@");
+    let sb_bin = dir.path().join("stdin_sb.bin");
+    std::fs::write(&sb_path, sandbox_src).expect("write sb_src");
+    let sb_build = ilo()
+        .args([
+            "build",
+            sb_path.to_str().unwrap(),
+            "--rs",
+            "-o",
+            sb_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build --rs sb");
+    assert!(
+        sb_build.status.success(),
+        "build --rs sb failed: {}",
+        String::from_utf8_lossy(&sb_build.stderr)
+    );
+    let sb_run = Command::new(&sb_bin)
+        .env("ILO_SANDBOX", "1")
+        .output()
+        .expect("run sb");
+    assert!(sb_run.status.success());
+    assert!(
+        String::from_utf8_lossy(&sb_run.stdout).contains("capability denied"),
+        "expected capability denied in sandbox, got: {}",
+        String::from_utf8_lossy(&sb_run.stdout)
+    );
+}

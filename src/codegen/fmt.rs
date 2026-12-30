@@ -944,7 +944,26 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
             if args.is_empty() {
                 format!("{}{}()", function, bang)
             } else {
-                let args_str: Vec<String> = args.iter().map(|a| fmt_expr(a, mode)).collect();
+                let args_str: Vec<String> = args
+                    .iter()
+                    .map(|a| {
+                        let rendered = fmt_expr(a, mode);
+                        let needs_parens = match a {
+                            Expr::Call { args: inner, .. } => !inner.is_empty(),
+                            Expr::BinOp { .. }
+                            | Expr::Ternary { .. }
+                            | Expr::UnaryOp { .. }
+                            | Expr::NilCoalesce { .. }
+                            | Expr::With { .. } => true,
+                            _ => false,
+                        };
+                        if needs_parens {
+                            format!("({rendered})")
+                        } else {
+                            rendered
+                        }
+                    })
+                    .collect();
                 format!("{}{} {}", function, bang, args_str.join(" "))
             }
         }
