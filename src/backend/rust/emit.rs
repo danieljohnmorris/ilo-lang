@@ -733,6 +733,71 @@ fn __ilo_unq<T: Clone + PartialEq>(xs: &[T]) -> Vec<T> {
     out
 }
 
+/// Enforce optional runtime filesystem capability policy (`ILO_SANDBOX`,
+/// `ILO_ALLOW_READ`, `ILO_ALLOW_WRITE`) for transpiled `/fs` builtins.
+fn __ilo_check_fs_cap(path: &str, write: bool) -> Result<(), String> {
+    let sandbox = std::env::var("ILO_SANDBOX")
+        .ok()
+        .is_some_and(|v| !v.is_empty() && v != "0");
+    let allow_var = if write { "ILO_ALLOW_WRITE" } else { "ILO_ALLOW_READ" };
+    let allow_raw = std::env::var(allow_var).ok();
+    if !sandbox && allow_raw.is_none() {
+        return Ok(());
+    }
+    let prefixes: Vec<std::path::PathBuf> = allow_raw
+        .unwrap_or_default()
+        .split([':', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::fs::canonicalize(s).ok())
+        .collect();
+    if prefixes.is_empty() {
+        return Err(format!(
+            "capability denied: {} access to '{}' blocked in sandbox mode",
+            if write { "write" } else { "read" },
+            path
+        ));
+    }
+    let target = std::path::Path::new(path);
+    let resolved = if target.exists() {
+        std::fs::canonicalize(target).map_err(|e| format!("capability denied: {e}"))?
+    } else if write {
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let canon_parent =
+            std::fs::canonicalize(parent).map_err(|e| format!("capability denied: {e}"))?;
+        let fname = target
+            .file_name()
+            .ok_or_else(|| "capability denied: invalid write path".to_string())?;
+        canon_parent.join(fname)
+    } else {
+        return Err(format!("capability denied: cannot resolve '{}'", path));
+    };
+    if prefixes.iter().any(|p| resolved.starts_with(p)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "capability denied: {} access to '{}' outside allowed paths",
+            if write { "write" } else { "read" },
+            path
+        ))
+    }
+}
+
+fn __ilo_rd(path: &str) -> Result<String, String> {
+    __ilo_check_fs_cap(path, false)?;
+    std::fs::read_to_string(path).map_err(|e| e.to_string())
+}
+
+fn __ilo_wr(path: String, content: &str) -> Result<String, String> {
+    __ilo_check_fs_cap(&path, true)?;
+    std::fs::write(&path, content.as_bytes())
+        .map(|_| path)
+        .map_err(|e| e.to_string())
+}
+
 "#,
     );
 }
@@ -3844,7 +3909,7 @@ impl<'a> FnEmitter<'a> {
                     return Err(unsupported("rd_non_text_path"));
                 }
                 Ok((
-                    format!("std::fs::read_to_string(&({p})).map_err(|__e| __e.to_string())"),
+                    format!("__ilo_rd(&({p}))"),
                     RustTy::Result(Box::new(RustTy::Text), Box::new(RustTy::Text)),
                 ))
             }
@@ -3855,9 +3920,7 @@ impl<'a> FnEmitter<'a> {
                     return Err(unsupported("wr_non_text"));
                 }
                 Ok((
-                    format!(
-                        "{{ let __p = {p}; std::fs::write(&__p, ({c}).as_bytes()).map(|_| __p).map_err(|__e| __e.to_string()) }}"
-                    ),
+                    format!("__ilo_wr({p}, &({c}))"),
                     RustTy::Result(Box::new(RustTy::Text), Box::new(RustTy::Text)),
                 ))
             }

@@ -1,10 +1,15 @@
 //! Rust transpiler & native compilation backend (`ilo build <file.@> --rs`).
 //!
-//! Lowers typed/pure/numeric/IO `ilo` AST into clean, idiomatic Rust using
-//! native `f64`/`bool`/`Vec`, `#[inline(always)]` helpers, and a 1 MiB
-//! `std::io::BufWriter` around `stdout.lock()`. Fails closed with
+//! Lowers typed `ilo` AST into clean, idiomatic Rust using native `i64`/`f64`/
+//! `bool`/`Vec`/`BTreeMap`/`Option`/`Result`, `#[inline(always)]` helpers, and
+//! a 64 KiB buffered `stdout.lock()` writer. Fails closed with
 //! [`BackendError::UnsupportedFeature`] on dynamic or unimplemented constructs
 //! rather than emitting broken Rust.
+//!
+//! ## Capability note
+//! Compiled `--rs` binaries are standalone native executables (matching `ilo build`
+//! Cranelift AOT). Generated `/fs` builtins (`rd`, `wr`) enforce runtime
+//! `ILO_SANDBOX`, `ILO_ALLOW_READ`, and `ILO_ALLOW_WRITE` policies when set.
 //!
 //! ## CLI surface
 //!

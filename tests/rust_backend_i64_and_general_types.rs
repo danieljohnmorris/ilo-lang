@@ -233,4 +233,45 @@ main>R t t /fs
 "#
     );
     assert_vm_and_rs_eq("fs_match", &src, &[]);
+
+    // Verify runtime sandbox capability gating (`ILO_SANDBOX`, `ILO_ALLOW_READ`/`ILO_ALLOW_WRITE`).
+    let src_path = dir.path().join("fs_cap.@");
+    let bin_path = dir.path().join("fs_cap.bin");
+    std::fs::write(&src_path, &src).expect("write src");
+    let build = ilo()
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "--rs",
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build");
+    assert!(build.status.success(), "build fs_cap failed");
+
+    let denied = Command::new(&bin_path)
+        .env("ILO_SANDBOX", "1")
+        .env_remove("ILO_ALLOW_READ")
+        .env_remove("ILO_ALLOW_WRITE")
+        .output()
+        .expect("run sandboxed");
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("capability denied"),
+        "expected capability denied, got: {}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+
+    let allowed = Command::new(&bin_path)
+        .env("ILO_SANDBOX", "1")
+        .env("ILO_ALLOW_READ", dir.path())
+        .env("ILO_ALLOW_WRITE", dir.path())
+        .output()
+        .expect("run allowed");
+    assert!(
+        allowed.status.success(),
+        "expected allowed dir to succeed: stderr={}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
 }
