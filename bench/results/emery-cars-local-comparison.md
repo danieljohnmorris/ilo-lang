@@ -71,14 +71,28 @@ Measured using `emery-cars/count.py` rules (non-blank, non-comment lines; `tikto
 
 ### Historical Progression Across Sessions
 
-> **Cross-session caveat:** Each column below was recorded in a separate session on the same host, so ambient CPU thermal/frequency state shifted between sessions (unchanged controls ran ~23–28% faster in the `aef2bda9` session: Emery `5.48 → 3.95 ms`, Rust `6.21 → 4.57 ms`, Ruby `54.96 → 42.40 ms`). The parenthesized ratios normalize each `ilo` engine against the unchanged Emery/Ruby controls measured in the **same** interleaved run.
+> **Cross-session caveat:** Each column below was recorded in a separate session on the same host, so ambient CPU thermal/frequency state shifted between sessions. The parenthesized ratios normalize each `ilo` engine against the unchanged Emery/Ruby controls measured in the **same** interleaved run.
 
-| Engine | Baseline (`9afbfc0e`, PR #845) | After PR #847 (`2794ee95`) | After PR #849 + #850 (`aef2bda9`) | Same-Run Control-Normalized Gain (PR #847 → #850) |
+| Engine | Baseline (`9afbfc0e`, PR #845) | After PR #847 (`2794ee95`) | After PR #849 + #850 (`aef2bda9`) | After PR #857 + Native CLI Opcodes |
 |---|---:|---:|---:|---:|
-| `ilo build --rs` | — | 6.71 ms *(1.22× Emery)* | **3.84 ms *(0.97× Emery)*** | **1.26×** (from slower to faster than Emery & Rust) |
-| `ilo build` (Cranelift AOT) | 120.04 ms | 29.26 ms *(5.34× Emery)* | **12.15 ms *(3.08× Emery)*** *(~6.8 ms macOS dyld + ~5.4 ms compute)* | **1.73×** (raw `2.41×`; ~`9.9×` raw vs `9afbfc0e`) |
-| `ilo run --jit` | — | 119.87 ms *(1.81× Ruby)* | **38.16 ms *(0.90× Ruby)*** | **2.02×** (now faster than Ruby `42.58 ms`) |
-| `ilo run` (VM) | — | 288.84 ms *(4.36× Ruby)* | **171.00 ms *(4.02× Ruby)*** | **1.08×** (raw `1.69×`) |
+| `ilo build --rs` | — | 6.71 ms *(1.22× Emery)* | 3.84 ms *(0.97× Emery)* | **4.54 ms *(1.09× Emery, faster than Rust `4.62 ms`; `443 KB` binary)*** |
+| `ilo build` (Cranelift AOT) | 120.04 ms (`13.9 MB`) | 29.26 ms *(5.34× Emery)* | 12.15 ms *(3.08× Emery, `13.9 MB`)* | **10.51 ms *(2.53× Emery, `4.3×` faster than Ruby `45.37 ms`; `665 KB` binary — 21× smaller)*** |
+| `ilo run --jit` | — | 119.87 ms *(1.81× Ruby)* | 38.16 ms *(0.90× Ruby)* | **40.50 ms *(0.89× Ruby `45.37 ms`)*** |
+| `ilo run` (VM) | — | 288.84 ms *(4.36× Ruby)* | 171.00 ms *(4.02× Ruby)* | **176.98 ms *(3.90× Ruby)*** |
+
+### Post-Dead-Strip & Framework-Free Link Run (`n=15` Interleaved, PR #857+)
+
+Removing unused macOS frameworks (`CoreFoundation`/`Security`/`SystemConfiguration`) by default, enabling `-Wl,-dead_strip`, and skipping `ilo_aot_publish_program` when no dynamic HOF/tree-bridge opcode is emitted shrank the standalone zero-`rustc` Cranelift AOT binary from **`13.9 MB` → `665 KB` (21× smaller)** and cut its control-normalized ratio vs Emery from **`3.08×` → `2.53×`** (`10.51 ms` median, `10.09 ms` min):
+
+| Target | Binary Size | Output Bytes | SHA-256 (prefix) | Min | Median | Max |
+|---|---:|---:|---|---:|---:|---:|
+| Emery (`car1`, `rustc -O3`) | 444 KB | 885,248 | `43270b7c64f47ceb` | 3.80 ms | **4.15 ms** | 4.51 ms |
+| **`ilo build --rs`** (`rustc -O3`) | **443 KB** | 885,248 | `e2f41573e993ec7a` | **4.36 ms** | **4.54 ms** | 5.29 ms |
+| Rust (`car1`, `rustc -O3`) | 444 KB | 885,248 | `0039f518409babfb` | 4.21 ms | **4.62 ms** | 5.36 ms |
+| **`ilo build` (Cranelift AOT, zero `rustc`)** | **665 KB** | 885,248 | `e2f41573e993ec7a` | **10.09 ms** | **10.51 ms** | 11.38 ms |
+| **`ilo run --jit`** | — | 885,248 | `e2f41573e993ec7a` | **39.11 ms** | **40.50 ms** | 41.88 ms |
+| Ruby (`car1`, `ruby --disable-gems`) | — | 885,248 | `9366c471f8179301` | 43.71 ms | **45.37 ms** | 47.57 ms |
+| **`ilo run` (VM)** | — | 885,248 | `e2f41573e993ec7a` | **174.90 ms** | **176.98 ms** | 181.89 ms |
 
 ## Visuals
 

@@ -3974,7 +3974,7 @@ fn wr_run(env: &mut Env, args: Vec<Value>) -> Result<Value> {
 
 /// `#[inline(never)]` — fmt template args... > t
 #[inline(never)]
-fn fmt_run(args: &[Value]) -> Result<Value> {
+pub(crate) fn fmt_run(args: &[Value]) -> Result<Value> {
     let template = match &args[0] {
         Value::Text(s) => s.clone(),
         other => {

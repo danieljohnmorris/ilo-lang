@@ -1,7 +1,7 @@
 # ilo v2.0.0 Handoff
 
 Updated: 2026-12-30
-Active repo: `/Users/dan/code/future-of-agents/ilo-v26.13-work` (`main` @ `36bc7dbb`, clean worktree)
+Active repo: `/Users/dan/code/future-of-agents/ilo-v26.13-work` (`main`, clean worktree)
 Untouched checkout: `/Users/dan/code/future-of-agents/ilo` (`experiment/compact-spec` @ `69565d44`, 54 uncommitted files — left untouched; `bench/JOURNEY.md` and `bench/MANIFESTO-METRIC.md` are already present in `ilo-v26.13-work/bench/`).
 Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/comparators/emery-cars/ilo/`
 
@@ -29,16 +29,17 @@ Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/compa
 - **PR #854 (`f49a756f`)**: `feat(rust-backend,fmt): add rdin/rdinl/slc/fmt2/default-on-err to --rs and fix dense call-arg parens`
 - **PR #855 (`36bc7dbb`)**: `feat(clear,fmt,rust-backend): expose ilo -ai --clear, fix dense fmt, and support untyped brace lambdas + flat in --rs`
 - **PR #856 (`84ef9405`)**: `docs(bench): add iloBench v2 harness, results report, and update HANDOFF`
+- **PR #857 (`b6ac4915`)**: `feat(clear,aot): support direct .iloc build, fix dense closure fmt, fix AOT List/sum parity, and dead-strip fast AOT linking`
 
 ## Benchmarks
 
 - **Sculpted Voxel-Car (`emery-cars` local comparison)** — full report in `bench/results/emery-cars-local-comparison.md`:
   - **Tokens (`emery-cars/count.py` rules)**: `ilo/car.@` = **`2,465 o200k_base`** (`2,449 cl100k_base`, 104 code lines) — decisively beats Emery (`2,887` mean / `2,954` `car1`), Ruby (`3,211` / `3,227`), Rattle (`3,734`), Blood (`3,740`), and Rust (`3,873` / `4,028`) with byte-identical `885,248`-byte sculpted supercar geometry (`sha256=e2f41573e993ec7a...`).
-  - **Runtime (`n=15` interleaved, same host)**:
-    - `ilo build --rs`: **`3.68 ms` min / `3.84 ms` med** (`0.97×` Emery) — **outright beats both Emery (`3.95 ms` med) and hand-written Rust (`4.57 ms` med)**, ~11.0× faster than Ruby (`42.40 ms`).
-    - `ilo build` (Cranelift AOT, zero `rustc`): **`11.62 ms` min / `12.15 ms` med** (`3.08×` Emery, ~3.5× faster than Ruby; `1.73×` control-normalized gain over PR #847).
-    - `ilo run --jit`: **`37.73 ms` min / `38.16 ms` med** (`0.90×` Ruby, now faster than Ruby `42.58 ms`; `2.02×` control-normalized gain over PR #847).
-    - `ilo run` (VM): **`170.03 ms` min / `171.00 ms` med** (`4.02×` Ruby).
+  - **Runtime (`n=15` interleaved, same host — post-PR #857 dead-strip + framework-free AOT link)**:
+    - `ilo build --rs`: **`4.36 ms` min / `4.54 ms` med** (`443 KB` binary; beats hand-written Rust `4.62 ms`, matches Emery `4.15 ms`; prior warm run `3.84 ms` med / `0.97×` Emery).
+    - `ilo build` (Cranelift AOT, zero `rustc`): **`10.09 ms` min / `10.51 ms` med** (`665 KB` binary — **21× smaller** than `13.9 MB`; `2.53×` Emery, **4.3× faster than Ruby `45.37 ms`**).
+    - `ilo run --jit`: **`39.11 ms` min / `40.50 ms` med** (`0.89×` Ruby `45.37 ms`).
+    - `ilo run` (VM): **`174.90 ms` min / `176.98 ms` med** (`3.90×` Ruby).
   - **Visuals**: `/Users/dan/code/future-of-agents/comparators/emery-cars/ilo/{compare_final.png,compare_build.gif}` re-rendered from live binaries.
 - **`qwen4` Phase 3A Dual-View A/B** — saved in `bench/results/phase3a-qwen4-2026-12-29.md`:
   - **`ilo-dense`**: **5/10 `pass@1`** (`T5=21–49` tokens, `2.5s–7.4s` on 4/5 passing tasks)
@@ -49,8 +50,14 @@ Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/compa
 - **`iloBench v2` (6 real-world domains × 11 installed languages + prompt ablation + native AOT/`--rs`)** — harness in `bench/ilobench_v2/`, full report in `bench/results/ilobench-v2-report.md`:
   - **11-language matrix (`agy_helium`, 66 jobs, `65/66` verified)**: `ilo` (`10.65 ms`) and `ilo_clear` (`10.87 ms`) are the **#1 fastest check+exec loop** (beating Bash `15.2 ms`, Ruby `18.1 ms`, Node `56.1 ms`, Python `66.5 ms`, Go `137.1 ms`, TypeScript `137.1 ms`, Rust `191.4 ms`, Zig `4,791 ms`). Dense `ilo` (`379` median `o200k_base` tokens) is smaller than TypeScript (`390`), PHP (`392`), Rust (`416`), Go (`560`), and Zig (`826`).
   - **Prompt ablation (`zero` / `minimal` / `full ai.txt`)**: `full ai.txt` (~1,200 tok) beats `minimal` (~200 tok) on both pass rate and total generation cost (`3/3` first-pass, `0` repairs, `3.1×` fewer emitted tokens on `agy_helium`). Zero-prompt dense `.@` is `0/6` across Helium & Hydrogen.
-  - **Official `ilo -ai --clear` spec (`clear-spec.md`, v2)**: across all 6 domains (`agy_helium`), hit **6/6 (100%) first-pass verified** with **`0.00` avg repairs** (`-100%` vs `1.83`), cutting emitted tokens `T5` `-73%` (`4,472 → 1,216`, beating Go `1,465`), reasoning tokens `T6` `-64%` (`5,181 → 1,876`, matching Bash `1,820`), and source `o200k_base` `-31%` (`651 → 448`).
-  - **Native speed across all 6 domains (`n=9` median, exact stdout verified)**: **`ilo build --rs`** compiled **6/6 domains** at **`1.87 ms` median** — outright beating hand-generated **Zig (`2.36 ms`)**, **Rust (`2.47 ms`)**, and **Go (`3.13 ms`)**; standalone **Cranelift AOT (`ilo build`, zero `rustc`)** now covers **6/6 domains** at **`3.18 ms` median** (`2.41–3.71 ms`, matching Go `3.13 ms` and `5.6×` faster than Python `17.72 ms`).
+  - **Official `ilo -ai --clear` spec (`clear-spec.md`, v2 — 4-model confirmation, 24 jobs)**: **23/24 (95.8%) verified, 21/24 (87.5%) first-pass** across frontier + local models:
+    - `agy_helium`: **6/6 first-pass** (`0.00` repairs, `T5=1,216` `-73%`, `T6=1,876` `-64%`, `o200k=448` `-31%`)
+    - `agy_hydrogen`: **6/6 first-pass** (`0.00` repairs, `T5=1,153`, `T6=2,629`, `o200k=466.5`)
+    - `spark3_qwen4` (`MAX_TOKENS=8192`): **6/6 verified, 4/6 first-pass** (`0.33` repairs, `T5=740`, `o200k=442`)
+    - `spark1_nemochonk` (`MAX_TOKENS=8192`): **5/6 first-pass** (`0.00` repairs, `T5=383`, `T6=1,150`, `o200k=355`)
+  - **Native speed across all 6 domains (`n=9` median, exact stdout verified, post native `OP_RDIN`/`OP_RDINL`/`OP_DEFAULT_ON_ERR`/`OP_FMT`)**:
+    - **`ilo build --rs`**: **6/6 domains at `1.90 ms` suite median** — beats hand-generated **Zig (`2.00 ms`)**, **Rust (`2.15 ms`)**, and **Go (`2.76 ms`)** on suite median.
+    - **`ilo build` (Cranelift AOT, zero `rustc`)**: **6/6 domains at `1.93 ms` suite median** (`1.65–2.31 ms`, **`652–730 KB` / `708 KB` median** on non-HOF CLI programs — down from `13.9 MB` / `5.55 ms`), beating **Zig (`2.00 ms`)**, **Rust (`2.15 ms`)**, **Go (`2.76 ms`)**, and **Python (`17.71 ms`, `9.2×` slower)** on the 6-domain suite median with **zero `rustc` toolchain**.
 
 ## Ecosystem / Playground (Deferred — On Hold Until Requested)
 

@@ -310,3 +310,225 @@ fn foreach_and_map_over_split_list_with_excess_capacity_cross_engine() {
         "2:10|20",
     );
 }
+
+#[test]
+fn native_cli_fmt_and_default_on_err_cross_engine() {
+    // Verify native OP_FMT and OP_DEFAULT_ON_ERR produce identical results
+    // across Tree, VM, Cranelift JIT, and Cranelift AOT without emitting
+    // OP_CALL_BUILTIN_TREE.
+    let src = concat!(
+        "main>t;\n",
+        "a=default-on-err (~42) 0;\n",
+        "b=default-on-err (^\"bad\") 99;\n",
+        "c=default-on-err (num \"12.5\") 0;\n",
+        "d=default-on-err (num \"nope\") -1;\n",
+        "out=fmt \"a={} b={} c={:.2f} d={}\" a b c d;\n",
+        "prnt out;\n",
+        "\"\"\n",
+    );
+    let expected = "a=42 b=99 c=12.50 d=-1";
+    let (src_path, bin_path) = tmp_paths("native-fmt-default-on-err");
+    std::fs::write(&src_path, src).expect("write ilo source");
+
+    for engine in [None, Some("--vm"), Some("--jit")] {
+        let mut cmd = ilo();
+        cmd.arg(&src_path);
+        if let Some(flag) = engine {
+            cmd.arg(flag);
+        }
+        cmd.arg("main");
+        let out = cmd.output().expect("failed to run ilo in-process");
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let code = out.status.code().unwrap_or(-1);
+        assert_eq!(stdout, expected, "fmt/default-on-err/{engine:?}");
+        assert_eq!(code, 0, "fmt/default-on-err/{engine:?} exit");
+    }
+    let (aot_stdout, aot_code) = run_aot(&src_path, &bin_path, "main");
+    assert_eq!(aot_stdout, expected, "fmt/default-on-err/aot");
+    assert_eq!(aot_code, 0, "fmt/default-on-err/aot exit");
+
+    let _ = std::fs::remove_file(&src_path);
+    let _ = std::fs::remove_file(&bin_path);
+}
+
+#[test]
+fn native_cli_rdin_and_rdinl_cross_engine_and_sandbox() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let run_with_stdin = |cmd: &mut Command, stdin_bytes: &[u8]| -> (String, i32) {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn child");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin_bytes)
+            .expect("write stdin");
+        let out = child.wait_with_output().expect("wait child");
+        (
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            out.status.code().unwrap_or(-1),
+        )
+    };
+
+    // 1. rdin + fmt across default, vm, jit, aot
+    let src_rdin = "main>R t t/io;raw=rdin!;prnt (fmt \"got={}\" (trm raw));~\"\"\n";
+    let (src_path, bin_path) = tmp_paths("native-rdin");
+    std::fs::write(&src_path, src_rdin).expect("write rdin source");
+    for engine in [None, Some("--vm"), Some("--jit")] {
+        let mut cmd = ilo();
+        cmd.arg(&src_path);
+        if let Some(flag) = engine {
+            cmd.arg(flag);
+        }
+        cmd.arg("main");
+        let (stdout, code) = run_with_stdin(&mut cmd, b"hello world\n");
+        assert_eq!(stdout, "got=hello world", "rdin/{engine:?}");
+        assert_eq!(code, 0, "rdin/{engine:?} exit");
+    }
+    let compile = ilo()
+        .args(["compile"])
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .arg("main")
+        .output()
+        .expect("ilo compile rdin");
+    assert!(
+        compile.status.success(),
+        "ilo compile rdin failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let (aot_stdout, aot_code) = run_with_stdin(&mut Command::new(&bin_path), b"hello world\n");
+    assert_eq!(aot_stdout, "got=hello world", "rdin/aot");
+    assert_eq!(aot_code, 0, "rdin/aot exit");
+
+    // 2. Sandbox denies rdin by default, allows with --allow-io=stdin
+    let mut denied_cmd = ilo();
+    denied_cmd
+        .args(["--sandbox", "--vm"])
+        .arg(&src_path)
+        .arg("main");
+    let (_out, denied_code) = run_with_stdin(&mut denied_cmd, b"secret\n");
+    assert_ne!(
+        denied_code, 0,
+        "sandbox without --allow-io=stdin must deny rdin"
+    );
+
+    let mut allowed_cmd = ilo();
+    allowed_cmd
+        .args(["--sandbox", "--allow-io=stdin", "--vm"])
+        .arg(&src_path)
+        .arg("main");
+    let (allowed_out, allowed_code) = run_with_stdin(&mut allowed_cmd, b"ok\n");
+    assert_eq!(
+        allowed_code, 0,
+        "sandbox with --allow-io=stdin must allow rdin"
+    );
+    assert_eq!(allowed_out, "got=ok");
+
+    let _ = std::fs::remove_file(&src_path);
+    let _ = std::fs::remove_file(&bin_path);
+
+    // 3. rdinl + default-on-err across default, vm, jit, aot
+    let src_rdinl = concat!(
+        "main>t/io;\n",
+        "ls=default-on-err (rdinl) [];\n",
+        "prnt (fmt \"n={} body={}\" (len ls) (cat ls \"|\"));\n",
+        "\"\"\n",
+    );
+    let (src_path2, bin_path2) = tmp_paths("native-rdinl");
+    std::fs::write(&src_path2, src_rdinl).expect("write rdinl source");
+    for engine in [None, Some("--vm"), Some("--jit")] {
+        let mut cmd = ilo();
+        cmd.arg(&src_path2);
+        if let Some(flag) = engine {
+            cmd.arg(flag);
+        }
+        cmd.arg("main");
+        let (stdout, code) = run_with_stdin(&mut cmd, b"a\nb\nc\n");
+        assert_eq!(stdout, "n=3 body=a|b|c", "rdinl/{engine:?}");
+        assert_eq!(code, 0, "rdinl/{engine:?} exit");
+    }
+    let compile2 = ilo()
+        .args(["compile"])
+        .arg(&src_path2)
+        .arg("-o")
+        .arg(&bin_path2)
+        .arg("main")
+        .output()
+        .expect("ilo compile rdinl");
+    assert!(
+        compile2.status.success(),
+        "ilo compile rdinl failed: {}",
+        String::from_utf8_lossy(&compile2.stderr)
+    );
+    let (aot_stdout2, aot_code2) = run_with_stdin(&mut Command::new(&bin_path2), b"a\nb\nc\n");
+    assert_eq!(aot_stdout2, "n=3 body=a|b|c", "rdinl/aot");
+    assert_eq!(aot_code2, 0, "rdinl/aot exit");
+
+    // 4. Verify zero OP_CALL_BUILTIN_TREE is emitted for rdin/rdinl/default-on-err/fmt
+    let tokens = ilo::lexer::lex(concat!(
+        "main>t/io;\n",
+        "raw=default-on-err (rdin) \"\";\n",
+        "ls=default-on-err (rdinl) [];\n",
+        "fmt \"{} {}\" raw (len ls)\n",
+    ))
+    .expect("lex")
+    .into_iter()
+    .map(|(t, r)| {
+        (
+            t,
+            ilo::ast::Span {
+                start: r.start,
+                end: r.end,
+            },
+        )
+    })
+    .collect();
+    let (prog, errs) = ilo::parser::parse(tokens);
+    assert!(errs.is_empty(), "parse errors: {errs:?}");
+    let compiled = ilo::vm::compile(&prog).expect("compile");
+    assert!(
+        !ilo::vm::compile_cranelift::program_needs_aot_blob(&compiled),
+        "rdin/rdinl/default-on-err/fmt must compile without OP_CALL_BUILTIN_TREE or program blob"
+    );
+
+    let _ = std::fs::remove_file(&src_path2);
+    let _ = std::fs::remove_file(&bin_path2);
+
+    // 5. Large variadic fmt call must return a structured CompileError instead of panicking
+    let mut big_fmt = String::from("main>t;fmt \"");
+    for _ in 0..160 {
+        big_fmt.push_str("{} ");
+    }
+    big_fmt.push('"');
+    for i in 0..160 {
+        big_fmt.push_str(&format!(" {i}"));
+    }
+    big_fmt.push('\n');
+    let big_tokens = ilo::lexer::lex(&big_fmt)
+        .expect("lex big fmt")
+        .into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                ilo::ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (big_prog, big_errs) = ilo::parser::parse(big_tokens);
+    assert!(big_errs.is_empty(), "parse errors on big fmt: {big_errs:?}");
+    assert!(
+        ilo::vm::compile(&big_prog).is_err(),
+        "large variadic fmt exceeding register window must return structured CompileError"
+    );
+}
