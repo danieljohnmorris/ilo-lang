@@ -737,6 +737,13 @@ pub struct CompileArgs {
     /// `--emit python` flag. Use `ilo build file.ilo --py [-o out.py]`.
     #[arg(long)]
     pub py: bool,
+    /// Transpile to Rust and compile to a native binary via `rustc -O3`.
+    #[arg(long)]
+    pub rs: bool,
+    /// Emit generated Rust source to `<PATH>`. Combine with `--rs` to also
+    /// compile a native binary.
+    #[arg(long = "emit-rs", value_name = "PATH")]
+    pub emit_rs: Option<String>,
 }
 
 // ── Check ──────────────────────────────────────────────────────────────────────

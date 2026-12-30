@@ -627,6 +627,10 @@ pub(crate) const OP_RECSETFIELD: u8 = 163; // ABC: R[A].field[C] = R[B]  (in-pla
 // B is read. The opcode is terminal: control never returns from it on the hot
 // path, so register liveness afterwards doesn't matter.
 pub(crate) const OP_PANIC_UNWRAP: u8 = 164;
+// Native binary stdout write: R[B] is a list of numbers, emits each element as
+// little-endian u32 into a thread-local buffered stdout sink and sets R[A] to
+// the number of bytes written.
+pub(crate) const OP_PRNT_U32_LE: u8 = 196;
 
 /// Builtins eligible for tree-bridge dispatch when no specialised VM opcode
 /// matches the call shape. The list is deliberately narrow: it covers the
@@ -4873,12 +4877,17 @@ impl RegCompiler {
                         }
                         (Builtin::Within, 3) => {
                             // within v lo hi → (v >= lo) && (v <= hi), short-circuiting.
+                            // Copy `rge` into `res` before `OP_JMPF` (matching `BinOp::And`) so
+                            // Cranelift's fused compare-and-branch peephole never skips defining
+                            // `res` on the false branch.
                             let rv = self.compile_expr(&args[0]);
                             let rlo = self.compile_expr(&args[1]);
                             let rhi = self.compile_expr(&args[2]);
+                            let rge = self.alloc_reg();
                             let res = self.alloc_reg();
-                            self.emit_abc(OP_GE, res, rv, rlo);
-                            let jump = self.emit_jmpf(res);
+                            self.emit_abc(OP_GE, rge, rv, rlo);
+                            self.emit_abc(OP_MOVE, res, rge, 0);
+                            let jump = self.emit_jmpf(rge);
                             self.emit_abc(OP_LE, res, rv, rhi);
                             self.current.patch_jump(jump);
                             return res;
@@ -5480,6 +5489,12 @@ impl RegCompiler {
                             let rb = self.compile_expr(&args[0]);
                             let ra = self.alloc_reg();
                             self.emit_abc(OP_PRT, ra, rb, 0);
+                            return ra;
+                        }
+                        (Builtin::PrntU32Le, 1) => {
+                            let rb = self.compile_expr(&args[0]);
+                            let ra = self.alloc_reg();
+                            self.emit_abc(OP_PRNT_U32_LE, ra, rb, 0);
                             return ra;
                         }
                         (Builtin::Rd | Builtin::Rdl, 1) => {
@@ -7570,6 +7585,9 @@ pub fn with_active_registry<R>(program: &CompiledProgram, f: impl FnOnce() -> R)
     }
     impl Drop for RestoreGuard {
         fn drop(&mut self) {
+            if self.registry.is_null() {
+                let _ = flush_u32_le_stdout();
+            }
             ACTIVE_REGISTRY.with(|r| r.set(self.registry));
             ACTIVE_FUNC_NAMES.with(|r| r.set(self.func_names));
             ACTIVE_PROGRAM.with(|r| r.set(self.program));
@@ -7626,6 +7644,9 @@ impl ActiveRegistryGuard {
 
 impl Drop for ActiveRegistryGuard {
     fn drop(&mut self) {
+        if self.prev.is_null() {
+            let _ = flush_u32_le_stdout();
+        }
         ACTIVE_REGISTRY.with(|r| r.set(self.prev));
     }
 }
@@ -9378,6 +9399,9 @@ impl<'a> VM<'a> {
                 self.stack.truncate(base);
                 self.frames.pop();
                 if self.frames.is_empty() {
+                    if let Err(msg) = flush_u32_le_stdout() {
+                        return Err(VmError::Runtime(msg));
+                    }
                     return Ok(result.to_value());
                 }
                 // SAFETY: we just checked !self.frames.is_empty().
@@ -9967,6 +9991,7 @@ impl<'a> VM<'a> {
                     let a = ((inst >> 16) & 0xFF) as usize + base;
                     let b = ((inst >> 8) & 0xFF) as usize + base;
                     let v = reg!(b);
+                    let _ = flush_u32_le_stdout();
                     let s = format!("{}", v.to_value());
                     // +1 for the newline. Keeps the --max-output-bytes budget
                     // honest against a runaway `wh true{prnt 0}` loop.
@@ -9975,6 +10000,15 @@ impl<'a> VM<'a> {
                     // passthrough: same heap value now lives in two regs, bump RC
                     v.clone_rc();
                     reg_set!(a, v);
+                }
+                OP_PRNT_U32_LE => {
+                    let a = ((inst >> 16) & 0xFF) as usize + base;
+                    let b = ((inst >> 8) & 0xFF) as usize + base;
+                    let v = reg!(b);
+                    match write_u32_le_nanvals(v) {
+                        Ok(bytes) => reg_set!(a, NanVal::number(bytes as f64)),
+                        Err(e) => vm_err!(e),
+                    }
                 }
                 OP_RD => {
                     let a = ((inst >> 16) & 0xFF) as usize + base;
@@ -11394,6 +11428,9 @@ impl<'a> VM<'a> {
                             // depth requested by OP_DEFER_DRAIN's thunk runner.
                             if stop == 0 {
                                 self.arena.reset();
+                                if let Err(msg) = flush_u32_le_stdout() {
+                                    vm_err!(VmError::Runtime(msg));
+                                }
                             }
                             return Ok(result.to_value_with_program(&self.program.func_names));
                         }
@@ -11425,6 +11462,10 @@ impl<'a> VM<'a> {
                             }
                             if stop == 0 {
                                 self.arena.reset();
+                                if let Err(msg) = flush_u32_le_stdout() {
+                                    result.drop_rc();
+                                    vm_err!(VmError::Runtime(msg));
+                                }
                             }
                             let val = result.to_value_with_program(&self.program.func_names);
                             result.drop_rc();
@@ -14334,6 +14375,16 @@ impl<'a> VM<'a> {
                             ));
                         }
                     };
+                    if matches!(
+                        builtin,
+                        crate::builtins::Builtin::Rdin
+                            | crate::builtins::Builtin::Rdinl
+                            | crate::builtins::Builtin::Prnt
+                            | crate::builtins::Builtin::PrntU32Le
+                    ) && let Err(msg) = flush_u32_le_stdout()
+                    {
+                        vm_err!(VmError::Runtime(msg));
+                    }
 
                     // Collect args as owned Values. We deliberately do not
                     // mutate the source registers — the bridge owns its copies
@@ -18834,6 +18885,17 @@ pub(crate) extern "C" fn jit_call_builtin_tree(
         Some(b) => b,
         None => return TAG_NIL,
     };
+    if matches!(
+        builtin,
+        crate::builtins::Builtin::Rdin
+            | crate::builtins::Builtin::Rdinl
+            | crate::builtins::Builtin::Prnt
+            | crate::builtins::Builtin::PrntU32Le
+    ) && let Err(msg) = flush_u32_le_stdout()
+    {
+        jit_set_runtime_error_with_span(VmError::Runtime(msg), span_bits);
+        return TAG_NIL;
+    }
     // SAFETY: caller guarantees `regs_ptr` points to `argc` valid NanVals.
     // NanVal is Copy (u64); reading by value never aliases.
     let regs: &[NanVal] = unsafe {
@@ -20718,11 +20780,71 @@ pub(crate) extern "C" fn jit_mdel(map: u64, key: u64) -> u64 {
     }
 }
 
+thread_local! {
+    static U32_LE_STDOUT_BUF: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+const U32_LE_FLUSH_THRESHOLD: usize = 256 * 1024;
+
+pub(crate) fn flush_u32_le_stdout() -> Result<(), String> {
+    use std::io::Write as _;
+    U32_LE_STDOUT_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let stdout = std::io::stdout();
+        let mut handle = stdout.lock();
+        let res = handle
+            .write_all(&buf)
+            .and_then(|()| handle.flush())
+            .map_err(|e| format!("prnt-u32-le: {e}"));
+        buf.clear();
+        res
+    })
+}
+
+pub(crate) fn write_u32_le_nanvals(v: NanVal) -> Result<usize, VmError> {
+    if !v.is_heap() || (v.0 & TAG_MASK) != TAG_LIST {
+        return Err(VmError::Type("prnt-u32-le requires a list of numbers"));
+    }
+    // SAFETY: v is a live heap TAG_LIST value held by the caller.
+    let obj = unsafe { v.as_heap_ref() };
+    let items: &[NanVal] = match obj {
+        HeapObj::List(_) | HeapObj::ListView { .. } => slice_of(obj),
+        _ => return Err(VmError::Type("prnt-u32-le requires a list of numbers")),
+    };
+    let byte_len = items.len() * 4;
+    // Validate all elements before mutating the output buffer so a mid-list
+    // type error never emits partial bytes.
+    for item in items {
+        if !item.is_number() {
+            return Err(VmError::Type("prnt-u32-le element must be a number"));
+        }
+    }
+    crate::runtime_guard::record_output(byte_len);
+    let need_flush = U32_LE_STDOUT_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.reserve(byte_len);
+        for item in items {
+            let n = item.as_number();
+            buf.extend_from_slice(&(n as u32).to_le_bytes());
+        }
+        buf.len() >= U32_LE_FLUSH_THRESHOLD
+    });
+    if need_flush {
+        flush_u32_le_stdout().map_err(VmError::Runtime)?;
+    }
+    Ok(byte_len)
+}
+
 // ── JIT helpers: Print, Trim, Uniq ──────────────────────────────────
 
 #[cfg(feature = "cranelift")]
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn jit_prt(v: u64) -> u64 {
+    let _ = flush_u32_le_stdout();
     let nv = NanVal(v);
     let s = format!("{}", nv.to_value());
     // +1 for the newline. Keeps --max-output-bytes honest for JIT'd loops.
@@ -20731,6 +20853,18 @@ pub(crate) extern "C" fn jit_prt(v: u64) -> u64 {
     // passthrough — clone_rc for heap values
     nv.clone_rc();
     v
+}
+
+#[cfg(feature = "cranelift")]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn jit_prnt_u32_le(v: u64, span_bits: u64) -> u64 {
+    match write_u32_le_nanvals(NanVal(v)) {
+        Ok(bytes) => NanVal::number(bytes as f64).0,
+        Err(e) => {
+            jit_set_runtime_error_with_span(e, span_bits);
+            TAG_NIL
+        }
+    }
 }
 
 /// AOT entry-point print: mirrors `print_value`'s top-level Result-wrapper
@@ -20749,6 +20883,11 @@ pub(crate) extern "C" fn jit_prt(v: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn jit_prt_main_result(v: u64) -> u64 {
     let nv = NanVal(v);
+    if let Err(e) = flush_u32_le_stdout() {
+        eprintln!("runtime error[ILO-R019]: {e}");
+        nv.clone_rc();
+        return 1;
+    }
     // Decide based on tag before reifying to a Value (cheap and avoids a
     // pointless heap clone for the common Number/Bool/Nil case).
     let tag = v & TAG_MASK;
@@ -20787,6 +20926,11 @@ pub(crate) extern "C" fn jit_prt_main_result(v: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn jit_prt_main_result_suppress(v: u64) -> u64 {
     let nv = NanVal(v);
+    if let Err(e) = flush_u32_le_stdout() {
+        eprintln!("runtime error[ILO-R019]: {e}");
+        nv.clone_rc();
+        return 1;
+    }
     let tag = v & TAG_MASK;
     if tag == TAG_ERR {
         // Err must always print to stderr — see `print_value` comment.
@@ -21825,6 +21969,7 @@ pub extern "C" fn ilo_aot_publish_program(ptr: u64, len: u64) -> u64 {
 #[cfg(feature = "cranelift")]
 #[unsafe(no_mangle)]
 pub extern "C" fn ilo_aot_fini() {
+    let _ = flush_u32_le_stdout();
     clear_active_registry();
     ACTIVE_PROGRAM.with(|r| r.set(std::ptr::null()));
     ACTIVE_FUNC_NAMES.with(|r| r.set(std::ptr::null()));

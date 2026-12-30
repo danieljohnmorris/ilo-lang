@@ -170,6 +170,7 @@ struct HelperFuncs {
     mpairs: FuncId,
     // Print, trim, uniq
     prt: FuncId,
+    prnt_u32_le: FuncId,
     trm: FuncId,
     upr: FuncId,
     lwr: FuncId,
@@ -391,6 +392,7 @@ fn register_helpers(builder: &mut JITBuilder) {
         ("jit_mpairs", jit_mpairs as *const u8),
         // Print, trim, uniq
         ("jit_prt", jit_prt as *const u8),
+        ("jit_prnt_u32_le", jit_prnt_u32_le as *const u8),
         ("jit_prt_main_result", jit_prt_main_result as *const u8),
         ("jit_trm", jit_trm as *const u8),
         ("jit_upr", jit_upr as *const u8),
@@ -588,6 +590,7 @@ fn declare_all_helpers(module: &mut JITModule) -> HelperFuncs {
         mpairs: declare_helper(module, "jit_mpairs", 1, 1),
         // Print, trim, uniq
         prt: declare_helper(module, "jit_prt", 1, 1),
+        prnt_u32_le: declare_helper(module, "jit_prnt_u32_le", 2, 1),
         trm: declare_helper(module, "jit_trm", 2, 1),
         upr: declare_helper(module, "jit_upr", 2, 1),
         lwr: declare_helper(module, "jit_lwr", 2, 1),
@@ -1231,7 +1234,7 @@ fn compile_function_body(
                 | OP_MAPNEW | OP_MGET | OP_MSET | OP_MDEL | OP_MKEYS | OP_MVALS | OP_MPAIRS
                 | OP_LISTNEW | OP_LISTAPPEND
                 | OP_RECNEW | OP_RECWITH | OP_RECNEW_EMPTY | OP_RECCOPY
-                | OP_PRT | OP_RD | OP_RDL | OP_WR | OP_WRL | OP_TRM | OP_UPR | OP_LWR | OP_CAP
+                | OP_PRT | OP_PRNT_U32_LE | OP_RD | OP_RDL | OP_WR | OP_WRL | OP_TRM | OP_UPR | OP_LWR | OP_CAP
                 | OP_PADL | OP_PADR | OP_PADLC | OP_PADRC | OP_CHR | OP_CHARS | OP_UNQ | OP_UNIQBY | OP_PARTITION | OP_FRQ | OP_NUM
                 | OP_SRT_BY_KEY | OP_GRP_BY_KEY | OP_UNIQ_BY_KEY
                 | OP_RGXSUB | OP_TRANSPOSE | OP_MATMUL | OP_DTFMT | OP_DTPARSE
@@ -4802,6 +4805,15 @@ fn compile_function_body(
                 let result = builder.inst_results(call_inst)[0];
                 builder.def_var(vars[a_idx], result);
             }
+            OP_PRNT_U32_LE => {
+                let bv = builder.use_var(vars[b_idx]);
+                let span_bits = pack_span_bits(chunk.spans[ip]);
+                let span_arg = builder.ins().iconst(I64, span_bits);
+                let fref = get_func_ref(&mut builder, module, helpers.prnt_u32_le);
+                let call_inst = builder.ins().call(fref, &[bv, span_arg]);
+                let result = builder.inst_results(call_inst)[0];
+                builder.def_var(vars[a_idx], result);
+            }
             OP_TRM => {
                 let bv = builder.use_var(vars[b_idx]);
                 let span_bits = pack_span_bits(chunk.spans[ip]);
@@ -5514,6 +5526,14 @@ pub fn call(
     // invariant tight against any future code added between this point
     // and the guard's drop.
     crate::vm::jit_clear_call_stack();
+
+    if let Err(msg) = crate::vm::flush_u32_le_stdout() {
+        return Err(JitCallError::Runtime(VmRuntimeError {
+            error: VmError::Runtime(msg),
+            span: None,
+            call_stack: Vec::new(),
+        }));
+    }
 
     Ok(result)
 }
