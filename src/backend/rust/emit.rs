@@ -787,6 +787,55 @@ fn __ilo_drop_str(n: f64, s: &str) -> String {
 }
 
 #[inline(always)]
+fn __ilo_resolve_slc_bound(raw: i64, len: usize) -> usize {
+    if raw < 0 {
+        ((len as i64) + raw).max(0) as usize
+    } else {
+        (raw as usize).min(len)
+    }
+}
+
+#[inline(always)]
+fn __ilo_slc_bounds(start_f: f64, end_f: f64, len: usize) -> (usize, usize) {
+    if !start_f.is_finite() || start_f.fract() != 0.0 || !end_f.is_finite() || end_f.fract() != 0.0 {
+        eprintln!("runtime error[ILO-R009]: slc indices must be integers");
+        std::process::exit(1);
+    }
+    let start_raw = start_f as i64;
+    let end_raw = end_f as i64;
+    let start = __ilo_resolve_slc_bound(start_raw, len);
+    let end = if start_raw >= 0 && end_raw == -1 {
+        len
+    } else {
+        __ilo_resolve_slc_bound(end_raw, len)
+    };
+    if start >= end { (0, 0) } else { (start, end) }
+}
+
+#[inline(always)]
+fn __ilo_slc_list<T: Clone>(xs: &[T], start_f: f64, end_f: f64) -> Vec<T> {
+    let (s, e) = __ilo_slc_bounds(start_f, end_f, xs.len());
+    xs[s..e].to_vec()
+}
+
+#[inline(always)]
+fn __ilo_slc_str(s: &str, start_f: f64, end_f: f64) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let (st, en) = __ilo_slc_bounds(start_f, end_f, chars.len());
+    chars[st..en].iter().collect()
+}
+
+#[inline(always)]
+fn __ilo_fmt2(val: f64, digits_f: f64) -> String {
+    let digits = if !digits_f.is_finite() || digits_f <= 0.0 {
+        0usize
+    } else {
+        (digits_f as usize).min(20)
+    };
+    format!("{:.*}", digits, val)
+}
+
+#[inline(always)]
 fn __ilo_range(a: f64, b: f64) -> Vec<f64> {
     if !a.is_finite() || !b.is_finite() || a.fract() != 0.0 || b.fract() != 0.0 {
         eprintln!("runtime error[ILO-R009]: range requires integer bounds, got {}..{}", a, b);
@@ -940,6 +989,39 @@ fn __ilo_wr(path: String, content: &str) -> Result<String, String> {
     let mut f = opts.open(&resolved).map_err(|e| e.to_string())?;
     f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
     Ok(path)
+}
+
+fn __ilo_check_stdin_cap() -> Result<(), String> {
+    let sandbox = std::env::var("ILO_SANDBOX")
+        .ok()
+        .is_some_and(|v| !v.is_empty() && v != "0");
+    let any_allow_set = std::env::var_os("ILO_ALLOW_READ").is_some()
+        || std::env::var_os("ILO_ALLOW_WRITE").is_some();
+    if sandbox || any_allow_set {
+        return Err("capability denied: io access to 'stdin' blocked in sandbox mode".to_string());
+    }
+    Ok(())
+}
+
+fn __ilo_rdin() -> Result<String, String> {
+    use std::io::Read as _;
+    __ilo_check_stdin_cap()?;
+    let mut s = String::new();
+    std::io::stdin()
+        .read_to_string(&mut s)
+        .map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+fn __ilo_rdinl() -> Result<Vec<String>, String> {
+    use std::io::BufRead as _;
+    __ilo_check_stdin_cap()?;
+    let stdin = std::io::stdin();
+    let mut lines = Vec::new();
+    for line in stdin.lock().lines() {
+        lines.push(line.map_err(|e| e.to_string())?);
+    }
+    Ok(lines)
 }
 
 "#,
@@ -1726,9 +1808,30 @@ impl<'a> FnEmitter<'a> {
                 then_expr,
                 else_expr,
                 ..
-            } => self
-                .infer_quick_expr_ty(then_expr, local_env)
-                .or_else(|| self.infer_quick_expr_ty(else_expr, local_env)),
+            } => {
+                let t_nil = matches!(then_expr.as_ref(), Expr::Literal(Literal::Nil));
+                let e_nil = matches!(else_expr.as_ref(), Expr::Literal(Literal::Nil));
+                let t_ty = self.infer_quick_expr_ty(then_expr, local_env);
+                let e_ty = self.infer_quick_expr_ty(else_expr, local_env);
+                match (t_ty, e_ty) {
+                    (Some(a), Some(b)) if a == b => Some(a),
+                    (Some(RustTy::Optional(inner)), Some(other))
+                    | (Some(other), Some(RustTy::Optional(inner)))
+                        if *inner == other =>
+                    {
+                        Some(RustTy::Optional(inner))
+                    }
+                    (Some(t), None) if e_nil => Some(match t {
+                        RustTy::Optional(_) => t,
+                        other => RustTy::Optional(Box::new(other)),
+                    }),
+                    (None, Some(e)) if t_nil => Some(match e {
+                        RustTy::Optional(_) => e,
+                        other => RustTy::Optional(Box::new(other)),
+                    }),
+                    _ => None,
+                }
+            }
             Expr::Call {
                 function,
                 args,
@@ -1738,7 +1841,9 @@ impl<'a> FnEmitter<'a> {
                     Some(sig.ret.clone())
                 } else {
                     match function.as_str() {
-                        "str" | "trm" | "upr" | "lwr" | "cat" | "rpl" => Some(RustTy::Text),
+                        "str" | "trm" | "upr" | "lwr" | "cat" | "rpl" | "fmt2" => {
+                            Some(RustTy::Text)
+                        }
                         "has" | "mhas" | "within" => Some(RustTy::Bool),
                         "len" | "sum" | "prod" | "avg" | "abs" | "neg" | "flr" | "cel" | "rou"
                         | "min" | "max" | "clamp" | "mod" | "sqrt" | "log" | "log10" | "log2"
@@ -1752,7 +1857,7 @@ impl<'a> FnEmitter<'a> {
                                 _ => None,
                             }
                         }
-                        "tl" | "lst" | "rev" | "srt" | "unq" if !args.is_empty() => {
+                        "tl" | "lst" | "rev" | "srt" | "unq" | "slc" if !args.is_empty() => {
                             self.infer_quick_expr_ty(&args[0], local_env)
                         }
                         "take" | "drop" if args.len() == 2 => {
@@ -1762,13 +1867,24 @@ impl<'a> FnEmitter<'a> {
                             Box::new(RustTy::Num),
                             Box::new(RustTy::Text),
                         )),
-                        "rd" | "wr" => Some(RustTy::Result(
+                        "rd" | "wr" | "rdin" => Some(RustTy::Result(
                             Box::new(RustTy::Text),
                             Box::new(RustTy::Text),
                         )),
+                        "rdinl" => Some(RustTy::Result(
+                            Box::new(RustTy::List(Box::new(RustTy::Text))),
+                            Box::new(RustTy::Text),
+                        )),
+                        "default-on-err" if args.len() == 2 => {
+                            match self.infer_quick_expr_ty(&args[0], local_env) {
+                                Some(RustTy::Result(ok, _)) => Some(*ok),
+                                _ => self.infer_quick_expr_ty(&args[1], local_env),
+                            }
+                        }
                         "mget-or" if args.len() == 3 => {
                             self.infer_quick_expr_ty(&args[2], local_env)
                         }
+                        "prnt" if args.len() == 1 => self.infer_quick_expr_ty(&args[0], local_env),
                         _ => None,
                     }
                 };
@@ -1782,6 +1898,14 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             Expr::With { object, .. } => self.infer_quick_expr_ty(object, local_env),
+            Expr::Index { object, safe, .. } => match self.infer_quick_expr_ty(object, local_env) {
+                Some(RustTy::List(inner)) => Some(if *safe {
+                    RustTy::Optional(inner)
+                } else {
+                    *inner
+                }),
+                _ => None,
+            },
             Expr::Field {
                 object,
                 field,
@@ -1901,9 +2025,9 @@ impl<'a> FnEmitter<'a> {
         }
         match (k_ty, v_ty) {
             (Some(k), Some(v)) => Some((k, v)),
-            // If a later `mset` exists but we couldn't statically resolve its value/key
-            // type, leave `m` as `MapUnknown` so rustc infers `<K, V>` at the `insert`.
-            _ if !msets.is_empty() => None,
+            // If a later `mset` or `mget-or` exists but we couldn't statically resolve its
+            // key/value type, leave `m` as `MapUnknown` so rustc infers `<K, V>` at the use site.
+            _ if !msets.is_empty() || mgets.iter().any(|(_, def)| def.is_some()) => None,
             (k, v) => Some((k.unwrap_or(RustTy::Text), v.unwrap_or(RustTy::Num))),
         }
     }
@@ -4379,10 +4503,26 @@ impl<'a> FnEmitter<'a> {
                         let m_tmp = self.fresh_tmp("m");
                         let k_tmp = self.fresh_tmp("k");
                         let d_tmp = self.fresh_tmp("def");
-                        if matches!(&args[0], Expr::Ref(_)) {
+                        if let Expr::Ref(mname) = &args[0] {
+                            let k_str = kty.rust_type_str()?;
+                            if !matches!(
+                                dt,
+                                RustTy::ListUnknown | RustTy::NilUnknown | RustTy::MapUnknown
+                            ) {
+                                let learned =
+                                    RustTy::Map(Box::new(kty.clone()), Box::new(dt.clone()));
+                                for sc in self.scopes.iter_mut().rev() {
+                                    if let Some(slot) = sc.get_mut(mname) {
+                                        if *slot == RustTy::MapUnknown {
+                                            *slot = learned;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
                             Ok((
                                 format!(
-                                    "{{ let {m_tmp} = &({m}); let {k_tmp} = {k}; let {d_tmp} = {d}; {m_tmp}.get(&{k_tmp}).cloned().unwrap_or({d_tmp}) }}"
+                                    "{{ let {m_tmp}: &std::collections::BTreeMap<{k_str}, _> = &({m}); let {k_tmp} = {k}; let {d_tmp} = {d}; {m_tmp}.get(&{k_tmp}).cloned().unwrap_or({d_tmp}) }}"
                                 ),
                                 dt,
                             ))
@@ -4902,7 +5042,111 @@ impl<'a> FnEmitter<'a> {
                 );
                 Ok((code, RustTy::List(out_inner)))
             }
-            // ── File IO builtins (`/fs`) ──
+            ("fmt2", 2) => {
+                let val = self.emit_f64_arg(&args[0])?;
+                let dec = self.emit_f64_arg(&args[1])?;
+                Ok((format!("__ilo_fmt2({val}, {dec})"), RustTy::Text))
+            }
+            ("slc", 3) => {
+                let (col, cty) = self.emit_expr_hint(&args[0], false, expected)?;
+                let start = self.emit_f64_arg(&args[1])?;
+                let end = self.emit_f64_arg(&args[2])?;
+                match cty {
+                    RustTy::Text => Ok((
+                        format!("__ilo_slc_str(({col}).as_str(), {start}, {end})"),
+                        RustTy::Text,
+                    )),
+                    RustTy::List(inner) => Ok((
+                        format!("__ilo_slc_list(&({col}), {start}, {end})"),
+                        RustTy::List(inner),
+                    )),
+                    RustTy::ListUnknown => {
+                        let inner = match expected {
+                            Some(RustTy::List(i)) => (**i).clone(),
+                            _ => RustTy::Num,
+                        };
+                        let inner_str = inner.rust_type_str()?;
+                        Ok((
+                            format!(
+                                "{{ let __xs: Vec<{inner_str}> = ({col}); __ilo_slc_list(&__xs, {start}, {end}) }}"
+                            ),
+                            RustTy::List(Box::new(inner)),
+                        ))
+                    }
+                    _ => Err(unsupported("slc_unsupported_collection")),
+                }
+            }
+            ("default-on-err", 2) => {
+                // Runtime evaluation order is strictly left-to-right (`__r`, then `__d`).
+                // When `args[0]` is a bare `Expr::Err(_)` it has no intrinsic `Ok` type,
+                // so emit `args[1]` first to recover the concrete `Ok` type for `args[0]`.
+                // Otherwise infer a non-codegen hint for `args[0]` and pass `args[0]`'s
+                // concrete `ok_ty` into `args[1]` (so `prnt []` / `[]` / `nil` fallbacks
+                // inherit the exact element type).
+                let r_tmp = self.fresh_tmp("doe_r");
+                let d_tmp = self.fresh_tmp("doe_d");
+                if matches!(&args[0], Expr::Err(_)) {
+                    let (def, dty) = self.emit_expr_hint(&args[1], true, expected)?;
+                    let ok_hint = expected.cloned().or_else(|| {
+                        if matches!(dty, RustTy::ListUnknown | RustTy::NilUnknown) {
+                            None
+                        } else {
+                            Some(dty.clone())
+                        }
+                    });
+                    let res_hint =
+                        ok_hint.map(|ok| RustTy::Result(Box::new(ok), Box::new(RustTy::Text)));
+                    let (r, rty) = self.emit_expr_hint(&args[0], true, res_hint.as_ref())?;
+                    let ok_ty = match rty {
+                        RustTy::Result(ok, _) => *ok,
+                        _ => return Err(unsupported("default_on_err_non_result")),
+                    };
+                    let def_c = coerce_expr(def, &dty, &ok_ty)?;
+                    return Ok((
+                        format!(
+                            "{{ let {r_tmp} = ({r}); let {d_tmp} = ({def_c}); match {r_tmp} {{ Ok(__v) => __v, Err(_) => {d_tmp} }} }}"
+                        ),
+                        ok_ty,
+                    ));
+                }
+                let mut flat_env: HashMap<String, RustTy> = HashMap::new();
+                for sc in &self.scopes {
+                    for (k, v) in sc {
+                        flat_env.insert(k.clone(), v.clone());
+                    }
+                }
+                let ok_hint = expected
+                    .cloned()
+                    .or_else(|| self.infer_quick_expr_ty(&args[1], &flat_env))
+                    .filter(|t| !matches!(t, RustTy::ListUnknown | RustTy::NilUnknown));
+                let res_hint =
+                    ok_hint.map(|ok| RustTy::Result(Box::new(ok), Box::new(RustTy::Text)));
+                let (r, rty) = self.emit_expr_hint(&args[0], true, res_hint.as_ref())?;
+                let ok_ty = match rty {
+                    RustTy::Result(ok, _) => *ok,
+                    _ => return Err(unsupported("default_on_err_non_result")),
+                };
+                let (def, dty) = self.emit_expr_hint(&args[1], true, Some(&ok_ty))?;
+                let def_c = coerce_expr(def, &dty, &ok_ty)?;
+                Ok((
+                    format!(
+                        "{{ let {r_tmp} = ({r}); let {d_tmp} = ({def_c}); match {r_tmp} {{ Ok(__v) => __v, Err(_) => {d_tmp} }} }}"
+                    ),
+                    ok_ty,
+                ))
+            }
+            // ── File / Stdin IO builtins (`/fs`, `/io`) ──
+            ("rdin", 0) => Ok((
+                "__ilo_rdin()".to_string(),
+                RustTy::Result(Box::new(RustTy::Text), Box::new(RustTy::Text)),
+            )),
+            ("rdinl", 0) => Ok((
+                "__ilo_rdinl()".to_string(),
+                RustTy::Result(
+                    Box::new(RustTy::List(Box::new(RustTy::Text))),
+                    Box::new(RustTy::Text),
+                ),
+            )),
             ("rd", 1) => {
                 let (p, pt) = self.emit_expr(&args[0], false)?;
                 if pt != RustTy::Text {
