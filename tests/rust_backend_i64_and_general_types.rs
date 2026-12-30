@@ -701,7 +701,9 @@ main>t /io
   mm = mmap
   mval = prnt (?h true 1 (maybe-num()))
   mm = mset mm "k" mval
-  cat [a b c (cat xs ",") (cat ys ",") (str (len empty-slc)) f1 f2 (str n1) (str n2) t-err t-err-prnt (str (len from-make)) (str (len mm))] "|"
+  mm2 = mmap
+  mfb = mget-or mm2 "k" (prnt "fallback3")
+  cat [a b c (cat xs ",") (cat ys ",") (str (len empty-slc)) f1 f2 (str n1) (str n2) t-err t-err-prnt (str (len from-make)) (str (len mm)) mfb] "|"
 "#;
     assert_vm_and_rs_eq("slc_fmt2_default", pure_src, &[]);
 

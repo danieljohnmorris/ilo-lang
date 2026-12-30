@@ -1808,9 +1808,30 @@ impl<'a> FnEmitter<'a> {
                 then_expr,
                 else_expr,
                 ..
-            } => self
-                .infer_quick_expr_ty(then_expr, local_env)
-                .or_else(|| self.infer_quick_expr_ty(else_expr, local_env)),
+            } => {
+                let t_nil = matches!(then_expr.as_ref(), Expr::Literal(Literal::Nil));
+                let e_nil = matches!(else_expr.as_ref(), Expr::Literal(Literal::Nil));
+                let t_ty = self.infer_quick_expr_ty(then_expr, local_env);
+                let e_ty = self.infer_quick_expr_ty(else_expr, local_env);
+                match (t_ty, e_ty) {
+                    (Some(a), Some(b)) if a == b => Some(a),
+                    (Some(RustTy::Optional(inner)), Some(other))
+                    | (Some(other), Some(RustTy::Optional(inner)))
+                        if *inner == other =>
+                    {
+                        Some(RustTy::Optional(inner))
+                    }
+                    (Some(t), None) if e_nil => Some(match t {
+                        RustTy::Optional(_) => t,
+                        other => RustTy::Optional(Box::new(other)),
+                    }),
+                    (None, Some(e)) if t_nil => Some(match e {
+                        RustTy::Optional(_) => e,
+                        other => RustTy::Optional(Box::new(other)),
+                    }),
+                    _ => None,
+                }
+            }
             Expr::Call {
                 function,
                 args,
@@ -1863,6 +1884,7 @@ impl<'a> FnEmitter<'a> {
                         "mget-or" if args.len() == 3 => {
                             self.infer_quick_expr_ty(&args[2], local_env)
                         }
+                        "prnt" if args.len() == 1 => self.infer_quick_expr_ty(&args[0], local_env),
                         _ => None,
                     }
                 };
