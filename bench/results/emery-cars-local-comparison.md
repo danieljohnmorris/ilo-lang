@@ -49,13 +49,13 @@ Measured using `emery-cars/count.py` rules (non-blank, non-comment lines; `tikto
 
 ### Compiled Binaries & Ruby (interleaved, `n=15`)
 
-| Target | Min | Median | Mean | Speedup vs Before (`120.04 ms`) |
+| Target | Min | Median | Mean | Ratio vs Emery (`3.95 ms`) |
 |---|---:|---:|---:|---:|
-| **`ilo build --rs`** (`rustc -O3`, `i64` spec + row-buffer fusion) | **3.68 ms** | **3.84 ms** | **3.89 ms** | **31.3× faster** |
-| Emery (`car1`, `rustc -O3`) | 3.81 ms | **3.95 ms** | 4.01 ms | — |
-| Rust (`car1`, `rustc -O3`) | 4.27 ms | **4.57 ms** | 4.53 ms | — |
-| **`ilo build`** (Cranelift AOT, native IR + inlining) | **11.62 ms** | **12.15 ms** | **12.19 ms** | **9.9× faster** |
-| Ruby (`car1`, `ruby --disable-gems`) | 41.89 ms | **42.40 ms** | 42.46 ms | — |
+| **`ilo build --rs`** (`rustc -O3`, `i64` spec + row-buffer fusion) | **3.68 ms** | **3.84 ms** | **3.89 ms** | **0.97× (faster)** |
+| Emery (`car1`, `rustc -O3`) | 3.81 ms | **3.95 ms** | 4.01 ms | 1.00× |
+| Rust (`car1`, `rustc -O3`) | 4.27 ms | **4.57 ms** | 4.53 ms | 1.16× |
+| **`ilo build`** (Cranelift AOT, native IR + inlining) | **11.62 ms** | **12.15 ms** | **12.19 ms** | 3.08× |
+| Ruby (`car1`, `ruby --disable-gems`) | 41.89 ms | **42.40 ms** | 42.46 ms | 10.73× |
 
 ### Full 7-Engine Interleaved Run (including JIT & VM, `n=15`)
 
@@ -69,14 +69,16 @@ Measured using `emery-cars/count.py` rules (non-blank, non-comment lines; `tikto
 | Ruby (`car1`) | 885,248 | `9366c471f8179301` | 42.22 ms | 42.58 ms | 42.58 ms |
 | **`ilo run` (VM)** | 885,248 | `e2f41573e993ec7a` | **170.03 ms** | **171.00 ms** | **171.17 ms** |
 
-### Speedup Progression Across PRs
+### Historical Progression Across Sessions
 
-| Engine | Baseline (`9afbfc0e`, PR #845) | After PR #847 (`2794ee95`) | After PR #849 + #850 (`aef2bda9`) | Total Speedup |
+> **Cross-session caveat:** Each column below was recorded in a separate session on the same host, so ambient CPU thermal/frequency state shifted between sessions (unchanged controls ran ~23–28% faster in the `aef2bda9` session: Emery `5.48 → 3.95 ms`, Rust `6.21 → 4.57 ms`, Ruby `54.96 → 42.40 ms`). The parenthesized ratios normalize each `ilo` engine against the unchanged Emery/Ruby controls measured in the **same** interleaved run.
+
+| Engine | Baseline (`9afbfc0e`, PR #845) | After PR #847 (`2794ee95`) | After PR #849 + #850 (`aef2bda9`) | Same-Run Control-Normalized Gain (PR #847 → #850) |
 |---|---:|---:|---:|---:|
-| `ilo build --rs` | — | 6.71 ms med | **3.84 ms med** | **1.75× over PR #847** (beats Emery `3.95 ms` & Rust `4.57 ms`) |
-| `ilo build` (Cranelift AOT) | 120.04 ms med | 29.26 ms med | **12.15 ms med** *(~6.8 ms macOS dyld + ~5.4 ms compute)* | **9.9× faster** |
-| `ilo run --jit` | — | 119.87 ms med | **38.16 ms med** | **3.1× faster** (faster than Ruby `42.58 ms`) |
-| `ilo run` (VM) | — | 288.84 ms med | **171.00 ms med** | **1.7× faster** |
+| `ilo build --rs` | — | 6.71 ms *(1.22× Emery)* | **3.84 ms *(0.97× Emery)*** | **1.26×** (from slower to faster than Emery & Rust) |
+| `ilo build` (Cranelift AOT) | 120.04 ms | 29.26 ms *(5.34× Emery)* | **12.15 ms *(3.08× Emery)*** *(~6.8 ms macOS dyld + ~5.4 ms compute)* | **1.73×** (raw `2.41×`; ~`9.9×` raw vs `9afbfc0e`) |
+| `ilo run --jit` | — | 119.87 ms *(1.81× Ruby)* | **38.16 ms *(0.90× Ruby)*** | **2.02×** (now faster than Ruby `42.58 ms`) |
+| `ilo run` (VM) | — | 288.84 ms *(4.36× Ruby)* | **171.00 ms *(4.02× Ruby)*** | **1.08×** (raw `1.69×`) |
 
 ## Visuals
 
