@@ -125,6 +125,14 @@ fn fmt_decl_roundtrip(out: &mut String, decl: &Decl) {
                 out.push_str(&fmt_body_rt(body));
             }
         }
+        Decl::Const { bindings, .. } => {
+            out.push_str("val ");
+            let items: Vec<String> = bindings
+                .iter()
+                .map(|(k, v)| format!("{k}={}", fmt_literal(v)))
+                .collect();
+            out.push_str(&items.join(";"));
+        }
         Decl::Test {
             fn_name,
             assertions,
@@ -547,7 +555,15 @@ fn fmt_decl(out: &mut String, decl: &Decl, mode: FmtMode) {
             out.push('\n');
         }
         Decl::Error { .. } => {} // poison node — skip
-        Decl::Test { .. } => {}  // shadow test block — not emitted as output code
+        Decl::Const { bindings, .. } => {
+            out.push_str("val ");
+            let items: Vec<String> = bindings
+                .iter()
+                .map(|(k, v)| format!("{k}={}", fmt_literal(v)))
+                .collect();
+            out.push_str(&items.join(";"));
+        }
+        Decl::Test { .. } => {} // shadow test block — not emitted as output code
     }
 }
 
@@ -1132,6 +1148,7 @@ fn fmt_binop(op: &BinOp) -> &'static str {
         BinOp::Subtract => "-",
         BinOp::Multiply => "*",
         BinOp::Divide => "/",
+        BinOp::FloorDiv => "//",
         BinOp::Equals => "=",
         BinOp::NotEquals => "!=",
         BinOp::GreaterThan => ">",

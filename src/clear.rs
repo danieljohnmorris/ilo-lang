@@ -393,6 +393,18 @@ fn emit_decl(out: &mut String, decl: &Decl) {
         Decl::VersionPragma { version, .. } => {
             let _ = write!(out, "pragma {version};");
         }
+        Decl::Const { bindings, .. } => {
+            out.push_str("val ");
+            for (i, (k, v)) in bindings.iter().enumerate() {
+                if i > 0 {
+                    out.push(';');
+                }
+                out.push_str(&dense_ident_to_clear(k, false));
+                out.push('=');
+                emit_literal(out, v);
+            }
+            out.push(';');
+        }
         Decl::Use {
             path,
             only,
@@ -896,6 +908,7 @@ fn emit_expr_inner(out: &mut String, expr: &Expr) {
                 BinOp::Subtract => " - ",
                 BinOp::Multiply => " * ",
                 BinOp::Divide => " / ",
+                BinOp::FloorDiv => " div ",
                 BinOp::Equals => " == ",
                 BinOp::NotEquals => " != ",
                 BinOp::GreaterThan => " > ",
@@ -1449,6 +1462,7 @@ pub fn parse_clear(src: &str) -> Result<Program, String> {
         if p.at_kw("pragma")
             || p.at_kw("use")
             || p.at_kw("alias")
+            || (p.at_kw("val") && matches!(p.peek2(), CTok::Ident(_)))
             || p.at_kw("record")
             || p.at_kw("enum")
             || p.at_kw("tool")
@@ -1690,6 +1704,27 @@ impl ClearParser {
             return Ok(Decl::Alias {
                 name,
                 target,
+                span: Span::UNKNOWN,
+            });
+        }
+        if self.eat_kw("val") {
+            let mut bindings = Vec::new();
+            loop {
+                let name = self.parse_dense_ident(false)?;
+                self.expect(&CTok::Eq)?;
+                let lit = self.parse_literal()?;
+                bindings.push((name, lit));
+                if self.eat(&CTok::Semi)
+                    && matches!(self.peek(), CTok::Ident(_))
+                    && matches!(self.peek2(), CTok::Eq)
+                {
+                    continue;
+                }
+                break;
+            }
+            self.eat(&CTok::Semi);
+            return Ok(Decl::Const {
+                bindings,
                 span: Span::UNKNOWN,
             });
         }
@@ -2477,6 +2512,15 @@ impl ClearParser {
                     let rhs = self.parse_unary()?;
                     lhs = Expr::BinOp {
                         op: BinOp::Divide,
+                        left: Box::new(lhs),
+                        right: Box::new(rhs),
+                    };
+                }
+                CTok::Ident(s) if s == "div" => {
+                    self.bump();
+                    let rhs = self.parse_unary()?;
+                    lhs = Expr::BinOp {
+                        op: BinOp::FloorDiv,
                         left: Box::new(lhs),
                         right: Box::new(rhs),
                     };

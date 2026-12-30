@@ -311,7 +311,7 @@ fn emit_decl(out: &mut String, decl: &Decl, level: usize) {
         Decl::Use { .. } => {}           // resolved before codegen — skip
         Decl::VersionPragma { .. } => {} // pragma — no Python output
         Decl::Error { .. } => {}         // poison node — skip
-        Decl::Test { .. } => {}          // shadow test block — skip
+        Decl::Test { .. } | Decl::Const { .. } => {} // shadow test / resolved const — skip
     }
 }
 
@@ -931,6 +931,14 @@ fn emit_expr(out: &mut String, level: usize, expr: &Expr) -> String {
                     emit_expr(out, level, &args[0])
                 );
             }
+            if function == "within" && args.len() == 3 {
+                return format!(
+                    "(lambda __v, __lo, __hi: __lo <= __v <= __hi)({}, {}, {})",
+                    emit_expr(out, level, &args[0]),
+                    emit_expr(out, level, &args[1]),
+                    emit_expr(out, level, &args[2])
+                );
+            }
             if function == "cel" && args.len() == 1 {
                 return format!(
                     "float(__import__('math').ceil({}))",
@@ -1031,6 +1039,14 @@ fn emit_expr(out: &mut String, level: usize, expr: &Expr) -> String {
                 BinOp::Subtract => "-",
                 BinOp::Multiply => "*",
                 BinOp::Divide => "/",
+                BinOp::FloorDiv => {
+                    let l = emit_expr(out, level, left);
+                    let r = emit_expr(out, level, right);
+                    return format!(
+                        "(lambda __q: float(__import__('math').floor(__q)) if __import__('math').isfinite(__q) else __q)(({}) / ({}))",
+                        l, r
+                    );
+                }
                 BinOp::Equals => "==",
                 BinOp::NotEquals => "!=",
                 BinOp::GreaterThan => ">",

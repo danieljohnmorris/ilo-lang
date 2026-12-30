@@ -529,6 +529,14 @@ impl Parser {
             }
             // `alias` is a plain ident handled in `parse_decl_body`.
             Some(Token::Ident(s)) if s == "alias" => true,
+            // `val name=literal; ...` — top-level compile-time scalar constants.
+            Some(Token::Ident(s))
+                if s == "val"
+                    && matches!(self.token_at(pos + 1), Some(Token::Ident(_)))
+                    && matches!(self.token_at(pos + 2), Some(Token::Eq)) =>
+            {
+                true
+            }
             // `test <fn_name> { ... }` shadow test block declaration.
             Some(Token::Ident(s))
                 if s == "test"
@@ -1027,6 +1035,12 @@ impl Parser {
                 if ident_str == "alias" {
                     return self.parse_alias_decl();
                 }
+                if ident_str == "val"
+                    && matches!(self.token_at(self.pos + 1), Some(Token::Ident(_)))
+                    && matches!(self.token_at(self.pos + 2), Some(Token::Eq))
+                {
+                    return self.parse_val_decl();
+                }
                 if ident_str == "test" {
                     return self.parse_test_decl();
                 }
@@ -1115,7 +1129,7 @@ statement boundary; bind the chain to a local first. For example, split \
             Some(tok) => {
                 let msg = format!("expected declaration, got {}", tok.user_facing_name());
                 let hint = match tok {
-                    Token::Plus | Token::Minus | Token::Star | Token::Slash
+                    Token::Plus | Token::Minus | Token::Star | Token::Slash | Token::SlashSlash
                     | Token::Greater | Token::Less | Token::GreaterEq | Token::LessEq
                     | Token::Eq | Token::NotEq | Token::Amp | Token::Pipe
                     | Token::Bang | Token::Tilde | Token::Caret =>
@@ -1739,6 +1753,95 @@ statement boundary; bind the chain to a local first. For example, split \
         Ok(Decl::Alias {
             name,
             target,
+            span: start.merge(end),
+        })
+    }
+
+    /// `val name=literal; name2=literal2` — top-level compile-time scalar constants.
+    /// Inlined before verification/lowering so there is zero runtime cost.
+    fn parse_val_decl(&mut self) -> Result<Decl> {
+        let start = self.peek_span();
+        // consume `val`
+        self.advance();
+        let mut bindings = Vec::new();
+        loop {
+            let name = match self.peek().cloned() {
+                Some(Token::Ident(n)) => {
+                    self.advance();
+                    n
+                }
+                _ => {
+                    return Err(
+                        self.error("ILO-P003", "expected constant name after `val`".to_string())
+                    );
+                }
+            };
+            if self.peek() != Some(&Token::Eq) {
+                return Err(self.error(
+                    "ILO-P003",
+                    format!("expected `=` after constant name `{name}`"),
+                ));
+            }
+            self.advance(); // consume `=`
+            let lit = match self.peek().cloned() {
+                Some(Token::Number(n)) => {
+                    self.advance();
+                    Literal::Number(n)
+                }
+                Some(Token::Minus) => {
+                    self.advance();
+                    match self.peek().cloned() {
+                        Some(Token::Number(n)) => {
+                            self.advance();
+                            Literal::Number(-n)
+                        }
+                        _ => {
+                            return Err(self.error(
+                                "ILO-P003",
+                                format!("expected number after `-` in constant `{name}`"),
+                            ));
+                        }
+                    }
+                }
+                Some(Token::Text(s)) => {
+                    self.advance();
+                    Literal::Text(s)
+                }
+                Some(Token::True) => {
+                    self.advance();
+                    Literal::Bool(true)
+                }
+                Some(Token::False) => {
+                    self.advance();
+                    Literal::Bool(false)
+                }
+                Some(Token::Nil) => {
+                    self.advance();
+                    Literal::Nil
+                }
+                other => {
+                    return Err(self.error(
+                        "ILO-P003",
+                        format!(
+                            "constant `{name}` requires a scalar literal (number, text, bool, or nil), got {:?}",
+                            other
+                        ),
+                    ));
+                }
+            };
+            bindings.push((name, lit));
+            if self.peek() == Some(&Token::Semi)
+                && matches!(self.token_at(self.pos + 1), Some(Token::Ident(_)))
+                && matches!(self.token_at(self.pos + 2), Some(Token::Eq))
+            {
+                self.advance(); // consume `;` and parse next `name=lit`
+                continue;
+            }
+            break;
+        }
+        let end = self.prev_span();
+        Ok(Decl::Const {
+            bindings,
             span: start.merge(end),
         })
     }
@@ -4224,6 +4327,7 @@ statement boundary; bind the chain to a local first. For example, split \
             Token::Minus => Some((9, 10, BinOp::Subtract)),
             Token::Star => Some((11, 12, BinOp::Multiply)),
             Token::Slash => Some((11, 12, BinOp::Divide)),
+            Token::SlashSlash => Some((11, 12, BinOp::FloorDiv)),
             _ => None,
         }
     }
@@ -4340,6 +4444,7 @@ statement boundary; bind the chain to a local first. For example, split \
             Some(Token::Plus)
             | Some(Token::Star)
             | Some(Token::Slash)
+            | Some(Token::SlashSlash)
             | Some(Token::Greater)
             | Some(Token::Less)
             | Some(Token::GreaterEq)
@@ -4699,7 +4804,10 @@ statement boundary; bind the chain to a local first. For example, split \
         let is_prefix_arith = |t: Option<&Token>| {
             matches!(
                 t,
-                Some(Token::Plus) | Some(Token::Star) | Some(Token::Slash)
+                Some(Token::Plus)
+                    | Some(Token::Star)
+                    | Some(Token::Slash)
+                    | Some(Token::SlashSlash)
             )
         };
         let is_atom_start = |t: Option<&Token>| {
@@ -4866,6 +4974,7 @@ or bind intermediates: `s1=+a b;s2=+s1 c;+s2 d`."
             Some(Token::Plus) => BinOp::Add,
             Some(Token::Star) => BinOp::Multiply,
             Some(Token::Slash) => BinOp::Divide,
+            Some(Token::SlashSlash) => BinOp::FloorDiv,
             Some(Token::Greater) => BinOp::GreaterThan,
             Some(Token::Less) => BinOp::LessThan,
             Some(Token::GreaterEq) => BinOp::GreaterOrEqual,
@@ -5740,6 +5849,7 @@ or write `({fmt_name} \"...\" ...)` so its args are grouped."
                 | Token::Minus
                 | Token::Star
                 | Token::Slash
+                | Token::SlashSlash
                 | Token::Greater
                 | Token::Less
                 | Token::GreaterEq
@@ -5772,6 +5882,7 @@ or write `({fmt_name} \"...\" ...)` so its args are grouped."
             Token::Plus
                 | Token::Star
                 | Token::Slash
+                | Token::SlashSlash
                 | Token::Greater
                 | Token::Less
                 | Token::GreaterEq
@@ -6075,6 +6186,7 @@ results first: `r={first_op}a b;…r` keeps each step explicit."
                     | Some(Token::Minus)
                     | Some(Token::Star)
                     | Some(Token::Slash)
+                    | Some(Token::SlashSlash)
                     | Some(Token::Greater)
                     | Some(Token::Less)
                     | Some(Token::GreaterEq)
@@ -6110,6 +6222,7 @@ results first: `r={first_op}a b;…r` keeps each step explicit."
             Some(Token::Plus)
             | Some(Token::Star)
             | Some(Token::Slash)
+            | Some(Token::SlashSlash)
             | Some(Token::Greater)
             | Some(Token::Less)
             | Some(Token::GreaterEq)
@@ -7741,6 +7854,7 @@ fn prefix_binop_token_glyph(tok: &Token) -> &'static str {
         Token::Plus => "+",
         Token::Star => "*",
         Token::Slash => "/",
+        Token::SlashSlash => "//",
         Token::Greater => ">",
         Token::Less => "<",
         Token::GreaterEq => ">=",
@@ -7839,6 +7953,7 @@ fn is_statement_head_operator(t: &Token) -> bool {
             | Token::Minus
             | Token::Star
             | Token::Slash
+            | Token::SlashSlash
             | Token::Eq
             | Token::Greater
             | Token::GreaterEq

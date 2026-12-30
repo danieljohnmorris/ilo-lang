@@ -1976,6 +1976,7 @@ pub fn format_contract_expr(expr: &Expr) -> String {
                 BinOp::Subtract => "-",
                 BinOp::Multiply => "*",
                 BinOp::Divide => "/",
+                BinOp::FloorDiv => "//",
                 BinOp::Append => "+=",
                 BinOp::And => "&",
                 BinOp::Or => "|",

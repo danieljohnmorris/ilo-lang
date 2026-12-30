@@ -877,6 +877,7 @@ pub fn call_builtin_for_bridge_with_program(
             | Decl::Use { .. }
             | Decl::VersionPragma { .. }
             | Decl::Error { .. }
+            | Decl::Const { .. }
             | Decl::Test { .. } => {}
         }
     }
@@ -940,6 +941,7 @@ fn run_with_env(
             | Decl::Use { .. }
             | Decl::VersionPragma { .. }
             | Decl::Error { .. }
+            | Decl::Const { .. }
             | Decl::Test { .. } => {}
         }
     }
@@ -5301,6 +5303,17 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
             _ => Err(RuntimeError::new(
                 "ILO-R009",
                 "clamp requires three numbers".to_string(),
+            )),
+        };
+    }
+    if builtin == Some(Builtin::Within) && args.len() == 3 {
+        return match (&args[0], &args[1], &args[2]) {
+            (Value::Number(v), Value::Number(lo), Value::Number(hi)) => {
+                Ok(Value::Bool(*v >= *lo && *v <= *hi))
+            }
+            _ => Err(RuntimeError::new(
+                "ILO-R009",
+                "within requires three numbers".to_string(),
             )),
         };
     }
@@ -10235,7 +10248,7 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
             "ILO-R002",
             format!("{} failed to parse", name),
         )),
-        Decl::Test { .. } => Err(RuntimeError::new(
+        Decl::Test { .. } | Decl::Const { .. } => Err(RuntimeError::new(
             "ILO-R002",
             format!("{} is a shadow test block, not a callable function", name),
         )),
@@ -11644,6 +11657,16 @@ fn eval_binop(op: &BinOp, left: &Value, right: &Value) -> Result<Value> {
                 ))
             } else {
                 Ok(Value::Number(a / b))
+            }
+        }
+        (BinOp::FloorDiv, Value::Number(a), Value::Number(b)) => {
+            if *b == 0.0 {
+                Err(RuntimeError::new(
+                    "ILO-R003",
+                    format!("division by zero: {}//{}", a, b),
+                ))
+            } else {
+                Ok(Value::Number((a / b).floor()))
             }
         }
         // String concatenation with +

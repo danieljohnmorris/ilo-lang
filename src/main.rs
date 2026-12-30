@@ -1522,6 +1522,7 @@ fn compile_cmd(args: &[String]) -> i32 {
         }
         return 1;
     }
+    ast::resolve_aliases(&mut program);
     ast::desugar_dot_var_index(&mut program);
 
     // Resolve imports
@@ -2789,7 +2790,6 @@ fn warn_cross_language_syntax(source: &str, mode: OutputMode) {
         ("&&", "'&&' — ilo uses '&' for AND"),
         ("||", "'||' — ilo uses '|' for OR"),
         ("->", "'->' — ilo uses '>' for return type separator"),
-        ("//", "'//' — ilo uses '--' for comments"),
     ];
 
     // Strip string literal contents AND `--` comments so patterns inside
@@ -2827,6 +2827,7 @@ fn decl_name(decl: &ast::Decl) -> Option<&str> {
         ast::Decl::Use { .. }
         | ast::Decl::VersionPragma { .. }
         | ast::Decl::Error { .. }
+        | ast::Decl::Const { .. }
         | ast::Decl::Test { .. } => None,
     }
 }
@@ -3652,6 +3653,7 @@ fn decls_reference_prefix(decls: &[ast::Decl], prefix: &str) -> bool {
             | ast::Decl::Use { .. }
             | ast::Decl::VersionPragma { .. }
             | ast::Decl::Error { .. }
+            | ast::Decl::Const { .. }
             | ast::Decl::Test { .. } => false,
         };
         if referenced {

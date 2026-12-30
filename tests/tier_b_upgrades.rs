@@ -292,3 +292,126 @@ fn prnt_u32_le_writes_raw_little_endian_bytes_to_stdout() {
         out.stdout
     );
 }
+
+#[test]
+fn token_density_hex_floor_div_val_const_and_within_cross_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dense.@");
+    let src = "\
+val red=0xe31927;off=-3;lim=10
+f x:n>n
+  q=// x 2
+  in-rng=within q off lim
+  ?in-rng (+ red q) 0
+shadow x:n>n
+  red=+ x 1
+  red
+main>n
+  + (f 7) (shadow 5)
+";
+    std::fs::write(&path, src).unwrap();
+
+    // Expected: f(7) => q = floor(7/2) = 3, within(3, -3, 10) = true => 0xe31927 + 3 = 14883114
+    //           shadow(5) => local `red` shadows top-level `val red` => 6
+    //           total = 14883120
+    let expected = "14883120";
+
+    // Check --strict passes with 0 errors/warnings
+    let chk = Command::new(ilo_bin())
+        .args(["check", "--strict", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check --strict failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // Run on default VM and --jit — both must match identically
+    for extra in [&[][..], &["--jit"][..]] {
+        let mut cmd = Command::new(ilo_bin());
+        cmd.args(extra).arg(path.to_str().unwrap());
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "engine {extra:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected,
+            "engine {extra:?} output mismatch"
+        );
+    }
+
+    // Also verify tree interpreter directly, plus clear round-trip and format_for_roundtrip
+    let tokens = ilo::lexer::lex(src).unwrap();
+    let spans: Vec<(ilo::lexer::Token, ilo::ast::Span)> = tokens
+        .into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                ilo::ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (raw_prog, errs) = ilo::parser::parse(spans);
+    assert!(errs.is_empty(), "parse errors: {errs:?}");
+    let rt_src = ilo::codegen::fmt::format_for_roundtrip(&raw_prog);
+    assert!(
+        rt_src.contains("val red="),
+        "format_for_roundtrip must preserve val constants: {rt_src}"
+    );
+    let clear_src = ilo::clear::format_clear(&raw_prog);
+    let clear_parsed = ilo::clear::parse_clear(&clear_src)
+        .unwrap_or_else(|e| panic!("clear round-trip failed: {e}\n{clear_src}"));
+    let mut prog = clear_parsed;
+    ilo::ast::resolve_aliases(&mut prog);
+    let tree_val = ilo::interpreter::run(&prog, Some("main"), vec![]).unwrap();
+    assert_eq!(tree_val.to_string(), expected);
+
+    // Verify ilo build --py emits working Python for `val`, `within`, and float `// 1 0.1 == 10`
+    let py_src = dir.path().join("py_test.@");
+    let py_out = dir.path().join("py_test.py");
+    std::fs::write(&py_src, "val k=10\nmain>n;?h (within (// 1 0.1) k k) k 0\n").unwrap();
+    let build_py = Command::new(ilo_bin())
+        .args([
+            "build",
+            py_src.to_str().unwrap(),
+            "--py",
+            "-o",
+            py_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_py.status.success(),
+        "ilo build --py failed: {}",
+        String::from_utf8_lossy(&build_py.stderr)
+    );
+    let py_code = std::fs::read_to_string(&py_out).unwrap();
+    let py_run = Command::new("python3")
+        .args(["-c", &format!("{py_code}\nprint(int(main()))")])
+        .output()
+        .unwrap();
+    assert!(
+        py_run.status.success(),
+        "python3 failed: {}\n{py_code}",
+        String::from_utf8_lossy(&py_run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&py_run.stdout).trim(), "10");
+
+    // Verify negative floor division: // -3 2 == -2 (not truncated -1)
+    let neg = dir.path().join("neg.@");
+    std::fs::write(&neg, "main>n;// -3 2\n").unwrap();
+    for extra in [&[][..], &["--jit"][..]] {
+        let mut cmd = Command::new(ilo_bin());
+        cmd.args(extra).arg(neg.to_str().unwrap());
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "-2");
+    }
+}
