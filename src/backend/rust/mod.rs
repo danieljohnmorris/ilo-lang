@@ -23,6 +23,7 @@ use super::{Artefact, ArtefactKind, ArtefactMetadata, Backend, BackendError};
 use crate::ast::Program;
 
 pub mod emit;
+pub(crate) mod int_spec;
 
 pub use emit::emit_program as emit_to_string;
 

@@ -594,14 +594,14 @@ main>n /io
 #[test]
 fn rust_backend_fails_closed_on_unsupported_constructs() {
     let dir = tempfile::tempdir().unwrap();
-    let res_path = dir.path().join("res.@");
-    std::fs::write(&res_path, "main>R n t;~1\n").unwrap();
-    let out_bin = dir.path().join("res_bin");
+    let tool_path = dir.path().join("tool_decl.@");
+    std::fs::write(&tool_path, "tool fetch\"fetch url\" u:t>R t t\nmain>n;0\n").unwrap();
+    let out_bin = dir.path().join("tool_bin");
 
     let res = Command::new(ilo_bin())
         .args([
             "build",
-            res_path.to_str().unwrap(),
+            tool_path.to_str().unwrap(),
             "--rs",
             "-o",
             out_bin.to_str().unwrap(),
@@ -611,7 +611,7 @@ fn rust_backend_fails_closed_on_unsupported_constructs() {
         .unwrap();
     assert!(
         !res.status.success(),
-        "Result type should fail closed in --rs"
+        "tool declarations should fail closed in --rs"
     );
     assert!(
         !out_bin.exists(),
