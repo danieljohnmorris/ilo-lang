@@ -563,6 +563,30 @@ main>n /io
   mget mmap (prnt "key") ?? 7
 "#;
     assert_vm_and_rs_eq("mmap_lookup_effect", mmap_lookup_effect_src, &[]);
+
+    // `mmap` followed by a later local binding inserted via `mset` must infer String value type.
+    let mmap_later_binding_src = r#"
+main>n
+  m = mmap
+  value = "hi"
+  m = mset m "k" value
+  len m
+"#;
+    assert_vm_and_rs_eq("mmap_later_binding", mmap_later_binding_src, &[]);
+
+    // Saved `nil` returned inside a typed `L O t` list (both direct and via local list).
+    let saved_nil_list_src = r#"
+direct>L O t
+  x = nil
+  [x]
+via-local>L O t
+  x = nil
+  xs = [x]
+  xs
+main>n
+  + (len (direct)) (len (via-local))
+"#;
+    assert_vm_and_rs_eq("saved_nil_list", saved_nil_list_src, &[]);
 }
 
 #[test]

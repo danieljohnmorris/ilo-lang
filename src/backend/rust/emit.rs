@@ -1297,9 +1297,11 @@ fn stmts_reassign_var(stmts: &[Spanned<Stmt>], name: &str) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_map_var_hints<'a>(
     stmts: &'a [Spanned<Stmt>],
     names: &mut HashSet<String>,
+    local_lets: &mut Vec<(&'a str, &'a Expr)>,
     msets: &mut Vec<(&'a Expr, &'a Expr)>,
     mgets: &mut Vec<(&'a Expr, Option<&'a Expr>)>,
     fn_calls: &mut Vec<(&'a str, usize)>,
@@ -1315,8 +1317,10 @@ fn collect_map_var_hints<'a>(
                     && names.contains(r)
                 {
                     names.insert(lhs.clone());
+                } else {
+                    local_lets.push((lhs.as_str(), value));
                 }
-                collect_map_expr_hints(value, names, msets, mgets, fn_calls);
+                collect_map_expr_hints(value, names, local_lets, msets, mgets, fn_calls);
                 if stmt_tail && names.contains(lhs) {
                     *returned = true;
                 }
@@ -1327,7 +1331,7 @@ fn collect_map_var_hints<'a>(
                 {
                     *returned = true;
                 }
-                collect_map_expr_hints(e, names, msets, mgets, fn_calls);
+                collect_map_expr_hints(e, names, local_lets, msets, mgets, fn_calls);
             }
             Stmt::Expr(e) => {
                 if stmt_tail
@@ -1336,10 +1340,10 @@ fn collect_map_var_hints<'a>(
                 {
                     *returned = true;
                 }
-                collect_map_expr_hints(e, names, msets, mgets, fn_calls);
+                collect_map_expr_hints(e, names, local_lets, msets, mgets, fn_calls);
             }
             Stmt::Destructure { value, .. } => {
-                collect_map_expr_hints(value, names, msets, mgets, fn_calls);
+                collect_map_expr_hints(value, names, local_lets, msets, mgets, fn_calls);
             }
             Stmt::Guard {
                 condition,
@@ -1348,11 +1352,15 @@ fn collect_map_var_hints<'a>(
                 braceless,
                 ..
             } => {
-                collect_map_expr_hints(condition, names, msets, mgets, fn_calls);
+                collect_map_expr_hints(condition, names, local_lets, msets, mgets, fn_calls);
                 let inner_tail = *braceless || stmt_tail;
-                collect_map_var_hints(body, names, msets, mgets, fn_calls, returned, inner_tail);
+                collect_map_var_hints(
+                    body, names, local_lets, msets, mgets, fn_calls, returned, inner_tail,
+                );
                 if let Some(eb) = else_body {
-                    collect_map_var_hints(eb, names, msets, mgets, fn_calls, returned, stmt_tail);
+                    collect_map_var_hints(
+                        eb, names, local_lets, msets, mgets, fn_calls, returned, stmt_tail,
+                    );
                 }
             }
             Stmt::ForRange {
@@ -1362,40 +1370,46 @@ fn collect_map_var_hints<'a>(
                 body,
                 ..
             } => {
-                collect_map_expr_hints(start, names, msets, mgets, fn_calls);
-                collect_map_expr_hints(end, names, msets, mgets, fn_calls);
+                collect_map_expr_hints(start, names, local_lets, msets, mgets, fn_calls);
+                collect_map_expr_hints(end, names, local_lets, msets, mgets, fn_calls);
                 if let Some(st) = step {
-                    collect_map_expr_hints(st, names, msets, mgets, fn_calls);
+                    collect_map_expr_hints(st, names, local_lets, msets, mgets, fn_calls);
                 }
-                collect_map_var_hints(body, names, msets, mgets, fn_calls, returned, stmt_tail);
+                collect_map_var_hints(
+                    body, names, local_lets, msets, mgets, fn_calls, returned, stmt_tail,
+                );
             }
             Stmt::ForEach {
                 collection, body, ..
             } => {
-                collect_map_expr_hints(collection, names, msets, mgets, fn_calls);
-                collect_map_var_hints(body, names, msets, mgets, fn_calls, returned, stmt_tail);
+                collect_map_expr_hints(collection, names, local_lets, msets, mgets, fn_calls);
+                collect_map_var_hints(
+                    body, names, local_lets, msets, mgets, fn_calls, returned, stmt_tail,
+                );
             }
             Stmt::While { condition, body } => {
-                collect_map_expr_hints(condition, names, msets, mgets, fn_calls);
-                collect_map_var_hints(body, names, msets, mgets, fn_calls, returned, stmt_tail);
+                collect_map_expr_hints(condition, names, local_lets, msets, mgets, fn_calls);
+                collect_map_var_hints(
+                    body, names, local_lets, msets, mgets, fn_calls, returned, stmt_tail,
+                );
             }
             Stmt::Match { subject, arms } => {
                 if let Some(sub) = subject {
-                    collect_map_expr_hints(sub, names, msets, mgets, fn_calls);
+                    collect_map_expr_hints(sub, names, local_lets, msets, mgets, fn_calls);
                 }
                 for a in arms {
                     collect_map_var_hints(
-                        &a.body, names, msets, mgets, fn_calls, returned, stmt_tail,
+                        &a.body, names, local_lets, msets, mgets, fn_calls, returned, stmt_tail,
                     );
                 }
             }
             Stmt::Break(opt) => {
                 if let Some(e) = opt {
-                    collect_map_expr_hints(e, names, msets, mgets, fn_calls);
+                    collect_map_expr_hints(e, names, local_lets, msets, mgets, fn_calls);
                 }
             }
             Stmt::Defer { expr, .. } => {
-                collect_map_expr_hints(expr, names, msets, mgets, fn_calls);
+                collect_map_expr_hints(expr, names, local_lets, msets, mgets, fn_calls);
             }
             Stmt::Continue => {}
         }
@@ -1405,6 +1419,7 @@ fn collect_map_var_hints<'a>(
 fn collect_map_expr_hints<'a>(
     expr: &'a Expr,
     names: &HashSet<String>,
+    local_lets: &mut Vec<(&'a str, &'a Expr)>,
     msets: &mut Vec<(&'a Expr, &'a Expr)>,
     mgets: &mut Vec<(&'a Expr, Option<&'a Expr>)>,
     fn_calls: &mut Vec<(&'a str, usize)>,
@@ -1418,8 +1433,8 @@ fn collect_map_expr_hints<'a>(
             {
                 mgets.push((&args[1], Some(default.as_ref())));
             }
-            collect_map_expr_hints(value, names, msets, mgets, fn_calls);
-            collect_map_expr_hints(default, names, msets, mgets, fn_calls);
+            collect_map_expr_hints(value, names, local_lets, msets, mgets, fn_calls);
+            collect_map_expr_hints(default, names, local_lets, msets, mgets, fn_calls);
         }
         Expr::Call { function, args, .. } => {
             if function == "mset"
@@ -1447,12 +1462,12 @@ fn collect_map_expr_hints<'a>(
                 }
             }
             for a in args {
-                collect_map_expr_hints(a, names, msets, mgets, fn_calls);
+                collect_map_expr_hints(a, names, local_lets, msets, mgets, fn_calls);
             }
         }
         Expr::BinOp { left, right, .. } => {
-            collect_map_expr_hints(left, names, msets, mgets, fn_calls);
-            collect_map_expr_hints(right, names, msets, mgets, fn_calls);
+            collect_map_expr_hints(left, names, local_lets, msets, mgets, fn_calls);
+            collect_map_expr_hints(right, names, local_lets, msets, mgets, fn_calls);
         }
         Expr::UnaryOp { operand, .. }
         | Expr::Index {
@@ -1464,38 +1479,40 @@ fn collect_map_expr_hints<'a>(
         | Expr::Ok(operand)
         | Expr::Err(operand)
         | Expr::Todo(operand)
-        | Expr::Panic(operand) => collect_map_expr_hints(operand, names, msets, mgets, fn_calls),
+        | Expr::Panic(operand) => {
+            collect_map_expr_hints(operand, names, local_lets, msets, mgets, fn_calls)
+        }
         Expr::Ternary {
             condition,
             then_expr,
             else_expr,
         } => {
-            collect_map_expr_hints(condition, names, msets, mgets, fn_calls);
-            collect_map_expr_hints(then_expr, names, msets, mgets, fn_calls);
-            collect_map_expr_hints(else_expr, names, msets, mgets, fn_calls);
+            collect_map_expr_hints(condition, names, local_lets, msets, mgets, fn_calls);
+            collect_map_expr_hints(then_expr, names, local_lets, msets, mgets, fn_calls);
+            collect_map_expr_hints(else_expr, names, local_lets, msets, mgets, fn_calls);
         }
         Expr::List(items)
         | Expr::MakeClosure {
             captures: items, ..
         } => {
             for a in items {
-                collect_map_expr_hints(a, names, msets, mgets, fn_calls);
+                collect_map_expr_hints(a, names, local_lets, msets, mgets, fn_calls);
             }
         }
         Expr::Record { fields, .. } | Expr::AnonRecord { fields } => {
             for (_, e) in fields {
-                collect_map_expr_hints(e, names, msets, mgets, fn_calls);
+                collect_map_expr_hints(e, names, local_lets, msets, mgets, fn_calls);
             }
         }
         Expr::With { object, updates } => {
-            collect_map_expr_hints(object, names, msets, mgets, fn_calls);
+            collect_map_expr_hints(object, names, local_lets, msets, mgets, fn_calls);
             for (_, e) in updates {
-                collect_map_expr_hints(e, names, msets, mgets, fn_calls);
+                collect_map_expr_hints(e, names, local_lets, msets, mgets, fn_calls);
             }
         }
         Expr::Match { subject, arms } => {
             if let Some(sub) = subject {
-                collect_map_expr_hints(sub, names, msets, mgets, fn_calls);
+                collect_map_expr_hints(sub, names, local_lets, msets, mgets, fn_calls);
             }
             let mut dummy_names = names.clone();
             let mut dummy_ret = false;
@@ -1503,6 +1520,7 @@ fn collect_map_expr_hints<'a>(
                 collect_map_var_hints(
                     &a.body,
                     &mut dummy_names,
+                    local_lets,
                     msets,
                     mgets,
                     fn_calls,
@@ -1553,7 +1571,7 @@ fn ty_matches_ret(val_ty: &RustTy, ret_ty: &RustTy) -> bool {
                 | (RustTy::NilUnknown, RustTy::Optional(_))
                 | (RustTy::MapUnknown, RustTy::Map(_, _))
         )
-        || matches!((val_ty, ret_ty), (RustTy::List(a), RustTy::List(b)) if **a == RustTy::Int && **b == RustTy::Num)
+        || matches!((val_ty, ret_ty), (RustTy::List(a), RustTy::List(b)) if (**a == RustTy::Int && **b == RustTy::Num) || (**a == RustTy::NilUnknown && matches!(**b, RustTy::Optional(_))))
         || matches!((val_ty, ret_ty), (RustTy::Optional(a), RustTy::Optional(b)) if **a == RustTy::Int && **b == RustTy::Num)
         || matches!(ret_ty, RustTy::Optional(inner) if **inner == *val_ty || (val_ty == &RustTy::Int && **inner == RustTy::Num))
 }
@@ -1567,6 +1585,14 @@ fn coerce_expr(code: String, from: &RustTy, to: &RustTy) -> Result<String, Backe
         (RustTy::List(a), RustTy::List(b)) if **a == RustTy::Int && **b == RustTy::Num => Ok(
             format!("({code}).into_iter().map(|__x| __x as f64).collect::<Vec<f64>>()"),
         ),
+        (RustTy::List(a), RustTy::List(b))
+            if **a == RustTy::NilUnknown && matches!(**b, RustTy::Optional(_)) =>
+        {
+            Ok(format!(
+                "({code}).into_iter().map(|_| None).collect::<Vec<{}>>()",
+                b.rust_type_str()?
+            ))
+        }
         (RustTy::Optional(a), RustTy::Optional(b)) if **a == RustTy::Int && **b == RustTy::Num => {
             Ok(format!("({code}).map(|__x| __x as f64)"))
         }
@@ -1643,12 +1669,16 @@ impl<'a> FnEmitter<'a> {
         false
     }
 
-    fn infer_quick_expr_ty(&self, expr: &Expr) -> Option<RustTy> {
+    fn infer_quick_expr_ty(
+        &self,
+        expr: &Expr,
+        local_env: &HashMap<String, RustTy>,
+    ) -> Option<RustTy> {
         match expr {
             Expr::Literal(Literal::Number(_)) => Some(RustTy::Num),
             Expr::Literal(Literal::Bool(_)) => Some(RustTy::Bool),
             Expr::Literal(Literal::Text(_)) => Some(RustTy::Text),
-            Expr::Ref(n) => self.lookup_var(n).cloned(),
+            Expr::Ref(n) => self.lookup_var(n).or_else(|| local_env.get(n)).cloned(),
             Expr::UnaryOp {
                 op: UnaryOp::Negate,
                 ..
@@ -1658,9 +1688,13 @@ impl<'a> FnEmitter<'a> {
             } => Some(RustTy::Bool),
             Expr::BinOp { op, left, right } => match op {
                 BinOp::Add => {
-                    if matches!(self.infer_quick_expr_ty(left), Some(RustTy::Text))
-                        || matches!(self.infer_quick_expr_ty(right), Some(RustTy::Text))
-                    {
+                    if matches!(
+                        self.infer_quick_expr_ty(left, local_env),
+                        Some(RustTy::Text)
+                    ) || matches!(
+                        self.infer_quick_expr_ty(right, local_env),
+                        Some(RustTy::Text)
+                    ) {
                         Some(RustTy::Text)
                     } else {
                         Some(RustTy::Num)
@@ -1677,24 +1711,24 @@ impl<'a> FnEmitter<'a> {
                 | BinOp::LessOrEqual
                 | BinOp::And
                 | BinOp::Or => Some(RustTy::Bool),
-                BinOp::Append => self.infer_quick_expr_ty(left).or_else(|| {
-                    self.infer_quick_expr_ty(right)
+                BinOp::Append => self.infer_quick_expr_ty(left, local_env).or_else(|| {
+                    self.infer_quick_expr_ty(right, local_env)
                         .map(|t| RustTy::List(Box::new(t)))
                 }),
             },
             Expr::Record { type_name, .. } => Some(RustTy::Record(type_name.clone())),
             Expr::List(items) => items
                 .first()
-                .and_then(|i| self.infer_quick_expr_ty(i))
+                .and_then(|i| self.infer_quick_expr_ty(i, local_env))
                 .map(|t| RustTy::List(Box::new(t))),
-            Expr::NilCoalesce { default, .. } => self.infer_quick_expr_ty(default),
+            Expr::NilCoalesce { default, .. } => self.infer_quick_expr_ty(default, local_env),
             Expr::Ternary {
                 then_expr,
                 else_expr,
                 ..
             } => self
-                .infer_quick_expr_ty(then_expr)
-                .or_else(|| self.infer_quick_expr_ty(else_expr)),
+                .infer_quick_expr_ty(then_expr, local_env)
+                .or_else(|| self.infer_quick_expr_ty(else_expr, local_env)),
             Expr::Call { function, args, .. } => {
                 if let Some(sig) = self.fn_sigs.get(function) {
                     return Some(sig.ret.clone());
@@ -1708,7 +1742,7 @@ impl<'a> FnEmitter<'a> {
                     | "pow" | "pi" | "tau" | "e" => Some(RustTy::Num),
                     "spl" => Some(RustTy::List(Box::new(RustTy::Text))),
                     "range" | "rng" => Some(RustTy::List(Box::new(RustTy::Num))),
-                    "mget-or" if args.len() == 3 => self.infer_quick_expr_ty(&args[2]),
+                    "mget-or" if args.len() == 3 => self.infer_quick_expr_ty(&args[2], local_env),
                     _ => None,
                 }
             }
@@ -1718,14 +1752,17 @@ impl<'a> FnEmitter<'a> {
 
     /// Infer the concrete `RustTy::Map(K, V)` for a fresh `name = mmap` binding
     /// from its subsequent uses (`mset`, `mget`/`mget-or`, typed calls, return type).
+    /// Returns `None` if an `mset` exists whose key/value type cannot yet be resolved,
+    /// leaving Rust's own type inference open at the later `insert` call.
     fn infer_mmap_type(
         &self,
         name: &str,
         rest: &[Spanned<Stmt>],
         mode: TailMode<'_>,
-    ) -> (RustTy, RustTy) {
+    ) -> Option<(RustTy, RustTy)> {
         let mut names = HashSet::new();
         names.insert(name.to_string());
+        let mut local_lets = Vec::new();
         let mut msets = Vec::new();
         let mut mgets = Vec::new();
         let mut fn_calls = Vec::new();
@@ -1733,6 +1770,7 @@ impl<'a> FnEmitter<'a> {
         collect_map_var_hints(
             rest,
             &mut names,
+            &mut local_lets,
             &mut msets,
             &mut mgets,
             &mut fn_calls,
@@ -1742,47 +1780,69 @@ impl<'a> FnEmitter<'a> {
 
         // 1. Exact type from return type if `m` (or an alias) is returned.
         if returned && let RustTy::Map(k, v) = &self.fn_ret {
-            return ((**k).clone(), (**v).clone());
+            return Some(((**k).clone(), (**v).clone()));
         }
         // 2. Exact type from passing `m` to a user-defined function parameter.
         for (fname, arg_idx) in &fn_calls {
             if let Some(sig) = self.fn_sigs.get(*fname)
                 && let Some((_, RustTy::Map(k, v))) = sig.params.get(*arg_idx)
             {
-                return ((**k).clone(), (**v).clone());
+                return Some(((**k).clone(), (**v).clone()));
             }
         }
-        // 3. Infer key/value types from `mset` and `mget`/`mget-or` sites.
+        // 3. Populate local variable types from subsequent `let` bindings in `rest`.
+        let mut local_env: HashMap<String, RustTy> = HashMap::new();
+        for _ in 0..4 {
+            let mut progress = false;
+            for (lhs, rhs) in &local_lets {
+                if !local_env.contains_key(*lhs)
+                    && let Some(t) = self.infer_quick_expr_ty(rhs, &local_env)
+                {
+                    local_env.insert((*lhs).to_string(), t);
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        // 4. Infer key/value types from `mset` and `mget`/`mget-or` sites.
         let mut k_ty: Option<RustTy> = None;
         let mut v_ty: Option<RustTy> = None;
         for (k_expr, v_expr) in &msets {
             if k_ty.is_none()
-                && let Some(kt) = self.infer_quick_expr_ty(k_expr)
+                && let Some(kt) = self.infer_quick_expr_ty(k_expr, &local_env)
                 && kt.is_ord_map_key()
             {
                 k_ty = Some(kt);
             }
             if v_ty.is_none()
-                && let Some(vt) = self.infer_quick_expr_ty(v_expr)
+                && let Some(vt) = self.infer_quick_expr_ty(v_expr, &local_env)
             {
                 v_ty = Some(if vt == RustTy::Int { RustTy::Num } else { vt });
             }
         }
         for (k_expr, def_opt) in &mgets {
             if k_ty.is_none()
-                && let Some(kt) = self.infer_quick_expr_ty(k_expr)
+                && let Some(kt) = self.infer_quick_expr_ty(k_expr, &local_env)
                 && kt.is_ord_map_key()
             {
                 k_ty = Some(kt);
             }
             if v_ty.is_none()
                 && let Some(def) = def_opt
-                && let Some(vt) = self.infer_quick_expr_ty(def)
+                && let Some(vt) = self.infer_quick_expr_ty(def, &local_env)
             {
                 v_ty = Some(if vt == RustTy::Int { RustTy::Num } else { vt });
             }
         }
-        (k_ty.unwrap_or(RustTy::Text), v_ty.unwrap_or(RustTy::Num))
+        match (k_ty, v_ty) {
+            (Some(k), Some(v)) => Some((k, v)),
+            // If a later `mset` exists but we couldn't statically resolve its value/key
+            // type, leave `m` as `MapUnknown` so rustc infers `<K, V>` at the `insert`.
+            _ if !msets.is_empty() => None,
+            (k, v) => Some((k.unwrap_or(RustTy::Text), v.unwrap_or(RustTy::Num))),
+        }
     }
 
     fn emit_stmts(
@@ -1970,8 +2030,8 @@ impl<'a> FnEmitter<'a> {
                 && function == "mmap"
                 && args.is_empty()
                 && self.lookup_var(name).is_none()
+                && let Some((k_ty, v_ty)) = self.infer_mmap_type(name, &stmts[idx + 1..], mode)
             {
-                let (k_ty, v_ty) = self.infer_mmap_type(name, &stmts[idx + 1..], mode);
                 let map_ty = RustTy::Map(Box::new(k_ty.clone()), Box::new(v_ty.clone()));
                 self.scopes.last_mut().unwrap().insert(name.clone(), map_ty);
                 let _ = writeln!(
@@ -2951,11 +3011,18 @@ impl<'a> FnEmitter<'a> {
                     _ => None,
                 };
                 let mut raw: Vec<(String, RustTy)> = Vec::with_capacity(items.len());
-                let mut elem_ty: Option<RustTy> = None;
+                let mut elem_ty: Option<RustTy> = item_hint.cloned();
                 for item in items {
                     let (c, ty) = self.emit_expr_hint(item, true, item_hint)?;
                     elem_ty = match (elem_ty, &ty) {
                         (None, t) | (Some(RustTy::ListUnknown), t) => Some(t.clone()),
+                        (Some(RustTy::NilUnknown), t) if *t != RustTy::NilUnknown => {
+                            if matches!(t, RustTy::Optional(_)) {
+                                Some(t.clone())
+                            } else {
+                                Some(RustTy::Optional(Box::new(t.clone())))
+                            }
+                        }
                         (Some(RustTy::Int), RustTy::Num) | (Some(RustTy::Num), RustTy::Int) => {
                             Some(RustTy::Num)
                         }
