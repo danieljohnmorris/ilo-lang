@@ -288,3 +288,277 @@ main>R t t /fs
         String::from_utf8_lossy(&allowed.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn fs_sandbox_rejects_dangling_symlink_write() {
+    use std::os::unix::fs::symlink;
+
+    let allowed = tempfile::TempDir::new().expect("allowed tempdir");
+    let outside = tempfile::TempDir::new().expect("outside tempdir");
+    let outside_target = outside.path().join("escaped.txt");
+    let dangling_link = allowed.path().join("dangling.txt");
+    symlink(&outside_target, &dangling_link).expect("create dangling symlink");
+
+    let link_path = dangling_link.to_str().unwrap().replace('\\', "/");
+    let src = format!("main>R t t /fs; wr \"{link_path}\" \"pwned\"\n");
+    let src_path = allowed.path().join("sym.@");
+    let bin_path = allowed.path().join("sym.bin");
+    std::fs::write(&src_path, &src).expect("write src");
+
+    let build = ilo()
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "--rs",
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = Command::new(&bin_path)
+        .env("ILO_SANDBOX", "1")
+        .env("ILO_ALLOW_WRITE", allowed.path())
+        .output()
+        .expect("run");
+    assert_eq!(run.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("capability denied"),
+        "expected capability denied on dangling symlink, got: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        !outside_target.exists(),
+        "dangling symlink target outside allowed dir must never be created"
+    );
+}
+
+#[test]
+fn i64_soundness_overflow_div_atan2_hof_and_fusion_guards() {
+    // 1. Nested non-recursive squaring exceeding 2^52 stays f64 (no i64 wrap).
+    let overflow_src = r#"
+sq x:n>n; * x x
+main>n; sq (sq 1000000)
+"#;
+    let emitted_ov = assert_vm_and_rs_eq("sq_overflow", overflow_src, &[]);
+    assert!(
+        emitted_ov.contains("fn ilo_fn_sq(mut v_x: f64) -> f64"),
+        "sq(sq(1000000)) must not specialize to i64:\n{emitted_ov}"
+    );
+
+    // 2. Float division on integer locals, plus abs/unary-/flr/cel/rou in int fn.
+    let div_and_unary_src = r#"
+int-ops x:n>n
+  a = abs -5
+  b = - 0 3
+  c = flr 7
+  d = cel 2
+  f = rou 4
+  + (+ (+ (+ a b) c) d) (+ f x)
+main>t
+  a = 3
+  b = 2
+  q = / a b
+  + (+ (str q) "|") (str (int-ops 1))
+"#;
+    assert_vm_and_rs_eq("div_unary", div_and_unary_src, &[]);
+
+    // 3. HOF callback must NOT specialize to i64 and truncate float inputs.
+    let hof_float_src = r#"
+dbl x:n>n; * x 2
+main>L n; map dbl [1.5 2.5]
+"#;
+    let emitted_hof = assert_vm_and_rs_eq("hof_float", hof_float_src, &[]);
+    assert!(
+        emitted_hof.contains("fn ilo_fn_dbl(mut v_x: f64) -> f64"),
+        "HOF callback dbl must remain f64:\n{emitted_hof}"
+    );
+
+    // 4. Cross-function mod + atan2 preserves -0.0 sign bit (-pi).
+    let atan2_src = r#"
+rem x:n>n; mod x 3
+main>n; atan2 (rem -6) -1
+"#;
+    assert_vm_and_rs_eq("mod_atan2", atan2_src, &[]);
+
+    // 5. Fusion must not trigger when loop bounds reference the row variable.
+    let fusion_bound_src = r#"
+main>n /io
+  row = []
+  @x 0..(+ (len row) 2) { row = += row x }
+  prnt-u32-le row
+"#;
+    assert_vm_and_rs_eq("fusion_bound", fusion_bound_src, &[]);
+}
+
+#[test]
+fn language_semantics_parity_optionals_match_records_pipe_and_lists() {
+    // Optional ternary, match `_` payload binding, destructure borrow,
+    // PipePropagate, eager mget-or, signed take/drop, num Err payload, range.
+    let src = r#"
+type pair { a:n; b:n }
+say-val tag:t v:n>n /io
+  prnt tag
+  v
+opt-pick flag:b>O n
+  m = mmap
+  ? flag 1 (mget m "none")
+opt-pick2 flag:b>O n
+  m = mmap
+  ? flag (mget m "none") 2
+id x:n>n; x
+pipe-ok>R n t
+  r = num "3" >> id
+  ~r
+pipe-err>R n t
+  r = num "bad" >> id
+  ~r
+match-wild-res r:R n t>R n t
+  ?r {
+    ~_: ~(+ _ 10)
+    ^_: ^(+ "err:" _)
+  }
+match-wild-num x:n>n
+  ?x {
+    1: 10
+    _: + _ 5
+  }
+match-wild-txt s:t>t
+  ?s {
+    "a": "A"
+    _: + "got:" _
+  }
+main>t /io
+  p = pair a:10 b:20
+  { a } = p
+  destr = + a p.a
+  o1 = opt-pick true ?? 0
+  o2 = opt-pick false ?? 9
+  o3 = opt-pick2 true ?? 8
+  o4 = opt-pick2 false ?? 0
+  m = mset mmap "k" 42
+  mv = mget-or m "k" (say-val "DEF" 99)
+  t1 = take -1 [1 2 3]
+  d1 = drop -1 [1 2 3]
+  ts = take -1 "abc"
+  ds = drop -1 "abc"
+  r1 = match-wild-res (pipe-ok)
+  r2 = match-wild-res (pipe-err)
+  s1 = ?r1 { ~v: str v; ^msg: msg }
+  s2 = ?r2 { ~v: str v; ^msg: msg }
+  w1 = match-wild-num 7
+  w2 = match-wild-txt "z"
+  rngs = range 2 5
+  cat [(str destr) (str o1) (str o2) (str o3) (str o4) (str mv) (str (sum t1)) (str (sum d1)) ts ds s1 s2 (str w1) w2 (str (sum rngs))] "|"
+"#;
+    assert_vm_and_rs_eq("semantics_parity", src, &[]);
+
+    // Record literal source-order evaluation and `ret` inside `Expr::Match` arm
+    // match the reference tree interpreter (`ilo::interpreter::interpret`).
+    let tree_src = r#"
+type pair { a:n; b:n }
+say-val tag:t v:n>n /io
+  prnt tag
+  v
+match-expr-ret b:b>n
+  x = ?b {
+    true: ret 2
+    false: ret 3
+  }
+  + x 1
+main>n /io
+  p = pair b:(say-val "B" 20) a:(say-val "A" 10)
+  + (match-expr-ret true) p.a
+"#;
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let src_path = dir.path().join("tree_parity.@");
+    let bin_path = dir.path().join("tree_parity.bin");
+    std::fs::write(&src_path, tree_src).expect("write src");
+
+    let build = ilo()
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "--rs",
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build --rs");
+    assert!(
+        build.status.success(),
+        "tree_parity build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let rs_out = Command::new(&bin_path).output().expect("run --rs");
+    assert!(rs_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&rs_out.stdout),
+        "B\nA\n13\n",
+        "expected source-order record eval (B then A) and match-expr ret yielding 2 (+ 1 + 10 = 13)"
+    );
+}
+
+#[test]
+fn runtime_error_parity_for_list_range_and_mod_edge_cases() {
+    let cases = [
+        ("avg_empty", "main>n; avg []\n", "ILO-R009"),
+        ("tl_empty", "main>L n; tl []\n", "ILO-R009"),
+        ("lst_neg", "main>L n; lst [1 2] -1 9\n", "ILO-R009"),
+        ("lst_frac", "main>L n; lst [1 2] 0.5 9\n", "ILO-R009"),
+        ("range_frac", "main>L n; range 1.9 4.9\n", "ILO-R009"),
+        ("range_huge", "main>L n; range 0 1000001\n", "ILO-R009"),
+        ("take_frac", "main>L n; take 1.5 [1 2 3]\n", "ILO-R009"),
+        ("drop_frac", "main>L n; drop 1.5 [1 2 3]\n", "ILO-R009"),
+        ("mod_zero", "main>n; mod 5 0\n", "ILO-R003"),
+    ];
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    for (tag, src, expected_code) in cases {
+        let src_path = dir.path().join(format!("{tag}.@"));
+        let bin_path = dir.path().join(format!("{tag}.bin"));
+        std::fs::write(&src_path, src).expect("write src");
+
+        let vm_out = ilo().arg(&src_path).arg("--vm").output().expect("run vm");
+        assert!(
+            !vm_out.status.success(),
+            "{tag}: expected VM to fail, got stdout={}",
+            String::from_utf8_lossy(&vm_out.stdout)
+        );
+
+        let build = ilo()
+            .args([
+                "build",
+                src_path.to_str().unwrap(),
+                "--rs",
+                "-o",
+                bin_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build --rs");
+        assert!(
+            build.status.success(),
+            "{tag}: build --rs failed: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        let rs_out = Command::new(&bin_path).output().expect("run --rs");
+        assert_eq!(
+            rs_out.status.code(),
+            Some(1),
+            "{tag}: expected --rs exit 1, got {:?}",
+            rs_out.status.code()
+        );
+        let stderr = String::from_utf8_lossy(&rs_out.stderr);
+        assert!(
+            stderr.contains(expected_code),
+            "{tag}: expected {expected_code} in stderr, got: {stderr}"
+        );
+    }
+}

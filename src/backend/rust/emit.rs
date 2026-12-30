@@ -418,6 +418,7 @@ pub fn emit_program(program: &Program, entry: &str) -> Result<String, BackendErr
             record_names: &record_names,
             io_fns: &io_fns,
             int_locals: fn_int_locals,
+            program_uses_atan2: int_plan.program_uses_atan2,
             fn_ret: sig.ret.clone(),
             uses_io: sig.uses_io,
             scopes: vec![HashMap::new()],
@@ -491,7 +492,7 @@ fn __ilo_ifdiv(a: i64, b: i64) -> i64 {
 #[inline(always)]
 fn __ilo_imod(a: i64, b: i64) -> i64 {
     if b == 0 {
-        eprintln!("runtime error[ILO-R004]: modulo by zero: {} % {}", a, b);
+        eprintln!("runtime error[ILO-R003]: modulo by zero: {} % {}", a, b);
         std::process::exit(1);
     }
     a % b
@@ -500,7 +501,7 @@ fn __ilo_imod(a: i64, b: i64) -> i64 {
 #[inline(always)]
 fn __ilo_mod(a: f64, b: f64) -> f64 {
     if b == 0.0 {
-        eprintln!("runtime error[ILO-R004]: modulo by zero: {} % {}", a, b);
+        eprintln!("runtime error[ILO-R003]: modulo by zero: {} % {}", a, b);
         std::process::exit(1);
     }
     if a.fract() == 0.0
@@ -692,7 +693,7 @@ fn __ilo_at<T: Clone>(xs: &[T], idx_f: f64) -> T {
         i += xs.len() as i64;
     }
     if i < 0 || (i as usize) >= xs.len() {
-        eprintln!("runtime error[ILO-R005]: index {} out of bounds (len {})", idx_f, xs.len());
+        eprintln!("runtime error[ILO-R009]: index {} out of bounds (len {})", idx_f, xs.len());
         std::process::exit(1);
     }
     xs[i as usize].clone()
@@ -708,18 +709,100 @@ fn __ilo_hd<T: Clone>(xs: &[T]) -> T {
 }
 
 #[inline(always)]
-fn __ilo_lst<T: Clone>(xs: &[T], idx_f: f64, val: T) -> Vec<T> {
-    let mut i = idx_f.floor() as i64;
-    if i < 0 {
-        i += xs.len() as i64;
+fn __ilo_tl<T: Clone>(xs: &[T]) -> Vec<T> {
+    if xs.is_empty() {
+        eprintln!("runtime error[ILO-R009]: tl: empty list");
+        std::process::exit(1);
     }
-    if i < 0 || (i as usize) >= xs.len() {
-        eprintln!("runtime error[ILO-R005]: lst index {} out of bounds (len {})", idx_f, xs.len());
+    xs[1..].to_vec()
+}
+
+#[inline(always)]
+fn __ilo_avg_f64(xs: &[f64]) -> f64 {
+    if xs.is_empty() {
+        eprintln!("runtime error[ILO-R009]: avg: empty list");
+        std::process::exit(1);
+    }
+    xs.iter().copied().sum::<f64>() / (xs.len() as f64)
+}
+
+#[inline(always)]
+fn __ilo_avg_i64(xs: &[i64]) -> f64 {
+    if xs.is_empty() {
+        eprintln!("runtime error[ILO-R009]: avg: empty list");
+        std::process::exit(1);
+    }
+    (xs.iter().copied().sum::<i64>() as f64) / (xs.len() as f64)
+}
+
+#[inline(always)]
+fn __ilo_lst<T: Clone>(xs: &[T], idx_f: f64, val: T) -> Vec<T> {
+    if !idx_f.is_finite() || idx_f < 0.0 || idx_f.fract() != 0.0 || idx_f >= (xs.len() as f64) {
+        eprintln!("runtime error[ILO-R009]: lst index {} out of bounds (len {})", idx_f, xs.len());
         std::process::exit(1);
     }
     let mut out = xs.to_vec();
-    out[i as usize] = val;
+    out[idx_f as usize] = val;
     out
+}
+
+#[inline(always)]
+fn __ilo_resolve_slice_count(n: f64, len: usize, op: &str) -> usize {
+    if !n.is_finite() || n.fract() != 0.0 {
+        eprintln!("runtime error[ILO-R009]: {}: count must be an integer", op);
+        std::process::exit(1);
+    }
+    let ni = n as i64;
+    if ni >= 0 {
+        (ni as usize).min(len)
+    } else {
+        (len as i64).saturating_add(ni).max(0) as usize
+    }
+}
+
+#[inline(always)]
+fn __ilo_take<T: Clone>(n: f64, xs: &[T]) -> Vec<T> {
+    let end = __ilo_resolve_slice_count(n, xs.len(), "take");
+    xs[..end].to_vec()
+}
+
+#[inline(always)]
+fn __ilo_take_str(n: f64, s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let end = __ilo_resolve_slice_count(n, chars.len(), "take");
+    chars[..end].iter().collect()
+}
+
+#[inline(always)]
+fn __ilo_drop<T: Clone>(n: f64, xs: &[T]) -> Vec<T> {
+    let start = __ilo_resolve_slice_count(n, xs.len(), "drop");
+    xs[start..].to_vec()
+}
+
+#[inline(always)]
+fn __ilo_drop_str(n: f64, s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let start = __ilo_resolve_slice_count(n, chars.len(), "drop");
+    chars[start..].iter().collect()
+}
+
+#[inline(always)]
+fn __ilo_range(a: f64, b: f64) -> Vec<f64> {
+    if !a.is_finite() || !b.is_finite() || a.fract() != 0.0 || b.fract() != 0.0 {
+        eprintln!("runtime error[ILO-R009]: range requires integer bounds, got {}..{}", a, b);
+        std::process::exit(1);
+    }
+    let start = a as i64;
+    let end = b as i64;
+    if start >= end {
+        return Vec::new();
+    }
+    let count = (end as i128) - (start as i128);
+    if count > 1_000_000 {
+        eprintln!("runtime error[ILO-R009]: range size {} exceeds limit 1000000", count);
+        std::process::exit(1);
+    }
+    (start..end).map(|i| i as f64).collect()
 }
 
 #[inline(always)]
@@ -735,14 +818,15 @@ fn __ilo_unq<T: Clone + PartialEq>(xs: &[T]) -> Vec<T> {
 
 /// Enforce optional runtime filesystem capability policy (`ILO_SANDBOX`,
 /// `ILO_ALLOW_READ`, `ILO_ALLOW_WRITE`) for transpiled `/fs` builtins.
-fn __ilo_check_fs_cap(path: &str, write: bool) -> Result<(), String> {
+/// Returns `(resolved_path, sandbox_active)`.
+fn __ilo_check_fs_cap(path: &str, write: bool) -> Result<(std::path::PathBuf, bool), String> {
     let sandbox = std::env::var("ILO_SANDBOX")
         .ok()
         .is_some_and(|v| !v.is_empty() && v != "0");
     let any_allow_set = std::env::var_os("ILO_ALLOW_READ").is_some()
         || std::env::var_os("ILO_ALLOW_WRITE").is_some();
     if !sandbox && !any_allow_set {
-        return Ok(());
+        return Ok((std::path::PathBuf::from(path), false));
     }
     let allow_var = if write { "ILO_ALLOW_WRITE" } else { "ILO_ALLOW_READ" };
     let allow_raw = std::env::var(allow_var).ok();
@@ -761,24 +845,34 @@ fn __ilo_check_fs_cap(path: &str, write: bool) -> Result<(), String> {
         ));
     }
     let target = std::path::Path::new(path);
-    let resolved = if target.exists() {
-        std::fs::canonicalize(target).map_err(|e| format!("capability denied: {e}"))?
-    } else if write {
-        let parent = target
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let canon_parent =
-            std::fs::canonicalize(parent).map_err(|e| format!("capability denied: {e}"))?;
-        let fname = target
-            .file_name()
-            .ok_or_else(|| "capability denied: invalid write path".to_string())?;
-        canon_parent.join(fname)
-    } else {
-        return Err(format!("capability denied: cannot resolve '{}'", path));
+    let resolved = match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                std::fs::canonicalize(target).map_err(|e| {
+                    format!("capability denied: symlink '{}' cannot be resolved: {e}", path)
+                })?
+            } else {
+                std::fs::canonicalize(target).map_err(|e| format!("capability denied: {e}"))?
+            }
+        }
+        Err(_) if write => {
+            let parent = target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let canon_parent =
+                std::fs::canonicalize(parent).map_err(|e| format!("capability denied: {e}"))?;
+            let fname = target
+                .file_name()
+                .ok_or_else(|| "capability denied: invalid write path".to_string())?;
+            canon_parent.join(fname)
+        }
+        Err(_) => {
+            return Err(format!("capability denied: cannot resolve '{}'", path));
+        }
     };
     if prefixes.iter().any(|p| resolved.starts_with(p)) {
-        Ok(())
+        Ok((resolved, true))
     } else {
         Err(format!(
             "capability denied: {} access to '{}' outside allowed paths",
@@ -788,16 +882,64 @@ fn __ilo_check_fs_cap(path: &str, write: bool) -> Result<(), String> {
     }
 }
 
+#[cfg(unix)]
+fn __ilo_open_nofollow(opts: &mut std::fs::OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: i32 = 0x10000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    const O_NOFOLLOW: i32 = 0x20000;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux"
+    )))]
+    const O_NOFOLLOW: i32 = 0;
+    if O_NOFOLLOW != 0 {
+        opts.custom_flags(O_NOFOLLOW);
+    }
+}
+
 fn __ilo_rd(path: &str) -> Result<String, String> {
-    __ilo_check_fs_cap(path, false)?;
-    std::fs::read_to_string(path).map_err(|e| e.to_string())
+    use std::io::Read as _;
+    let (resolved, sandboxed) = __ilo_check_fs_cap(path, false)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if sandboxed {
+        __ilo_open_nofollow(&mut opts);
+    }
+    let mut f = opts.open(&resolved).map_err(|e| e.to_string())?;
+    let mut s = String::new();
+    f.read_to_string(&mut s).map_err(|e| e.to_string())?;
+    Ok(s)
 }
 
 fn __ilo_wr(path: String, content: &str) -> Result<String, String> {
-    __ilo_check_fs_cap(&path, true)?;
-    std::fs::write(&path, content.as_bytes())
-        .map(|_| path)
-        .map_err(|e| e.to_string())
+    let (resolved, sandboxed) = __ilo_check_fs_cap(&path, true)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if sandboxed {
+        __ilo_open_nofollow(&mut opts);
+    }
+    let mut f = opts.open(&resolved).map_err(|e| e.to_string())?;
+    f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 "#,
@@ -1193,6 +1335,8 @@ fn ty_matches_ret(val_ty: &RustTy, ret_ty: &RustTy) -> bool {
                 | (RustTy::NilUnknown, RustTy::Optional(_))
                 | (RustTy::MapUnknown, RustTy::Map(_, _))
         )
+        || matches!((val_ty, ret_ty), (RustTy::List(a), RustTy::List(b)) if **a == RustTy::Int && **b == RustTy::Num)
+        || matches!((val_ty, ret_ty), (RustTy::Optional(a), RustTy::Optional(b)) if **a == RustTy::Int && **b == RustTy::Num)
         || matches!(ret_ty, RustTy::Optional(inner) if **inner == *val_ty || (val_ty == &RustTy::Int && **inner == RustTy::Num))
 }
 
@@ -1202,6 +1346,12 @@ fn coerce_expr(code: String, from: &RustTy, to: &RustTy) -> Result<String, Backe
     }
     match (from, to) {
         (RustTy::Int, RustTy::Num) => Ok(format!("(({code}) as f64)")),
+        (RustTy::List(a), RustTy::List(b)) if **a == RustTy::Int && **b == RustTy::Num => Ok(
+            format!("({code}).into_iter().map(|__x| __x as f64).collect::<Vec<f64>>()"),
+        ),
+        (RustTy::Optional(a), RustTy::Optional(b)) if **a == RustTy::Int && **b == RustTy::Num => {
+            Ok(format!("({code}).map(|__x| __x as f64)"))
+        }
         (RustTy::NilUnknown, RustTy::Optional(_)) => Ok("None".to_string()),
         (RustTy::ListUnknown, RustTy::List(inner)) => {
             if code == "Vec::new()" {
@@ -1236,6 +1386,7 @@ struct FnEmitter<'a> {
     record_names: &'a HashSet<String>,
     io_fns: &'a HashSet<String>,
     int_locals: &'a HashSet<String>,
+    program_uses_atan2: bool,
     fn_ret: RustTy,
     uses_io: bool,
     scopes: Vec<HashMap<String, RustTy>>,
@@ -1324,6 +1475,8 @@ impl<'a> FnEmitter<'a> {
                 } = &loop_body[0].node
                 && lhs_name == row_name
                 && matches!(left.as_ref(), Expr::Ref(r) if r == row_name)
+                && !expr_refs_var(start, row_name)
+                && !expr_refs_var(end, row_name)
                 && !expr_refs_var(item_expr, row_name)
                 && !expr_calls_any(item_expr, self.io_fns)
                 && let Stmt::Expr(Expr::Call {
@@ -1611,7 +1764,9 @@ impl<'a> FnEmitter<'a> {
                                 | (RustTy::Optional(_), RustTy::NilUnknown)
                                 | (RustTy::Num, RustTy::Int)
                         )
-                        || matches!(&existing_ty, RustTy::Optional(inner) if **inner == val_ty);
+                        || matches!((&existing_ty, &val_ty), (RustTy::List(a), RustTy::List(b)) if **a == RustTy::Num && **b == RustTy::Int)
+                        || matches!((&existing_ty, &val_ty), (RustTy::Optional(a), RustTy::Optional(b)) if **a == RustTy::Num && **b == RustTy::Int)
+                        || matches!(&existing_ty, RustTy::Optional(inner) if **inner == val_ty || (**inner == RustTy::Num && val_ty == RustTy::Int));
                     if compatible {
                         let resolved = match (&existing_ty, &val_ty) {
                             (RustTy::ListUnknown, RustTy::List(_))
@@ -1655,7 +1810,7 @@ impl<'a> FnEmitter<'a> {
                     .ok_or_else(|| unsupported(format!("unknown_record:{rname}")))?
                     .clone();
                 let tmp = self.fresh_tmp("rec");
-                let _ = writeln!(out, "{pad}let {tmp} = {val_code};");
+                let _ = writeln!(out, "{pad}let {tmp} = &({val_code});");
                 for b in bindings {
                     let (_, fty) =
                         def.fields
@@ -2037,6 +2192,11 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(out, "{pad}}} else {{");
                         }
                         self.scopes.push(HashMap::new());
+                        self.scopes
+                            .last_mut()
+                            .unwrap()
+                            .insert("_".to_string(), RustTy::Num);
+                        let _ = writeln!(out, "{pad}    let mut {} = {subj_var};", var_ident("_"));
                         out.push_str(&self.emit_stmts(&arm.body, mode, indent + 1)?);
                         self.scopes.pop();
                         break;
@@ -2077,19 +2237,39 @@ impl<'a> FnEmitter<'a> {
 
         for arm in arms {
             let mut arm_bindings: Vec<(String, RustTy)> = Vec::new();
-            let pat_str = self.emit_rust_pattern(&arm.pattern, &subj_ty, &mut arm_bindings)?;
-            match &arm.pattern {
-                Pattern::Wildcard => has_exhaustive_wild = true,
-                Pattern::Ok(_) => saw_ok = true,
-                Pattern::Err(_) => saw_err = true,
-                Pattern::Literal(Literal::Nil) => saw_none = true,
-                Pattern::Literal(_) if matches!(subj_ty, RustTy::Optional(_)) => saw_some = true,
-                _ => {}
-            }
+            let is_wild = matches!(arm.pattern, Pattern::Wildcard);
+            let pat_str = if is_wild {
+                has_exhaustive_wild = true;
+                arm_bindings.push(("_".to_string(), subj_ty.clone()));
+                if subj_ty == RustTy::Text {
+                    "_".to_string()
+                } else {
+                    format!("mut {}", var_ident("_"))
+                }
+            } else {
+                let p = self.emit_rust_pattern(&arm.pattern, &subj_ty, &mut arm_bindings)?;
+                match &arm.pattern {
+                    Pattern::Ok(_) => saw_ok = true,
+                    Pattern::Err(_) => saw_err = true,
+                    Pattern::Literal(Literal::Nil) => saw_none = true,
+                    Pattern::Literal(_) if matches!(subj_ty, RustTy::Optional(_)) => {
+                        saw_some = true
+                    }
+                    _ => {}
+                }
+                p
+            };
             let _ = writeln!(out, "{pad}    {pat_str} => {{");
             self.scopes.push(HashMap::new());
             for (bname, bty) in arm_bindings {
                 self.scopes.last_mut().unwrap().insert(bname, bty);
+            }
+            if is_wild && subj_ty == RustTy::Text {
+                let _ = writeln!(
+                    out,
+                    "{pad}        let mut {} = {subj_var}.clone();",
+                    var_ident("_")
+                );
             }
             out.push_str(&self.emit_stmts(&arm.body, mode, indent + 2)?);
             self.scopes.pop();
@@ -2144,23 +2324,15 @@ impl<'a> FnEmitter<'a> {
                 let RustTy::Result(ok_ty, _) = subj_ty else {
                     return Err(unsupported("ok_pattern_non_result"));
                 };
-                if name == "_" {
-                    Ok("Ok(_)".to_string())
-                } else {
-                    bindings.push((name.clone(), (**ok_ty).clone()));
-                    Ok(format!("Ok(mut {})", var_ident(name)))
-                }
+                bindings.push((name.clone(), (**ok_ty).clone()));
+                Ok(format!("Ok(mut {})", var_ident(name)))
             }
             Pattern::Err(name) => {
                 let RustTy::Result(_, err_ty) = subj_ty else {
                     return Err(unsupported("err_pattern_non_result"));
                 };
-                if name == "_" {
-                    Ok("Err(_)".to_string())
-                } else {
-                    bindings.push((name.clone(), (**err_ty).clone()));
-                    Ok(format!("Err(mut {})", var_ident(name)))
-                }
+                bindings.push((name.clone(), (**err_ty).clone()));
+                Ok(format!("Err(mut {})", var_ident(name)))
             }
             Pattern::Literal(lit) => match (lit, subj_ty) {
                 (Literal::Nil, RustTy::Optional(_) | RustTy::NilUnknown) => Ok("None".to_string()),
@@ -2308,6 +2480,44 @@ impl<'a> FnEmitter<'a> {
                     (opt @ RustTy::Optional(_), RustTy::NilUnknown) => {
                         (t_code, e_code, opt.clone())
                     }
+                    (RustTy::Optional(a), RustTy::Optional(b))
+                        if **a == RustTy::Int && **b == RustTy::Num =>
+                    {
+                        (
+                            format!("({t_code}).map(|__x| __x as f64)"),
+                            e_code,
+                            RustTy::Optional(Box::new(RustTy::Num)),
+                        )
+                    }
+                    (RustTy::Optional(a), RustTy::Optional(b))
+                        if **a == RustTy::Num && **b == RustTy::Int =>
+                    {
+                        (
+                            t_code,
+                            format!("({e_code}).map(|__x| __x as f64)"),
+                            RustTy::Optional(Box::new(RustTy::Num)),
+                        )
+                    }
+                    (RustTy::Optional(a), b)
+                        if !matches!(b, RustTy::Optional(_) | RustTy::NilUnknown) =>
+                    {
+                        let coerced_e = coerce_expr(e_code, b, a)?;
+                        (
+                            t_code,
+                            format!("Some({coerced_e})"),
+                            RustTy::Optional(a.clone()),
+                        )
+                    }
+                    (a, RustTy::Optional(b))
+                        if !matches!(a, RustTy::Optional(_) | RustTy::NilUnknown) =>
+                    {
+                        let coerced_t = coerce_expr(t_code, a, b)?;
+                        (
+                            format!("Some({coerced_t})"),
+                            e_code,
+                            RustTy::Optional(b.clone()),
+                        )
+                    }
                     (RustTy::NilUnknown, other) => (
                         "None".to_string(),
                         format!("Some({e_code})"),
@@ -2389,21 +2599,36 @@ impl<'a> FnEmitter<'a> {
                     .get(type_name)
                     .ok_or_else(|| unsupported(format!("unknown_record:{type_name}")))?
                     .clone();
-                let mut provided: HashMap<&str, &Expr> = HashMap::new();
-                for (k, v) in fields {
-                    provided.insert(k.as_str(), v);
-                }
-                let mut init_parts = Vec::with_capacity(def.fields.len());
-                for (fname, fty) in &def.fields {
-                    let fexpr = provided
+                let field_tys: HashMap<&str, &RustTy> = def
+                    .fields
+                    .iter()
+                    .map(|(fname, fty)| (fname.as_str(), fty))
+                    .collect();
+                let mut lets = String::new();
+                let mut evaluated: HashMap<&str, String> = HashMap::new();
+                for (fname, fexpr) in fields {
+                    let fty = field_tys
                         .get(fname.as_str())
-                        .ok_or_else(|| unsupported(format!("missing_field:{type_name}.{fname}")))?;
+                        .ok_or_else(|| unsupported(format!("unknown_field:{type_name}.{fname}")))?;
                     let (vc, vt) = self.emit_expr_hint(fexpr, true, Some(fty))?;
                     let coerced = coerce_expr(vc, &vt, fty)?;
-                    init_parts.push(format!("{}: {coerced}", field_ident(fname)));
+                    let tmp = self.fresh_tmp("rf");
+                    let _ = write!(lets, "let {tmp} = {coerced}; ");
+                    evaluated.insert(fname.as_str(), tmp);
+                }
+                let mut init_parts = Vec::with_capacity(def.fields.len());
+                for (fname, _) in &def.fields {
+                    let tmp = evaluated
+                        .remove(fname.as_str())
+                        .ok_or_else(|| unsupported(format!("missing_field:{type_name}.{fname}")))?;
+                    init_parts.push(format!("{}: {tmp}", field_ident(fname)));
                 }
                 Ok((
-                    format!("{} {{ {} }}", type_ident(type_name), init_parts.join(", ")),
+                    format!(
+                        "{{ {lets}{} {{ {} }} }}",
+                        type_ident(type_name),
+                        init_parts.join(", ")
+                    ),
                     RustTy::Record(type_name.clone()),
                 ))
             }
@@ -2546,10 +2771,39 @@ impl<'a> FnEmitter<'a> {
             Expr::Call {
                 function,
                 args,
+                unwrap: UnwrapMode::PipePropagate,
+            } if !args.is_empty() => {
+                // PipePropagate unwraps the piped-in value (last arg) BEFORE calling
+                // the function, leaving the call's return value untouched.
+                let last_idx = args.len() - 1;
+                let (last_code, last_ty) = self.emit_expr(&args[last_idx], true)?;
+                let (unwrapped_code, unwrapped_ty) =
+                    self.apply_pipe_arg_unwrap(last_code, last_ty)?;
+                let pipe_var = self.fresh_tmp("pipe");
+                let mut patched_args: Vec<Expr> = args[..last_idx].to_vec();
+                patched_args.push(Expr::Ref(pipe_var.clone()));
+                self.scopes.push(HashMap::new());
+                self.scopes
+                    .last_mut()
+                    .unwrap()
+                    .insert(pipe_var.clone(), unwrapped_ty);
+                let (call_code, call_ty) = self.emit_call(function, &patched_args, expected)?;
+                self.scopes.pop();
+                Ok((
+                    format!(
+                        "{{ let {} = {unwrapped_code}; {call_code} }}",
+                        var_ident(&pipe_var)
+                    ),
+                    call_ty,
+                ))
+            }
+            Expr::Call {
+                function,
+                args,
                 unwrap,
             } => {
                 let call_hint = match unwrap {
-                    UnwrapMode::None => expected,
+                    UnwrapMode::None | UnwrapMode::PipePropagate => expected,
                     _ => None,
                 };
                 let (call_code, call_ty) = self.emit_call(function, args, call_hint)?;
@@ -2564,6 +2818,37 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    fn apply_pipe_arg_unwrap(
+        &self,
+        code: String,
+        ty: RustTy,
+    ) -> Result<(String, RustTy), BackendError> {
+        match ty {
+            RustTy::Result(ok, err) => {
+                if matches!(&self.fn_ret, RustTy::Result(_, fn_err) if **fn_err == *err) {
+                    Ok((format!("(({code})?)"), *ok))
+                } else {
+                    Err(unsupported("propagate_result_in_non_result_fn"))
+                }
+            }
+            RustTy::Optional(inner) => {
+                if matches!(&self.fn_ret, RustTy::Optional(_)) {
+                    Ok((format!("(({code})?)"), *inner))
+                } else {
+                    Err(unsupported("propagate_optional_in_non_optional_fn"))
+                }
+            }
+            RustTy::NilUnknown => {
+                if matches!(&self.fn_ret, RustTy::Optional(_)) {
+                    Ok(("((Option::<f64>::None)?)".to_string(), RustTy::Num))
+                } else {
+                    Err(unsupported("propagate_optional_in_non_optional_fn"))
+                }
+            }
+            other => Ok((code, other)),
+        }
+    }
+
     fn apply_unwrap(
         &self,
         code: String,
@@ -2571,8 +2856,8 @@ impl<'a> FnEmitter<'a> {
         unwrap: UnwrapMode,
     ) -> Result<(String, RustTy), BackendError> {
         match unwrap {
-            UnwrapMode::None => Ok((code, ty)),
-            UnwrapMode::Propagate | UnwrapMode::PipePropagate => match ty {
+            UnwrapMode::None | UnwrapMode::PipePropagate => Ok((code, ty)),
+            UnwrapMode::Propagate => match ty {
                 RustTy::Result(ok, err) => {
                     if matches!(&self.fn_ret, RustTy::Result(_, fn_err) if **fn_err == *err) {
                         Ok((format!("(({code})?)"), *ok))
@@ -2587,7 +2872,6 @@ impl<'a> FnEmitter<'a> {
                         Err(unsupported("propagate_optional_in_non_optional_fn"))
                     }
                 }
-                other if unwrap == UnwrapMode::PipePropagate => Ok((code, other)),
                 _ => Err(unsupported("propagate_non_result_or_optional")),
             },
             UnwrapMode::Panic => match ty {
@@ -2616,15 +2900,33 @@ impl<'a> FnEmitter<'a> {
     ) -> Result<(String, RustTy), BackendError> {
         let (subj_code, subj_ty) = self.emit_expr(subject, true)?;
         let subj_var = self.fresh_tmp("me");
-        let mut arm_results: Vec<(String, String, RustTy)> = Vec::with_capacity(arms.len());
+        let mut arm_results: Vec<(bool, String, String, String, RustTy)> =
+            Vec::with_capacity(arms.len());
         let mut res_ty: Option<RustTy> = expected.cloned();
 
         for arm in arms {
             let mut bindings = Vec::new();
+            let is_wild = matches!(arm.pattern, Pattern::Wildcard);
+            let mut wild_prefix = String::new();
             let pat_str = if subj_ty == RustTy::Num {
-                match &arm.pattern {
-                    Pattern::Wildcard => "_".to_string(),
-                    p => self.emit_float_pat_cond(&subj_var, p)?,
+                if is_wild {
+                    bindings.push(("_".to_string(), RustTy::Num));
+                    let _ = write!(wild_prefix, "let mut {} = {subj_var}; ", var_ident("_"));
+                    "_".to_string()
+                } else {
+                    self.emit_float_pat_cond(&subj_var, &arm.pattern)?
+                }
+            } else if is_wild {
+                bindings.push(("_".to_string(), subj_ty.clone()));
+                if subj_ty == RustTy::Text {
+                    let _ = write!(
+                        wild_prefix,
+                        "let mut {} = {subj_var}.clone(); ",
+                        var_ident("_")
+                    );
+                    "_".to_string()
+                } else {
+                    format!("mut {}", var_ident("_"))
                 }
             } else {
                 self.emit_rust_pattern(&arm.pattern, &subj_ty, &mut bindings)?
@@ -2633,8 +2935,8 @@ impl<'a> FnEmitter<'a> {
             for (bn, bt) in bindings {
                 self.scopes.last_mut().unwrap().insert(bn, bt);
             }
-            let (body_code, body_ty) = if arm.body.len() == 1
-                && let Stmt::Expr(e) = &arm.body[0].node
+            let (raw_body_code, body_ty) = if arm.body.len() == 1
+                && let Stmt::Expr(e) | Stmt::Return(e) = &arm.body[0].node
             {
                 self.emit_expr_hint(e, true, res_ty.as_ref())?
             } else {
@@ -2645,14 +2947,8 @@ impl<'a> FnEmitter<'a> {
                     block.push_str(&self.emit_stmt(&s.node, TailMode::Discard, 0)?);
                 }
                 let (tail_c, tail_t) = match arm.body.last().map(|s| &s.node) {
-                    Some(Stmt::Expr(e)) => self.emit_expr_hint(e, true, res_ty.as_ref())?,
-                    Some(Stmt::Return(e)) => {
-                        let (rc, rt) = self.emit_expr_hint(e, true, Some(&self.fn_ret.clone()))?;
-                        let rc = coerce_expr(rc, &rt, &self.fn_ret)?;
-                        (
-                            format!("return {rc}"),
-                            res_ty.clone().unwrap_or(self.fn_ret.clone()),
-                        )
+                    Some(Stmt::Expr(e)) | Some(Stmt::Return(e)) => {
+                        self.emit_expr_hint(e, true, res_ty.as_ref())?
                     }
                     _ => return Err(unsupported("complex_match_expr_arm")),
                 };
@@ -2663,7 +2959,7 @@ impl<'a> FnEmitter<'a> {
             if res_ty.is_none() {
                 res_ty = Some(body_ty.clone());
             }
-            arm_results.push((pat_str, body_code, body_ty));
+            arm_results.push((is_wild, pat_str, wild_prefix, raw_body_code, body_ty));
         }
 
         let final_ty = res_ty.unwrap_or(RustTy::Num);
@@ -2671,19 +2967,19 @@ impl<'a> FnEmitter<'a> {
         if subj_ty == RustTy::Num {
             let _ = write!(expr_str, "{{ let {subj_var} = {subj_code}; ");
             let mut has_else = false;
-            for (i, (cond, bcode, bty)) in arm_results.into_iter().enumerate() {
+            for (i, (is_wild, cond, wpref, bcode, bty)) in arm_results.into_iter().enumerate() {
                 let bcode = coerce_expr(bcode, &bty, &final_ty)?;
-                if cond == "_" {
+                if is_wild {
                     has_else = true;
                     if i == 0 {
-                        let _ = write!(expr_str, "{{ {bcode} }}");
+                        let _ = write!(expr_str, "{{ {wpref}{bcode} }}");
                     } else {
-                        let _ = write!(expr_str, " else {{ {bcode} }}");
+                        let _ = write!(expr_str, " else {{ {wpref}{bcode} }}");
                     }
                     break;
                 } else {
                     let kw = if i == 0 { "if" } else { " else if" };
-                    let _ = write!(expr_str, "{kw} {cond} {{ {bcode} }}");
+                    let _ = write!(expr_str, "{kw} {cond} {{ {wpref}{bcode} }}");
                 }
             }
             if !has_else {
@@ -2707,8 +3003,8 @@ impl<'a> FnEmitter<'a> {
             let mut has_wild = false;
             let mut saw_ok = false;
             let mut saw_err = false;
-            for (pat, bcode, bty) in arm_results {
-                if pat == "_" {
+            for (is_wild, pat, wpref, bcode, bty) in arm_results {
+                if is_wild {
                     has_wild = true;
                 } else if pat.starts_with("Ok(") {
                     saw_ok = true;
@@ -2716,7 +3012,7 @@ impl<'a> FnEmitter<'a> {
                     saw_err = true;
                 }
                 let bcode = coerce_expr(bcode, &bty, &final_ty)?;
-                let _ = write!(expr_str, "{pat} => {{ {bcode} }}, ");
+                let _ = write!(expr_str, "{pat} => {{ {wpref}{bcode} }}, ");
             }
             if !has_wild && !(matches!(subj_ty, RustTy::Result(_, _)) && saw_ok && saw_err) {
                 let _ = write!(
@@ -2850,7 +3146,8 @@ impl<'a> FnEmitter<'a> {
                 Ok((format!("(({l}) * ({r}))"), ty))
             }
             BinOp::Divide => {
-                let (l, r, _) = self.emit_numeric_pair(left, right, false)?;
+                let l = self.emit_f64_arg(left)?;
+                let r = self.emit_f64_arg(right)?;
                 if matches!(right, Expr::Literal(Literal::Number(c)) if *c != 0.0 && c.is_finite())
                 {
                     Ok((format!("(({l}) / ({r}))"), RustTy::Num))
@@ -3021,6 +3318,7 @@ impl<'a> FnEmitter<'a> {
                 record_names: self.record_names,
                 io_fns: self.io_fns,
                 int_locals: &empty_ints,
+                program_uses_atan2: self.program_uses_atan2,
                 fn_ret: ret_ty.clone(),
                 uses_io: ld.uses_io,
                 scopes: vec![HashMap::new()],
@@ -3166,7 +3464,7 @@ impl<'a> FnEmitter<'a> {
             ("tau", 0) => Ok(("std::f64::consts::TAU".to_string(), RustTy::Num)),
             ("e", 0) => Ok(("std::f64::consts::E".to_string(), RustTy::Num)),
             ("abs", 1) => {
-                let pref = self.expr_prefers_int(&args[0]);
+                let pref = matches!(expected, Some(RustTy::Int)) || self.expr_prefers_int(&args[0]);
                 let (a, ty) = self.emit_expr_hint(
                     &args[0],
                     false,
@@ -3179,7 +3477,7 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             ("neg", 1) => {
-                let pref = self.expr_prefers_int(&args[0]);
+                let pref = matches!(expected, Some(RustTy::Int)) || self.expr_prefers_int(&args[0]);
                 let (a, ty) = self.emit_expr_hint(
                     &args[0],
                     false,
@@ -3192,7 +3490,12 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             ("flr", 1) => {
-                let (a, ty) = self.emit_expr(&args[0], false)?;
+                let pref = matches!(expected, Some(RustTy::Int)) || self.expr_prefers_int(&args[0]);
+                let (a, ty) = self.emit_expr_hint(
+                    &args[0],
+                    false,
+                    if pref { Some(&RustTy::Int) } else { None },
+                )?;
                 match ty {
                     RustTy::Int => Ok((a, RustTy::Int)),
                     RustTy::Num => Ok((format!("({a}).floor()"), RustTy::Num)),
@@ -3200,7 +3503,12 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             ("cel", 1) => {
-                let (a, ty) = self.emit_expr(&args[0], false)?;
+                let pref = matches!(expected, Some(RustTy::Int)) || self.expr_prefers_int(&args[0]);
+                let (a, ty) = self.emit_expr_hint(
+                    &args[0],
+                    false,
+                    if pref { Some(&RustTy::Int) } else { None },
+                )?;
                 match ty {
                     RustTy::Int => Ok((a, RustTy::Int)),
                     RustTy::Num => Ok((format!("({a}).ceil()"), RustTy::Num)),
@@ -3208,7 +3516,12 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             ("rou", 1) => {
-                let (a, ty) = self.emit_expr(&args[0], false)?;
+                let pref = matches!(expected, Some(RustTy::Int)) || self.expr_prefers_int(&args[0]);
+                let (a, ty) = self.emit_expr_hint(
+                    &args[0],
+                    false,
+                    if pref { Some(&RustTy::Int) } else { None },
+                )?;
                 match ty {
                     RustTy::Int => Ok((a, RustTy::Int)),
                     RustTy::Num => Ok((format!("({a}).round()"), RustTy::Num)),
@@ -3270,6 +3583,11 @@ impl<'a> FnEmitter<'a> {
                 Ok((format!("({a}).powf({b})"), RustTy::Num))
             }
             ("mod", 2) => {
+                if self.program_uses_atan2 {
+                    let a = self.emit_f64_arg(&args[0])?;
+                    let b = self.emit_f64_arg(&args[1])?;
+                    return Ok((format!("__ilo_mod({a}, {b})"), RustTy::Num));
+                }
                 let pref = matches!(expected, Some(RustTy::Int))
                     || self.expr_prefers_int(&args[0])
                     || self.expr_prefers_int(&args[1]);
@@ -3424,16 +3742,14 @@ impl<'a> FnEmitter<'a> {
                 let num_list = RustTy::List(Box::new(RustTy::Num));
                 let (a, ty) = self.emit_expr_hint(&args[0], false, Some(&num_list))?;
                 match ty {
-                    RustTy::List(inner) if *inner == RustTy::Num => Ok((
-                        format!(
-                            "{{ let __xs = &({a}); if __xs.is_empty() {{ 0.0_f64 }} else {{ __xs.iter().copied().sum::<f64>() / (__xs.len() as f64) }} }}"
-                        ),
-                        RustTy::Num,
-                    )),
-                    RustTy::List(inner) if *inner == RustTy::Int => Ok((
-                        format!(
-                            "{{ let __xs = &({a}); if __xs.is_empty() {{ 0.0_f64 }} else {{ (__xs.iter().copied().sum::<i64>() as f64) / (__xs.len() as f64) }} }}"
-                        ),
+                    RustTy::List(inner) if *inner == RustTy::Num => {
+                        Ok((format!("__ilo_avg_f64(&({a}))"), RustTy::Num))
+                    }
+                    RustTy::List(inner) if *inner == RustTy::Int => {
+                        Ok((format!("__ilo_avg_i64(&({a}))"), RustTy::Num))
+                    }
+                    RustTy::ListUnknown => Ok((
+                        format!("{{ let __xs: Vec<f64> = ({a}); __ilo_avg_f64(&__xs) }}"),
                         RustTy::Num,
                     )),
                     _ => Err(unsupported("avg_non_num_list")),
@@ -3460,11 +3776,27 @@ impl<'a> FnEmitter<'a> {
             ("mget", 2) => {
                 let (m, mty) = self.emit_expr(&args[0], false)?;
                 let (k, kty) = self.emit_expr(&args[1], false)?;
-                let RustTy::Map(ek, ev) = mty else {
-                    return Err(unsupported("mget_non_map"));
-                };
-                let kc = coerce_expr(k, &kty, &ek)?;
-                Ok((format!("({m}).get(&({kc})).cloned()"), RustTy::Optional(ev)))
+                match mty {
+                    RustTy::Map(ek, ev) => {
+                        let kc = coerce_expr(k, &kty, &ek)?;
+                        Ok((format!("({m}).get(&({kc})).cloned()"), RustTy::Optional(ev)))
+                    }
+                    RustTy::MapUnknown => {
+                        let val_ty = match expected {
+                            Some(RustTy::Optional(inner)) => (**inner).clone(),
+                            _ => RustTy::Num,
+                        };
+                        let k_str = kty.rust_type_str()?;
+                        let v_str = val_ty.rust_type_str()?;
+                        Ok((
+                            format!(
+                                "{{ let __m: &std::collections::BTreeMap<{k_str}, {v_str}> = &({m}); __m.get(&({k})).cloned() }}"
+                            ),
+                            RustTy::Optional(Box::new(val_ty)),
+                        ))
+                    }
+                    _ => Err(unsupported("mget_non_map")),
+                }
             }
             ("mget-or", 3) => {
                 let (m, mty) = self.emit_expr(&args[0], false)?;
@@ -3475,8 +3807,13 @@ impl<'a> FnEmitter<'a> {
                 let kc = coerce_expr(k, &kty, &ek)?;
                 let (d, dt) = self.emit_expr_hint(&args[2], true, Some(&ev))?;
                 let dc = coerce_expr(d, &dt, &ev)?;
+                let m_tmp = self.fresh_tmp("m");
+                let k_tmp = self.fresh_tmp("k");
+                let d_tmp = self.fresh_tmp("def");
                 Ok((
-                    format!("({m}).get(&({kc})).cloned().unwrap_or_else(|| {dc})"),
+                    format!(
+                        "{{ let {m_tmp} = &({m}); let {k_tmp} = {kc}; let {d_tmp} = {dc}; {m_tmp}.get(&{k_tmp}).cloned().unwrap_or({d_tmp}) }}"
+                    ),
                     *ev,
                 ))
             }
@@ -3556,7 +3893,7 @@ impl<'a> FnEmitter<'a> {
                 match ty {
                     RustTy::Text => Ok((
                         format!(
-                            "({a}).trim().parse::<f64>().map_err(|_| format!(\"cannot parse '{{}}' as number\", {a}))"
+                            "{{ let __s = &({a}); __s.trim_matches(|c: char| c.is_ascii_whitespace()).parse::<f64>().map_err(|_| __s.clone()) }}"
                         ),
                         RustTy::Result(Box::new(RustTy::Num), Box::new(RustTy::Text)),
                     )),
@@ -3656,21 +3993,36 @@ impl<'a> FnEmitter<'a> {
             }
             // ── List builtins ──
             ("hd", 1) => {
-                let (xs, xst) = self.emit_expr(&args[0], false)?;
+                let list_hint = expected.map(|t| RustTy::List(Box::new(t.clone())));
+                let (xs, xst) = self.emit_expr_hint(&args[0], false, list_hint.as_ref())?;
                 match xst {
                     RustTy::List(inner) => Ok((format!("__ilo_hd(&({xs}))"), *inner)),
+                    RustTy::ListUnknown => {
+                        let inner = expected.cloned().unwrap_or(RustTy::Num);
+                        let inner_str = inner.rust_type_str()?;
+                        Ok((
+                            format!("{{ let __xs: Vec<{inner_str}> = ({xs}); __ilo_hd(&__xs) }}"),
+                            inner,
+                        ))
+                    }
                     _ => Err(unsupported("hd_non_list")),
                 }
             }
             ("tl", 1) => {
-                let (xs, xst) = self.emit_expr(&args[0], false)?;
+                let (xs, xst) = self.emit_expr_hint(&args[0], false, expected)?;
                 match xst {
-                    RustTy::List(inner) => Ok((
-                        format!(
-                            "{{ let __s = &({xs}); if __s.is_empty() {{ Vec::new() }} else {{ __s[1..].to_vec() }} }}"
-                        ),
-                        RustTy::List(inner),
-                    )),
+                    RustTy::List(inner) => Ok((format!("__ilo_tl(&({xs}))"), RustTy::List(inner))),
+                    RustTy::ListUnknown => {
+                        let inner = match expected {
+                            Some(RustTy::List(i)) => (**i).clone(),
+                            _ => RustTy::Num,
+                        };
+                        let inner_str = inner.rust_type_str()?;
+                        Ok((
+                            format!("{{ let __xs: Vec<{inner_str}> = ({xs}); __ilo_tl(&__xs) }}"),
+                            RustTy::List(Box::new(inner)),
+                        ))
+                    }
                     _ => Err(unsupported("tl_non_list")),
                 }
             }
@@ -3733,12 +4085,10 @@ impl<'a> FnEmitter<'a> {
                 let n = self.emit_f64_arg(&args[0])?;
                 let (xs, xst) = self.emit_expr(&args[1], false)?;
                 match xst {
-                    RustTy::List(inner) => Ok((
-                        format!(
-                            "({xs}).iter().take(({n}).max(0.0) as usize).cloned().collect::<Vec<_>>()"
-                        ),
-                        RustTy::List(inner),
-                    )),
+                    RustTy::List(inner) => {
+                        Ok((format!("__ilo_take({n}, &({xs}))"), RustTy::List(inner)))
+                    }
+                    RustTy::Text => Ok((format!("__ilo_take_str({n}, &({xs}))"), RustTy::Text)),
                     _ => Err(unsupported("take_non_list")),
                 }
             }
@@ -3746,12 +4096,10 @@ impl<'a> FnEmitter<'a> {
                 let n = self.emit_f64_arg(&args[0])?;
                 let (xs, xst) = self.emit_expr(&args[1], false)?;
                 match xst {
-                    RustTy::List(inner) => Ok((
-                        format!(
-                            "({xs}).iter().skip(({n}).max(0.0) as usize).cloned().collect::<Vec<_>>()"
-                        ),
-                        RustTy::List(inner),
-                    )),
+                    RustTy::List(inner) => {
+                        Ok((format!("__ilo_drop({n}, &({xs}))"), RustTy::List(inner)))
+                    }
+                    RustTy::Text => Ok((format!("__ilo_drop_str({n}, &({xs}))"), RustTy::Text)),
                     _ => Err(unsupported("drop_non_list")),
                 }
             }
@@ -3766,9 +4114,7 @@ impl<'a> FnEmitter<'a> {
                 let a = self.emit_f64_arg(&args[0])?;
                 let b = self.emit_f64_arg(&args[1])?;
                 Ok((
-                    format!(
-                        "((({a}) as i64)..(({b}) as i64)).map(|__i| __i as f64).collect::<Vec<f64>>()"
-                    ),
+                    format!("__ilo_range({a}, {b})"),
                     RustTy::List(Box::new(RustTy::Num)),
                 ))
             }
