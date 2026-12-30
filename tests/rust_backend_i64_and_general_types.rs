@@ -587,6 +587,17 @@ main>n
   + (len (direct)) (len (via-local))
 "#;
     assert_vm_and_rs_eq("saved_nil_list", saved_nil_list_src, &[]);
+
+    // Map reads (`mhas`/`mget-or`) before an `mset` whose value comes from `hd`/`map` etc.
+    let mmap_mhas_before_mset_src = r#"
+main>n
+  m = mmap
+  empty = mhas m "k"
+  value = hd [1]
+  m = mset m "k" value
+  ? empty 0 (len m)
+"#;
+    assert_vm_and_rs_eq("mmap_mhas_before_mset", mmap_mhas_before_mset_src, &[]);
 }
 
 #[test]

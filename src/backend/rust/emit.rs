@@ -1742,8 +1742,41 @@ impl<'a> FnEmitter<'a> {
                     | "pow" | "pi" | "tau" | "e" => Some(RustTy::Num),
                     "spl" => Some(RustTy::List(Box::new(RustTy::Text))),
                     "range" | "rng" => Some(RustTy::List(Box::new(RustTy::Num))),
+                    "hd" | "at" if !args.is_empty() => {
+                        match self.infer_quick_expr_ty(&args[0], local_env) {
+                            Some(RustTy::List(inner)) => Some(*inner),
+                            _ => None,
+                        }
+                    }
+                    "tl" | "lst" | "rev" | "srt" | "unq" if !args.is_empty() => {
+                        self.infer_quick_expr_ty(&args[0], local_env)
+                    }
+                    "take" | "drop" if args.len() == 2 => {
+                        self.infer_quick_expr_ty(&args[1], local_env)
+                    }
+                    "num" => Some(RustTy::Result(
+                        Box::new(RustTy::Num),
+                        Box::new(RustTy::Text),
+                    )),
+                    "rd" | "wr" => Some(RustTy::Result(
+                        Box::new(RustTy::Text),
+                        Box::new(RustTy::Text),
+                    )),
                     "mget-or" if args.len() == 3 => self.infer_quick_expr_ty(&args[2], local_env),
                     _ => None,
+                }
+            }
+            Expr::With { object, .. } => self.infer_quick_expr_ty(object, local_env),
+            Expr::Field { object, field, .. } => {
+                if let Some(RustTy::Record(rname)) = self.infer_quick_expr_ty(object, local_env)
+                    && let Some(def) = self.records.get(&rname)
+                {
+                    def.fields
+                        .iter()
+                        .find(|(f, _)| f == field)
+                        .map(|(_, ty)| ty.clone())
+                } else {
+                    None
                 }
             }
             _ => None,
@@ -4293,21 +4326,38 @@ impl<'a> FnEmitter<'a> {
             ("mget-or", 3) => {
                 let (m, mty) = self.emit_expr(&args[0], false)?;
                 let (k, kty) = self.emit_expr(&args[1], false)?;
-                let RustTy::Map(ek, ev) = mty else {
-                    return Err(unsupported("mget_or_non_map"));
-                };
-                let kc = coerce_expr(k, &kty, &ek)?;
-                let (d, dt) = self.emit_expr_hint(&args[2], true, Some(&ev))?;
-                let dc = coerce_expr(d, &dt, &ev)?;
-                let m_tmp = self.fresh_tmp("m");
-                let k_tmp = self.fresh_tmp("k");
-                let d_tmp = self.fresh_tmp("def");
-                Ok((
-                    format!(
-                        "{{ let {m_tmp} = &({m}); let {k_tmp} = {kc}; let {d_tmp} = {dc}; {m_tmp}.get(&{k_tmp}).cloned().unwrap_or({d_tmp}) }}"
-                    ),
-                    *ev,
-                ))
+                match mty {
+                    RustTy::Map(ek, ev) => {
+                        let kc = coerce_expr(k, &kty, &ek)?;
+                        let (d, dt) = self.emit_expr_hint(&args[2], true, Some(&ev))?;
+                        let dc = coerce_expr(d, &dt, &ev)?;
+                        let m_tmp = self.fresh_tmp("m");
+                        let k_tmp = self.fresh_tmp("k");
+                        let d_tmp = self.fresh_tmp("def");
+                        Ok((
+                            format!(
+                                "{{ let {m_tmp} = &({m}); let {k_tmp} = {kc}; let {d_tmp} = {dc}; {m_tmp}.get(&{k_tmp}).cloned().unwrap_or({d_tmp}) }}"
+                            ),
+                            *ev,
+                        ))
+                    }
+                    RustTy::MapUnknown => {
+                        if !kty.is_ord_map_key() {
+                            return Err(unsupported(format!("map_key:{kty:?}")));
+                        }
+                        let (d, dt) = self.emit_expr(&args[2], true)?;
+                        let m_tmp = self.fresh_tmp("m");
+                        let k_tmp = self.fresh_tmp("k");
+                        let d_tmp = self.fresh_tmp("def");
+                        Ok((
+                            format!(
+                                "{{ let {m_tmp} = &({m}); let {k_tmp} = {k}; let {d_tmp} = {d}; {m_tmp}.get(&{k_tmp}).cloned().unwrap_or({d_tmp}) }}"
+                            ),
+                            dt,
+                        ))
+                    }
+                    _ => Err(unsupported("mget_or_non_map")),
+                }
             }
             ("mset", 3) => {
                 let (m, mty) = self.emit_expr(&args[0], true)?;
@@ -4337,43 +4387,70 @@ impl<'a> FnEmitter<'a> {
             ("mhas", 2) => {
                 let (m, mty) = self.emit_expr(&args[0], false)?;
                 let (k, kty) = self.emit_expr(&args[1], false)?;
-                let RustTy::Map(ek, _) = mty else {
-                    return Err(unsupported("mhas_non_map"));
-                };
-                let kc = coerce_expr(k, &kty, &ek)?;
-                Ok((format!("({m}).contains_key(&({kc}))"), RustTy::Bool))
+                match mty {
+                    RustTy::Map(ek, _) => {
+                        let kc = coerce_expr(k, &kty, &ek)?;
+                        Ok((format!("({m}).contains_key(&({kc}))"), RustTy::Bool))
+                    }
+                    RustTy::MapUnknown => {
+                        if !kty.is_ord_map_key() {
+                            return Err(unsupported(format!("map_key:{kty:?}")));
+                        }
+                        Ok((format!("({m}).contains_key(&({k}))"), RustTy::Bool))
+                    }
+                    _ => Err(unsupported("mhas_non_map")),
+                }
             }
             ("mkeys", 1) => {
                 let (m, mty) = self.emit_expr(&args[0], false)?;
-                let RustTy::Map(ek, _) = mty else {
-                    return Err(unsupported("mkeys_non_map"));
-                };
-                Ok((
-                    format!("({m}).keys().cloned().collect::<Vec<_>>()"),
-                    RustTy::List(ek),
-                ))
+                match mty {
+                    RustTy::Map(ek, _) => Ok((
+                        format!("({m}).keys().cloned().collect::<Vec<_>>()"),
+                        RustTy::List(ek),
+                    )),
+                    RustTy::MapUnknown => Ok((
+                        format!("({m}).keys().cloned().collect::<Vec<_>>()"),
+                        RustTy::ListUnknown,
+                    )),
+                    _ => Err(unsupported("mkeys_non_map")),
+                }
             }
             ("mvals", 1) => {
                 let (m, mty) = self.emit_expr(&args[0], false)?;
-                let RustTy::Map(_, ev) = mty else {
-                    return Err(unsupported("mvals_non_map"));
-                };
-                Ok((
-                    format!("({m}).values().cloned().collect::<Vec<_>>()"),
-                    RustTy::List(ev),
-                ))
+                match mty {
+                    RustTy::Map(_, ev) => Ok((
+                        format!("({m}).values().cloned().collect::<Vec<_>>()"),
+                        RustTy::List(ev),
+                    )),
+                    RustTy::MapUnknown => Ok((
+                        format!("({m}).values().cloned().collect::<Vec<_>>()"),
+                        RustTy::ListUnknown,
+                    )),
+                    _ => Err(unsupported("mvals_non_map")),
+                }
             }
             ("mdel", 2) => {
                 let (m, mty) = self.emit_expr(&args[0], true)?;
                 let (k, kty) = self.emit_expr(&args[1], false)?;
-                let RustTy::Map(ek, ev) = mty else {
-                    return Err(unsupported("mdel_non_map"));
-                };
-                let kc = coerce_expr(k, &kty, &ek)?;
-                Ok((
-                    format!("{{ let mut __m = {m}; __m.remove(&({kc})); __m }}"),
-                    RustTy::Map(ek, ev),
-                ))
+                match mty {
+                    RustTy::Map(ek, ev) => {
+                        let kc = coerce_expr(k, &kty, &ek)?;
+                        Ok((
+                            format!("{{ let mut __m = {m}; __m.remove(&({kc})); __m }}"),
+                            RustTy::Map(ek, ev),
+                        ))
+                    }
+                    RustTy::MapUnknown => {
+                        if !kty.is_ord_map_key() {
+                            return Err(unsupported(format!("map_key:{kty:?}")));
+                        }
+                        Ok((
+                            format!("{{ let mut __m = {m}; __m.remove(&({k})); __m }}"),
+                            RustTy::MapUnknown,
+                        ))
+                    }
+                    _ => Err(unsupported("mdel_non_map")),
+                }
             }
             // ── Text builtins ──
             ("str", 1) => {
