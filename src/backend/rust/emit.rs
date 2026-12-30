@@ -4503,10 +4503,26 @@ impl<'a> FnEmitter<'a> {
                         let m_tmp = self.fresh_tmp("m");
                         let k_tmp = self.fresh_tmp("k");
                         let d_tmp = self.fresh_tmp("def");
-                        if matches!(&args[0], Expr::Ref(_)) {
+                        if let Expr::Ref(mname) = &args[0] {
+                            let k_str = kty.rust_type_str()?;
+                            if !matches!(
+                                dt,
+                                RustTy::ListUnknown | RustTy::NilUnknown | RustTy::MapUnknown
+                            ) {
+                                let learned =
+                                    RustTy::Map(Box::new(kty.clone()), Box::new(dt.clone()));
+                                for sc in self.scopes.iter_mut().rev() {
+                                    if let Some(slot) = sc.get_mut(mname) {
+                                        if *slot == RustTy::MapUnknown {
+                                            *slot = learned;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
                             Ok((
                                 format!(
-                                    "{{ let {m_tmp} = &({m}); let {k_tmp} = {k}; let {d_tmp} = {d}; {m_tmp}.get(&{k_tmp}).cloned().unwrap_or({d_tmp}) }}"
+                                    "{{ let {m_tmp}: &std::collections::BTreeMap<{k_str}, _> = &({m}); let {k_tmp} = {k}; let {d_tmp} = {d}; {m_tmp}.get(&{k_tmp}).cloned().unwrap_or({d_tmp}) }}"
                                 ),
                                 dt,
                             ))

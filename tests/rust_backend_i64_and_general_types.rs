@@ -706,7 +706,10 @@ main>t /io
   xs-idx = ["b"]
   mm3 = mmap
   mfb2 = mget-or mm3 "k" (?h true "a" xs-idx.0)
-  cat [a b c (cat xs ",") (cat ys ",") (str (len empty-slc)) f1 f2 (str n1) (str n2) t-err t-err-prnt (str (len from-make)) (str (len mm)) mfb mfb2] "|"
+  mm4 = mmap
+  mfb3 = mget-or mm4 "k" (?true{true:1;false:2})
+  mkeys4 = cat (mkeys mm4) ","
+  cat [a b c (cat xs ",") (cat ys ",") (str (len empty-slc)) f1 f2 (str n1) (str n2) t-err t-err-prnt (str (len from-make)) (str (len mm)) mfb mfb2 (str mfb3) mkeys4] "|"
 "#;
     assert_vm_and_rs_eq("slc_fmt2_default", pure_src, &[]);
 
