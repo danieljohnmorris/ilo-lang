@@ -5022,7 +5022,7 @@ impl<'a> FnEmitter<'a> {
                             let res_var = self.fresh_tmp("flat");
                             Ok((
                                 format!(
-                                    "{{ let __xs: Vec<Vec<{inner_str}>> = ({xs}); let mut {res_var}: Vec<{inner_str}> = Vec::new(); for __sub in __xs.iter() {{ {res_var}.extend(__sub.iter().cloned()); }} {res_var} }}"
+                                    "{{ let __xs: &Vec<Vec<{inner_str}>> = &({xs}); let mut {res_var}: Vec<{inner_str}> = Vec::new(); for __sub in __xs.iter() {{ {res_var}.extend(__sub.iter().cloned()); }} {res_var} }}"
                                 ),
                                 RustTy::List(Box::new(inner)),
                             ))
@@ -5035,9 +5035,10 @@ impl<'a> FnEmitter<'a> {
                             _ => RustTy::Num,
                         };
                         let inner_str = inner.rust_type_str()?;
+                        let res_var = self.fresh_tmp("flat");
                         Ok((
                             format!(
-                                "{{ let __xs: Vec<Vec<{inner_str}>> = ({xs}); let mut __flat: Vec<{inner_str}> = Vec::new(); for __sub in __xs.iter() {{ __flat.extend(__sub.iter().cloned()); }} __flat }}"
+                                "{{ let __xs: &Vec<Vec<{inner_str}>> = &({xs}); let mut {res_var}: Vec<{inner_str}> = Vec::new(); for __sub in __xs.iter() {{ {res_var}.extend(__sub.iter().cloned()); }} {res_var} }}"
                             ),
                             RustTy::List(Box::new(inner)),
                         ))
@@ -5160,9 +5161,7 @@ impl<'a> FnEmitter<'a> {
                 call_args.extend(cap_args);
                 let elem_str = elem_ty.rust_type_str()?;
                 let xs_bind = if xs_needs_ty {
-                    format!(
-                        "let __xs_owned: Vec<{elem_str}> = ({xs_code}); let __xs = &__xs_owned;"
-                    )
+                    format!("let __xs: &Vec<{elem_str}> = &({xs_code});")
                 } else {
                     format!("let __xs = &({xs_code});")
                 };

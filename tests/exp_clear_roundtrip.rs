@@ -289,9 +289,13 @@ fn clear_to_dense_preserves_nested_call_argument_parens() {
         String::from_utf8_lossy(&ops_chk.stdout)
     );
 
-    // Nested `rnd()` in argument position must keep `()` when formatted dense
+    // Nested `rnd()` keeps `()` while `map_new()` (`mmap`) stays bare in dense mode
     let rnd_iloc = td.path().join("rnd_arg.iloc");
-    std::fs::write(&rnd_iloc, "fn main() -> num /rand { abs(rnd()) }\n").unwrap();
+    std::fs::write(
+        &rnd_iloc,
+        "fn main() -> num /rand { abs(rnd()) + len(map_new()) }\n",
+    )
+    .unwrap();
     let rnd_dense = Command::new(ilo_bin())
         .args(["fmt", "--dense", rnd_iloc.to_str().unwrap()])
         .output()

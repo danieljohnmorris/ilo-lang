@@ -950,6 +950,7 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
                     function.as_str(),
                     "now"
                         | "now-ms"
+                        | "mmap"
                         | "env-all"
                         | "rdin"
                         | "rdinl"
