@@ -812,24 +812,50 @@ pub fn compile_to_binary(
     Ok(())
 }
 
+fn emit_inline_fmin(
+    builder: &mut FunctionBuilder<'_>,
+    bf: cranelift_codegen::ir::Value,
+    cf: cranelift_codegen::ir::Value,
+) -> cranelift_codegen::ir::Value {
+    use cranelift_codegen::ir::condcodes::FloatCC;
+    // Matches Rust `f64::min`: returns non-NaN operand if one is NaN, else smaller.
+    let lt = builder.ins().fcmp(FloatCC::LessThan, bf, cf);
+    let c_nan = builder.ins().fcmp(FloatCC::Unordered, cf, cf);
+    let pick_b = builder.ins().bor(lt, c_nan);
+    builder.ins().select(pick_b, bf, cf)
+}
+
+fn emit_inline_fmax(
+    builder: &mut FunctionBuilder<'_>,
+    bf: cranelift_codegen::ir::Value,
+    cf: cranelift_codegen::ir::Value,
+) -> cranelift_codegen::ir::Value {
+    use cranelift_codegen::ir::condcodes::FloatCC;
+    // Matches Rust `f64::max`: returns non-NaN operand if one is NaN, else larger.
+    let gt = builder.ins().fcmp(FloatCC::GreaterThan, bf, cf);
+    let c_nan = builder.ins().fcmp(FloatCC::Unordered, cf, cf);
+    let pick_b = builder.ins().bor(gt, c_nan);
+    builder.ins().select(pick_b, bf, cf)
+}
+
 /// Check whether a callee chunk can be safely inlined at an AOT call site.
 ///
-/// A chunk is inlinable when every opcode is from the "pure numeric guard chain"
-/// set (CMPK_*_N, JMP, LOADK with numeric constants only, RET, and the fused
-/// arithmetic ops), all registers are numeric, and the register file is <= 16.
+/// A chunk is inlinable when every opcode is from the pure numeric leaf set
+/// (CMPK_*_N, JMP, LOADK with numeric constants only, RET, MOVE, and pure
+/// numeric math ops), all registers are numeric, reg_count <= 32, and
+/// code.len() <= 96.
 fn is_inlinable(chunk: &Chunk, nan_consts: &[NanVal]) -> bool {
     if !chunk.all_regs_numeric {
         return false;
     }
-    if chunk.reg_count as usize > 16 {
-        return false;
-    }
-    if chunk.code.is_empty() {
+    if chunk.reg_count as usize > 32 || chunk.code.is_empty() || chunk.code.len() > 96 {
         return false;
     }
 
     let mut has_ret = false;
-    for &inst in &chunk.code {
+    let mut ip = 0;
+    while ip < chunk.code.len() {
+        let inst = chunk.code[ip];
         let op = (inst >> 24) as u8;
         match op {
             op if op == OP_CMPK_GE_N
@@ -838,7 +864,7 @@ fn is_inlinable(chunk: &Chunk, nan_consts: &[NanVal]) -> bool {
                 || op == OP_CMPK_LE_N
                 || op == OP_CMPK_EQ_N
                 || op == OP_CMPK_NE_N => {}
-            OP_JMP => {}
+            OP_JMP | OP_MOVE | OP_MOVE_OWN | crate::vm::OP_STMT => {}
             OP_RET => {
                 has_ret = true;
             }
@@ -848,7 +874,15 @@ fn is_inlinable(chunk: &Chunk, nan_consts: &[NanVal]) -> bool {
                     return false;
                 }
             }
-            OP_ADD_NN | OP_SUB_NN | OP_MUL_NN | OP_ADDK_N | OP_SUBK_N | OP_MULK_N => {}
+            OP_ADD_NN | OP_SUB_NN | OP_MUL_NN | OP_ADDK_N | OP_SUBK_N | OP_MULK_N | OP_NEG
+            | OP_FLR | OP_CEL | OP_ABS | OP_SQRT | OP_MIN | OP_MAX => {}
+            OP_CLAMP => {
+                if ip + 1 >= chunk.code.len() {
+                    return false;
+                }
+                ip += 2;
+                continue;
+            }
             // Mirror of `jit_cranelift::is_inlinable`: the AOT leaf-inline
             // emitter has no helper / span plumbing, so any chunk with raw
             // OP_DIV_NN falls back to the main compile path. OP_DIVK_N keeps
@@ -862,6 +896,7 @@ fn is_inlinable(chunk: &Chunk, nan_consts: &[NanVal]) -> bool {
             }
             _ => return false,
         }
+        ip += 1;
     }
     has_ret
 }
@@ -916,8 +951,13 @@ fn inline_chunk(
 
     builder.ins().jump(imap[&0], &[]);
     let mut terminated = true;
+    let mut skip_next = false;
 
     for (ip, &inst) in callee_chunk.code.iter().enumerate() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
         if let Some(&blk) = imap.get(&ip) {
             if !terminated {
                 builder.ins().jump(blk, &[]);
@@ -1084,6 +1124,79 @@ fn inline_chunk(
                 let ri = builder.ins().bitcast(I64, mf, rf);
                 builder.def_var(reg_var(a_raw), ri);
             }
+            OP_MOVE | OP_MOVE_OWN => {
+                let b = ((inst >> 8) & 0xFF) as usize;
+                let bv = builder.use_var(reg_var(b));
+                builder.def_var(reg_var(a_raw), bv);
+            }
+            crate::vm::OP_STMT => {}
+            OP_NEG => {
+                let b = ((inst >> 8) & 0xFF) as usize;
+                let bv = f64_val_for(b, builder);
+                let rf = builder.ins().fneg(bv);
+                let ri = builder.ins().bitcast(I64, mf, rf);
+                builder.def_var(reg_var(a_raw), ri);
+            }
+            OP_FLR => {
+                let b = ((inst >> 8) & 0xFF) as usize;
+                let bv = f64_val_for(b, builder);
+                let rf = builder.ins().floor(bv);
+                let ri = builder.ins().bitcast(I64, mf, rf);
+                builder.def_var(reg_var(a_raw), ri);
+            }
+            OP_CEL => {
+                let b = ((inst >> 8) & 0xFF) as usize;
+                let bv = f64_val_for(b, builder);
+                let rf = builder.ins().ceil(bv);
+                let ri = builder.ins().bitcast(I64, mf, rf);
+                builder.def_var(reg_var(a_raw), ri);
+            }
+            OP_ABS => {
+                let b = ((inst >> 8) & 0xFF) as usize;
+                let bv = f64_val_for(b, builder);
+                let rf = builder.ins().fabs(bv);
+                let ri = builder.ins().bitcast(I64, mf, rf);
+                builder.def_var(reg_var(a_raw), ri);
+            }
+            OP_SQRT => {
+                let b = ((inst >> 8) & 0xFF) as usize;
+                let bv = f64_val_for(b, builder);
+                let rf = builder.ins().sqrt(bv);
+                let ri = builder.ins().bitcast(I64, mf, rf);
+                builder.def_var(reg_var(a_raw), ri);
+            }
+            OP_MIN => {
+                let b = ((inst >> 8) & 0xFF) as usize;
+                let c = (inst & 0xFF) as usize;
+                let bv = f64_val_for(b, builder);
+                let cv = f64_val_for(c, builder);
+                let rf = emit_inline_fmin(builder, bv, cv);
+                let ri = builder.ins().bitcast(I64, mf, rf);
+                builder.def_var(reg_var(a_raw), ri);
+            }
+            OP_MAX => {
+                let b = ((inst >> 8) & 0xFF) as usize;
+                let c = (inst & 0xFF) as usize;
+                let bv = f64_val_for(b, builder);
+                let cv = f64_val_for(c, builder);
+                let rf = emit_inline_fmax(builder, bv, cv);
+                let ri = builder.ins().bitcast(I64, mf, rf);
+                builder.def_var(reg_var(a_raw), ri);
+            }
+            OP_CLAMP => {
+                let b = ((inst >> 8) & 0xFF) as usize;
+                let c = (inst & 0xFF) as usize;
+                let data_inst = callee_chunk.code[ip + 1];
+                skip_next = true;
+                let d = ((data_inst >> 16) & 0xFF) as usize;
+                let xv = f64_val_for(b, builder);
+                let lov = f64_val_for(c, builder);
+                let hiv = f64_val_for(d, builder);
+                let t = emit_inline_fmin(builder, xv, hiv);
+                let rf = emit_inline_fmax(builder, t, lov);
+                let ri = builder.ins().bitcast(I64, mf, rf);
+                builder.def_var(reg_var(a_raw), ri);
+            }
             _ => return false,
         }
     }
@@ -1156,7 +1269,7 @@ fn compile_function_body(
         if let Some(prog) = program {
             for (ip, &inst) in chunk.code.iter().enumerate() {
                 let op = (inst >> 24) as u8;
-                if op != OP_CALL {
+                if op != OP_CALL && op != OP_CALL_OWN1 {
                     continue;
                 }
                 let bx = (inst & 0xFFFF) as usize;
@@ -1284,6 +1397,18 @@ fn compile_function_body(
                 let n = (inst & 0xFF) as usize;
                 let n_words = n.div_ceil(4);
                 i += 1 + n_words;
+                continue;
+            }
+            if op == OP_CLAMP || op == OP_RGXSUB || op == OP_PADLC || op == OP_PADRC {
+                if a < reg_count {
+                    if op == OP_CLAMP {
+                        num_write[a] = true;
+                    } else {
+                        non_num_write[a] = true;
+                        non_bool_write[a] = true;
+                    }
+                }
+                i += 2;
                 continue;
             }
             i += 1;
@@ -1439,6 +1564,10 @@ fn compile_function_body(
         }
     }
 
+    let jump_targets = super::find_jump_targets(&chunk.code);
+    let mut cur_num = reg_always_num.clone();
+    let mut cur_bool = reg_always_bool.clone();
+    let mut fallthrough_target: Option<usize> = None;
     let mut block_terminated = false;
     let mut skip_next = false;
     // Multi-word skip counter for variable-length opcodes whose trailing data
@@ -1461,11 +1590,18 @@ fn compile_function_body(
 
         if ip > 0 && block_map.contains_key(&ip) {
             let block = block_map[&ip];
+            let dominated_fallthrough = !jump_targets.contains(&ip)
+                && (!block_terminated || fallthrough_target == Some(ip));
             if !block_terminated {
                 builder.ins().jump(block, &[]);
             }
             builder.switch_to_block(block);
             block_terminated = false;
+            fallthrough_target = None;
+            if !dominated_fallthrough {
+                cur_num.copy_from_slice(&reg_always_num);
+                cur_bool.copy_from_slice(&reg_always_bool);
+            }
         }
 
         if block_terminated {
@@ -1476,17 +1612,18 @@ fn compile_function_body(
         let a_idx = ((inst >> 16) & 0xFF) as usize;
         let b_idx = ((inst >> 8) & 0xFF) as usize;
         let c_idx = (inst & 0xFF) as usize;
+        let mut updated_flow = false;
 
         match op {
             // ── Optimized numeric opcodes with F64 shadow support ──
             OP_ADD_NN => {
-                let bf = if b_idx < reg_count && reg_always_num[b_idx] {
+                let bf = if b_idx < reg_count && cur_num[b_idx] {
                     builder.use_var(f64_vars[b_idx])
                 } else {
                     let bv = builder.use_var(vars[b_idx]);
                     builder.ins().bitcast(F64, mf, bv)
                 };
-                let cf = if c_idx < reg_count && reg_always_num[c_idx] {
+                let cf = if c_idx < reg_count && cur_num[c_idx] {
                     builder.use_var(f64_vars[c_idx])
                 } else {
                     let cv = builder.use_var(vars[c_idx]);
@@ -1495,18 +1632,21 @@ fn compile_function_body(
                 let result_f = builder.ins().fadd(bf, cf);
                 let result = builder.ins().bitcast(I64, mf, result_f);
                 builder.def_var(vars[a_idx], result);
-                if a_idx < reg_count && reg_always_num[a_idx] {
+                if a_idx < reg_count {
                     builder.def_var(f64_vars[a_idx], result_f);
+                    cur_num[a_idx] = true;
+                    cur_bool[a_idx] = false;
+                    updated_flow = true;
                 }
             }
             OP_SUB_NN => {
-                let bf = if b_idx < reg_count && reg_always_num[b_idx] {
+                let bf = if b_idx < reg_count && cur_num[b_idx] {
                     builder.use_var(f64_vars[b_idx])
                 } else {
                     let bv = builder.use_var(vars[b_idx]);
                     builder.ins().bitcast(F64, mf, bv)
                 };
-                let cf = if c_idx < reg_count && reg_always_num[c_idx] {
+                let cf = if c_idx < reg_count && cur_num[c_idx] {
                     builder.use_var(f64_vars[c_idx])
                 } else {
                     let cv = builder.use_var(vars[c_idx]);
@@ -1515,18 +1655,21 @@ fn compile_function_body(
                 let result_f = builder.ins().fsub(bf, cf);
                 let result = builder.ins().bitcast(I64, mf, result_f);
                 builder.def_var(vars[a_idx], result);
-                if a_idx < reg_count && reg_always_num[a_idx] {
+                if a_idx < reg_count {
                     builder.def_var(f64_vars[a_idx], result_f);
+                    cur_num[a_idx] = true;
+                    cur_bool[a_idx] = false;
+                    updated_flow = true;
                 }
             }
             OP_MUL_NN => {
-                let bf = if b_idx < reg_count && reg_always_num[b_idx] {
+                let bf = if b_idx < reg_count && cur_num[b_idx] {
                     builder.use_var(f64_vars[b_idx])
                 } else {
                     let bv = builder.use_var(vars[b_idx]);
                     builder.ins().bitcast(F64, mf, bv)
                 };
-                let cf = if c_idx < reg_count && reg_always_num[c_idx] {
+                let cf = if c_idx < reg_count && cur_num[c_idx] {
                     builder.use_var(f64_vars[c_idx])
                 } else {
                     let cv = builder.use_var(vars[c_idx]);
@@ -1535,18 +1678,21 @@ fn compile_function_body(
                 let result_f = builder.ins().fmul(bf, cf);
                 let result = builder.ins().bitcast(I64, mf, result_f);
                 builder.def_var(vars[a_idx], result);
-                if a_idx < reg_count && reg_always_num[a_idx] {
+                if a_idx < reg_count {
                     builder.def_var(f64_vars[a_idx], result_f);
+                    cur_num[a_idx] = true;
+                    cur_bool[a_idx] = false;
+                    updated_flow = true;
                 }
             }
             OP_DIV_NN => {
-                let bf = if b_idx < reg_count && reg_always_num[b_idx] {
+                let bf = if b_idx < reg_count && cur_num[b_idx] {
                     builder.use_var(f64_vars[b_idx])
                 } else {
                     let bv = builder.use_var(vars[b_idx]);
                     builder.ins().bitcast(F64, mf, bv)
                 };
-                let cf = if c_idx < reg_count && reg_always_num[c_idx] {
+                let cf = if c_idx < reg_count && cur_num[c_idx] {
                     builder.use_var(f64_vars[c_idx])
                 } else {
                     let cv = builder.use_var(vars[c_idx]);
@@ -1584,13 +1730,16 @@ fn compile_function_body(
                 builder.switch_to_block(merge_block);
                 let result = builder.block_params(merge_block)[0];
                 builder.def_var(vars[a_idx], result);
-                if a_idx < reg_count && reg_always_num[a_idx] {
+                if a_idx < reg_count {
                     let rf = builder.ins().bitcast(F64, mf, result);
                     builder.def_var(f64_vars[a_idx], rf);
+                    cur_num[a_idx] = true;
+                    cur_bool[a_idx] = false;
+                    updated_flow = true;
                 }
             }
             OP_ADDK_N | OP_SUBK_N | OP_MULK_N | OP_DIVK_N => {
-                let bf = if b_idx < reg_count && reg_always_num[b_idx] {
+                let bf = if b_idx < reg_count && cur_num[b_idx] {
                     builder.use_var(f64_vars[b_idx])
                 } else {
                     let bv = builder.use_var(vars[b_idx]);
@@ -1621,33 +1770,26 @@ fn compile_function_body(
                     };
                     let result = builder.ins().bitcast(I64, mf, result_f);
                     builder.def_var(vars[a_idx], result);
-                    if a_idx < reg_count && reg_always_num[a_idx] {
+                    if a_idx < reg_count {
                         builder.def_var(f64_vars[a_idx], result_f);
+                        cur_num[a_idx] = true;
+                        cur_bool[a_idx] = false;
+                        updated_flow = true;
                     }
                 }
             }
             // ── Generic arithmetic with inline numeric fast path + helper slow path ──
             OP_ADD | OP_SUB | OP_MUL | OP_DIV => {
-                let both_always_num = b_idx < reg_always_num.len()
-                    && reg_always_num[b_idx]
-                    && c_idx < reg_always_num.len()
-                    && reg_always_num[c_idx];
+                let both_always_num = b_idx < cur_num.len()
+                    && cur_num[b_idx]
+                    && c_idx < cur_num.len()
+                    && cur_num[c_idx];
 
                 if both_always_num {
-                    // Pre-pass proved both operands are always numeric: skip QNAN check,
+                    // Both operands known numeric: skip QNAN check,
                     // emit inline float op directly (same as OP_ADD_NN / OP_SUB_NN etc.).
-                    let bf = if b_idx < reg_count && reg_always_num[b_idx] {
-                        builder.use_var(f64_vars[b_idx])
-                    } else {
-                        let bv = builder.use_var(vars[b_idx]);
-                        builder.ins().bitcast(F64, mf, bv)
-                    };
-                    let cf = if c_idx < reg_count && reg_always_num[c_idx] {
-                        builder.use_var(f64_vars[c_idx])
-                    } else {
-                        let cv = builder.use_var(vars[c_idx]);
-                        builder.ins().bitcast(F64, mf, cv)
-                    };
+                    let bf = builder.use_var(f64_vars[b_idx]);
+                    let cf = builder.use_var(f64_vars[c_idx]);
                     if op == OP_DIV {
                         let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
                         let span_arg = builder.ins().iconst(I64, span_bits);
@@ -1680,9 +1822,12 @@ fn compile_function_body(
                         builder.switch_to_block(merge_div);
                         let result = builder.block_params(merge_div)[0];
                         builder.def_var(vars[a_idx], result);
-                        if a_idx < reg_count && reg_always_num[a_idx] {
+                        if a_idx < reg_count {
                             let rf = builder.ins().bitcast(F64, mf, result);
                             builder.def_var(f64_vars[a_idx], rf);
+                            cur_num[a_idx] = true;
+                            cur_bool[a_idx] = false;
+                            updated_flow = true;
                         }
                     } else {
                         let result_f = match op {
@@ -1693,8 +1838,11 @@ fn compile_function_body(
                         };
                         let result = builder.ins().bitcast(I64, mf, result_f);
                         builder.def_var(vars[a_idx], result);
-                        if a_idx < reg_count && reg_always_num[a_idx] {
+                        if a_idx < reg_count {
                             builder.def_var(f64_vars[a_idx], result_f);
+                            cur_num[a_idx] = true;
+                            cur_bool[a_idx] = false;
+                            updated_flow = true;
                         }
                     }
                 } else {
@@ -1836,24 +1984,16 @@ fn compile_function_body(
                 let bv = builder.use_var(vars[b_idx]);
                 let cv = builder.use_var(vars[c_idx]);
 
-                // Pre-pass proved both operands are always numeric?
-                let both_always_num = b_idx < reg_always_num.len()
-                    && reg_always_num[b_idx]
-                    && c_idx < reg_always_num.len()
-                    && reg_always_num[c_idx];
+                // Flow analysis proved both operands are numeric?
+                let both_always_num = b_idx < cur_num.len()
+                    && cur_num[b_idx]
+                    && c_idx < cur_num.len()
+                    && cur_num[c_idx];
 
                 if both_always_num {
                     // Use F64 shadow vars for inputs to skip bitcasts.
-                    let bf = if b_idx < reg_count && reg_always_num[b_idx] {
-                        builder.use_var(f64_vars[b_idx])
-                    } else {
-                        builder.ins().bitcast(F64, mf, bv)
-                    };
-                    let cf = if c_idx < reg_count && reg_always_num[c_idx] {
-                        builder.use_var(f64_vars[c_idx])
-                    } else {
-                        builder.ins().bitcast(F64, mf, cv)
-                    };
+                    let bf = builder.use_var(f64_vars[b_idx]);
+                    let cf = builder.use_var(f64_vars[c_idx]);
 
                     // Check if the immediately following instruction is JMPF or JMPT on
                     // the same destination register. If so, fuse into single compare-and-branch.
@@ -1891,12 +2031,18 @@ fn compile_function_body(
                             builder.ins().brif(cmp, tb, &[], fb, &[]);
                             block_terminated = true;
                             skip_next = true;
+                            fallthrough_target = Some(fallthrough);
                         } else {
                             // Block targets not found -- fall back to non-fused path.
                             let true_val = builder.ins().iconst(I64, TAG_TRUE as i64);
                             let false_val = builder.ins().iconst(I64, TAG_FALSE as i64);
                             let result = builder.ins().select(cmp, true_val, false_val);
                             builder.def_var(vars[a_idx], result);
+                            if a_idx < reg_count {
+                                cur_num[a_idx] = false;
+                                cur_bool[a_idx] = true;
+                                updated_flow = true;
+                            }
                         }
                     } else {
                         // No fusion -- emit direct float comparison without QNAN check.
@@ -1905,6 +2051,11 @@ fn compile_function_body(
                         let false_val = builder.ins().iconst(I64, TAG_FALSE as i64);
                         let result = builder.ins().select(cmp, true_val, false_val);
                         builder.def_var(vars[a_idx], result);
+                        if a_idx < reg_count {
+                            cur_num[a_idx] = false;
+                            cur_bool[a_idx] = true;
+                            updated_flow = true;
+                        }
                     }
                 } else {
                     // General case: check both are numeric at runtime before comparing.
@@ -1960,22 +2111,34 @@ fn compile_function_body(
                     builder.switch_to_block(merge_block);
                     let result = builder.block_params(merge_block)[0];
                     builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count {
+                        cur_num[a_idx] = false;
+                        cur_bool[a_idx] = true;
+                        updated_flow = true;
+                    }
                 }
             }
             OP_MOVE => {
-                if a_idx != b_idx {
+                if a_idx == b_idx {
+                    updated_flow = true;
+                } else {
                     let bv = builder.use_var(vars[b_idx]);
-                    // Fast path: if source is always numeric or always boolean, no RC
-                    // management is needed (numbers/booleans are not heap-allocated).
-                    let src_always_num = b_idx < reg_always_num.len() && reg_always_num[b_idx];
-                    let src_always_bool = b_idx < reg_always_bool.len() && reg_always_bool[b_idx];
-                    if src_always_num || src_always_bool {
+                    // Fast path: if the whole chunk has no heap values or source is
+                    // known numeric/boolean, no RC management is needed.
+                    let src_num = b_idx < cur_num.len() && cur_num[b_idx];
+                    let src_bool = b_idx < cur_bool.len() && cur_bool[b_idx];
+                    if chunk.all_regs_numeric || src_num || src_bool {
                         // No QNAN check, no clone_rc -- just copy the bits.
                         builder.def_var(vars[a_idx], bv);
-                        // Propagate f64 shadow so destination can skip bitcasts too.
-                        if src_always_num && a_idx < reg_always_num.len() && reg_always_num[a_idx] {
-                            let bf = builder.use_var(f64_vars[b_idx]);
-                            builder.def_var(f64_vars[a_idx], bf);
+                        // Propagate f64 shadow and flow state so destination skips bitcasts too.
+                        if a_idx < reg_count {
+                            if src_num {
+                                let bf = builder.use_var(f64_vars[b_idx]);
+                                builder.def_var(f64_vars[a_idx], bf);
+                            }
+                            cur_num[a_idx] = src_num;
+                            cur_bool[a_idx] = src_bool;
+                            updated_flow = true;
                         }
                     } else {
                         // General path: inline is_heap check; clone_rc only for heap values.
@@ -2015,32 +2178,54 @@ fn compile_function_body(
                 // would inflate RC by one per loop iteration, defeating
                 // the in-place OP_MSET fast path inside the helper and
                 // leaking memory.
-                if a_idx != b_idx {
+                if a_idx == b_idx {
+                    updated_flow = true;
+                } else {
                     let bv = builder.use_var(vars[b_idx]);
                     builder.def_var(vars[a_idx], bv);
-                    let src_always_num = b_idx < reg_always_num.len() && reg_always_num[b_idx];
-                    if src_always_num && a_idx < reg_always_num.len() && reg_always_num[a_idx] {
-                        let bf = builder.use_var(f64_vars[b_idx]);
-                        builder.def_var(f64_vars[a_idx], bf);
+                    let src_num = b_idx < cur_num.len() && cur_num[b_idx];
+                    let src_bool = b_idx < cur_bool.len() && cur_bool[b_idx];
+                    if a_idx < reg_count {
+                        if src_num {
+                            let bf = builder.use_var(f64_vars[b_idx]);
+                            builder.def_var(f64_vars[a_idx], bf);
+                        }
+                        cur_num[a_idx] = src_num;
+                        cur_bool[a_idx] = src_bool;
+                        updated_flow = true;
                     }
                 }
             }
             OP_NOT => {
                 let bv = builder.use_var(vars[b_idx]);
-                let fref = get_func_ref(&mut builder, module, helpers.not);
-                let call_inst = builder.ins().call(fref, &[bv]);
-                let result = builder.inst_results(call_inst)[0];
-                builder.def_var(vars[a_idx], result);
+                if b_idx < cur_bool.len() && cur_bool[b_idx] {
+                    // TAG_TRUE = QNAN|1, TAG_FALSE = QNAN|2 -> XOR with 3 toggles them.
+                    let result = builder.ins().bxor_imm(bv, 3);
+                    builder.def_var(vars[a_idx], result);
+                } else {
+                    let fref = get_func_ref(&mut builder, module, helpers.not);
+                    let call_inst = builder.ins().call(fref, &[bv]);
+                    let result = builder.inst_results(call_inst)[0];
+                    builder.def_var(vars[a_idx], result);
+                }
+                if a_idx < reg_count {
+                    cur_num[a_idx] = false;
+                    cur_bool[a_idx] = true;
+                    updated_flow = true;
+                }
             }
             OP_NEG => {
-                // Inline fneg for always-numeric operands; call helper otherwise.
-                if b_idx < reg_always_num.len() && reg_always_num[b_idx] {
+                // Inline fneg for known-numeric operands; call helper otherwise.
+                if b_idx < cur_num.len() && cur_num[b_idx] {
                     let bf = builder.use_var(f64_vars[b_idx]);
                     let result_f = builder.ins().fneg(bf);
                     let result = builder.ins().bitcast(I64, mf, result_f);
                     builder.def_var(vars[a_idx], result);
-                    if a_idx < reg_count && reg_always_num[a_idx] {
+                    if a_idx < reg_count {
                         builder.def_var(f64_vars[a_idx], result_f);
+                        cur_num[a_idx] = true;
+                        cur_bool[a_idx] = false;
+                        updated_flow = true;
                     }
                 } else {
                     let bv = builder.use_var(vars[b_idx]);
@@ -2053,21 +2238,76 @@ fn compile_function_body(
                 }
             }
             OP_MOD => {
-                // Route through the `jit_mod` helper so a zero divisor raises
-                // the same error tree + VM produce, rather than silently
-                // producing NaN through the previously-inlined fdiv/trunc/fmul/fsub
-                // expansion. Mirrors the JIT path (`jit_cranelift::OP_MOD`).
-                let bv = builder.use_var(vars[b_idx]);
-                let cv = builder.use_var(vars[c_idx]);
-                let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
-                let span_arg = builder.ins().iconst(I64, span_bits);
-                let fref = get_func_ref(&mut builder, module, helpers.mod_fn);
-                let call_inst = builder.ins().call(fref, &[bv, cv, span_arg]);
-                let result = builder.inst_results(call_inst)[0];
-                builder.def_var(vars[a_idx], result);
-                if a_idx < reg_count && reg_always_num[a_idx] {
-                    let rf = builder.ins().bitcast(F64, mf, result);
-                    builder.def_var(f64_vars[a_idx], rf);
+                if b_idx < cur_num.len()
+                    && cur_num[b_idx]
+                    && c_idx < cur_num.len()
+                    && cur_num[c_idx]
+                {
+                    use cranelift_codegen::ir::condcodes::FloatCC;
+                    let bf = builder.use_var(f64_vars[b_idx]);
+                    let cf = builder.use_var(f64_vars[c_idx]);
+                    let zero = builder.ins().f64const(0.0);
+                    let limit = builder.ins().f64const(4_503_599_627_370_496.0);
+                    let b_nz = builder.ins().fcmp(FloatCC::NotEqual, cf, zero);
+                    let a_tr = builder.ins().trunc(bf);
+                    let b_tr = builder.ins().trunc(cf);
+                    let a_int = builder.ins().fcmp(FloatCC::Equal, bf, a_tr);
+                    let b_int = builder.ins().fcmp(FloatCC::Equal, cf, b_tr);
+                    let a_abs = builder.ins().fabs(bf);
+                    let b_abs = builder.ins().fabs(cf);
+                    let a_ok = builder.ins().fcmp(FloatCC::LessThan, a_abs, limit);
+                    let b_ok = builder.ins().fcmp(FloatCC::LessThan, b_abs, limit);
+                    let ok1 = builder.ins().band(b_nz, a_int);
+                    let ok2 = builder.ins().band(b_int, a_ok);
+                    let ok3 = builder.ins().band(ok1, ok2);
+                    let is_fast = builder.ins().band(ok3, b_ok);
+                    let fast_blk = builder.create_block();
+                    let slow_blk = builder.create_block();
+                    let merge_blk = builder.create_block();
+                    builder.append_block_param(merge_blk, I64);
+                    builder.ins().brif(is_fast, fast_blk, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(fast_blk);
+                    let ai = builder.ins().fcvt_to_sint(I64, bf);
+                    let bi = builder.ins().fcvt_to_sint(I64, cf);
+                    let ri = builder.ins().srem(ai, bi);
+                    let rf = builder.ins().fcvt_from_sint(F64, ri);
+                    let rbits = builder.ins().bitcast(I64, mf, rf);
+                    builder.ins().jump(merge_blk, &[rbits]);
+
+                    builder.switch_to_block(slow_blk);
+                    let bv = builder.use_var(vars[b_idx]);
+                    let cv = builder.use_var(vars[c_idx]);
+                    let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
+                    let span_arg = builder.ins().iconst(I64, span_bits);
+                    let fref = get_func_ref(&mut builder, module, helpers.mod_fn);
+                    let call_inst = builder.ins().call(fref, &[bv, cv, span_arg]);
+                    let slow_res = builder.inst_results(call_inst)[0];
+                    builder.ins().jump(merge_blk, &[slow_res]);
+
+                    builder.switch_to_block(merge_blk);
+                    let result = builder.block_params(merge_blk)[0];
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count {
+                        let rf_out = builder.ins().bitcast(F64, mf, result);
+                        builder.def_var(f64_vars[a_idx], rf_out);
+                        cur_num[a_idx] = true;
+                        cur_bool[a_idx] = false;
+                        updated_flow = true;
+                    }
+                } else {
+                    let bv = builder.use_var(vars[b_idx]);
+                    let cv = builder.use_var(vars[c_idx]);
+                    let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
+                    let span_arg = builder.ins().iconst(I64, span_bits);
+                    let fref = get_func_ref(&mut builder, module, helpers.mod_fn);
+                    let call_inst = builder.ins().call(fref, &[bv, cv, span_arg]);
+                    let result = builder.inst_results(call_inst)[0];
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count && reg_always_num[a_idx] {
+                        let rf = builder.ins().bitcast(F64, mf, result);
+                        builder.def_var(f64_vars[a_idx], rf);
+                    }
                 }
             }
             OP_FMOD => {
@@ -2088,21 +2328,43 @@ fn compile_function_body(
             }
             OP_CLAMP => {
                 // clamp(R[B]=x, R[C]=lo, R[D]=hi) — D in data word A field
-                let bv = builder.use_var(vars[b_idx]);
-                let cv = builder.use_var(vars[c_idx]);
                 let data_inst = chunk.code[ip + 1];
                 skip_next = true;
                 let d_idx = ((data_inst >> 16) & 0xFF) as usize;
-                let dv = builder.use_var(vars[d_idx]);
-                let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
-                let span_arg = builder.ins().iconst(I64, span_bits);
-                let fref = get_func_ref(&mut builder, module, helpers.clamp);
-                let call_inst = builder.ins().call(fref, &[bv, cv, dv, span_arg]);
-                let result = builder.inst_results(call_inst)[0];
-                builder.def_var(vars[a_idx], result);
-                if a_idx < reg_count && reg_always_num[a_idx] {
-                    let rf = builder.ins().bitcast(F64, mf, result);
-                    builder.def_var(f64_vars[a_idx], rf);
+                if b_idx < cur_num.len()
+                    && cur_num[b_idx]
+                    && c_idx < cur_num.len()
+                    && cur_num[c_idx]
+                    && d_idx < cur_num.len()
+                    && cur_num[d_idx]
+                {
+                    let xf = builder.use_var(f64_vars[b_idx]);
+                    let lof = builder.use_var(f64_vars[c_idx]);
+                    let hif = builder.use_var(f64_vars[d_idx]);
+                    let t = emit_inline_fmin(&mut builder, xf, hif);
+                    let rf = emit_inline_fmax(&mut builder, t, lof);
+                    let result = builder.ins().bitcast(I64, mf, rf);
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count {
+                        builder.def_var(f64_vars[a_idx], rf);
+                        cur_num[a_idx] = true;
+                        cur_bool[a_idx] = false;
+                        updated_flow = true;
+                    }
+                } else {
+                    let bv = builder.use_var(vars[b_idx]);
+                    let cv = builder.use_var(vars[c_idx]);
+                    let dv = builder.use_var(vars[d_idx]);
+                    let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
+                    let span_arg = builder.ins().iconst(I64, span_bits);
+                    let fref = get_func_ref(&mut builder, module, helpers.clamp);
+                    let call_inst = builder.ins().call(fref, &[bv, cv, dv, span_arg]);
+                    let result = builder.inst_results(call_inst)[0];
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count && reg_always_num[a_idx] {
+                        let rf = builder.ins().bitcast(F64, mf, result);
+                        builder.def_var(f64_vars[a_idx], rf);
+                    }
                 }
             }
             // ── Result/Option wrapping ──
@@ -2211,9 +2473,16 @@ fn compile_function_body(
                     builder.def_var(vars[a_idx], kval);
                     // Initialise F64 shadow for numeric constants so arithmetic ops
                     // can skip the bitcast when reading this register.
-                    if nv.is_number() && a_idx < reg_count && reg_always_num[a_idx] {
+                    if nv.is_number() && a_idx < reg_count {
                         let fv = builder.ins().bitcast(F64, mf, kval);
                         builder.def_var(f64_vars[a_idx], fv);
+                        cur_num[a_idx] = true;
+                        cur_bool[a_idx] = false;
+                        updated_flow = true;
+                    } else if (bits == TAG_TRUE || bits == TAG_FALSE) && a_idx < reg_count {
+                        cur_num[a_idx] = false;
+                        cur_bool[a_idx] = true;
+                        updated_flow = true;
                     }
                 }
             }
@@ -2306,9 +2575,9 @@ fn compile_function_body(
                     )
                 })?;
 
-                // Fast path: register is always a boolean (TAG_TRUE or TAG_FALSE).
+                // Fast path: register is known to be a boolean (TAG_TRUE or TAG_FALSE).
                 // Single icmp + brif instead of 3-block truthy dispatch.
-                if a_idx < reg_always_bool.len() && reg_always_bool[a_idx] {
+                if a_idx < cur_bool.len() && cur_bool[a_idx] {
                     let false_val = builder.ins().iconst(I64, TAG_FALSE as i64);
                     let is_false = builder.ins().icmp(
                         cranelift_codegen::ir::condcodes::IntCC::Equal,
@@ -2325,6 +2594,7 @@ fn compile_function_body(
                             .brif(is_false, *fall_block, &[], *target_block, &[]);
                     }
                     block_terminated = true;
+                    fallthrough_target = Some(fallthrough);
                 } else {
                     // General case: full truthy check.
                     let qnan_val = builder.ins().iconst(I64, QNAN as i64);
@@ -2385,6 +2655,7 @@ fn compile_function_body(
                             .brif(truthy_val, *target_block, &[], *fall_block, &[]);
                     }
                     block_terminated = true;
+                    fallthrough_target = Some(fallthrough);
                 }
             }
             OP_JMPNN => {
@@ -2448,70 +2719,145 @@ fn compile_function_body(
                 builder.def_var(vars[a_idx], result);
             }
             OP_ABS => {
-                let bv = builder.use_var(vars[b_idx]);
-                let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
-                let span_arg = builder.ins().iconst(I64, span_bits);
-                let fref = get_func_ref(&mut builder, module, helpers.abs);
-                let call_inst = builder.ins().call(fref, &[bv, span_arg]);
-                let result = builder.inst_results(call_inst)[0];
-                builder.def_var(vars[a_idx], result);
-                if a_idx < reg_count && reg_always_num[a_idx] {
-                    let rf = builder.ins().bitcast(F64, mf, result);
-                    builder.def_var(f64_vars[a_idx], rf);
+                if b_idx < cur_num.len() && cur_num[b_idx] {
+                    let bf = builder.use_var(f64_vars[b_idx]);
+                    let rf = builder.ins().fabs(bf);
+                    let result = builder.ins().bitcast(I64, mf, rf);
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count {
+                        builder.def_var(f64_vars[a_idx], rf);
+                        cur_num[a_idx] = true;
+                        cur_bool[a_idx] = false;
+                        updated_flow = true;
+                    }
+                } else {
+                    let bv = builder.use_var(vars[b_idx]);
+                    let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
+                    let span_arg = builder.ins().iconst(I64, span_bits);
+                    let fref = get_func_ref(&mut builder, module, helpers.abs);
+                    let call_inst = builder.ins().call(fref, &[bv, span_arg]);
+                    let result = builder.inst_results(call_inst)[0];
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count && reg_always_num[a_idx] {
+                        let rf = builder.ins().bitcast(F64, mf, result);
+                        builder.def_var(f64_vars[a_idx], rf);
+                    }
                 }
             }
             OP_MIN => {
-                let bv = builder.use_var(vars[b_idx]);
-                let cv = builder.use_var(vars[c_idx]);
-                let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
-                let span_arg = builder.ins().iconst(I64, span_bits);
-                let fref = get_func_ref(&mut builder, module, helpers.min);
-                let call_inst = builder.ins().call(fref, &[bv, cv, span_arg]);
-                let result = builder.inst_results(call_inst)[0];
-                builder.def_var(vars[a_idx], result);
-                if a_idx < reg_count && reg_always_num[a_idx] {
-                    let rf = builder.ins().bitcast(F64, mf, result);
-                    builder.def_var(f64_vars[a_idx], rf);
+                if b_idx < cur_num.len()
+                    && cur_num[b_idx]
+                    && c_idx < cur_num.len()
+                    && cur_num[c_idx]
+                {
+                    let bf = builder.use_var(f64_vars[b_idx]);
+                    let cf = builder.use_var(f64_vars[c_idx]);
+                    let rf = emit_inline_fmin(&mut builder, bf, cf);
+                    let result = builder.ins().bitcast(I64, mf, rf);
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count {
+                        builder.def_var(f64_vars[a_idx], rf);
+                        cur_num[a_idx] = true;
+                        cur_bool[a_idx] = false;
+                        updated_flow = true;
+                    }
+                } else {
+                    let bv = builder.use_var(vars[b_idx]);
+                    let cv = builder.use_var(vars[c_idx]);
+                    let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
+                    let span_arg = builder.ins().iconst(I64, span_bits);
+                    let fref = get_func_ref(&mut builder, module, helpers.min);
+                    let call_inst = builder.ins().call(fref, &[bv, cv, span_arg]);
+                    let result = builder.inst_results(call_inst)[0];
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count && reg_always_num[a_idx] {
+                        let rf = builder.ins().bitcast(F64, mf, result);
+                        builder.def_var(f64_vars[a_idx], rf);
+                    }
                 }
             }
             OP_MAX => {
-                let bv = builder.use_var(vars[b_idx]);
-                let cv = builder.use_var(vars[c_idx]);
-                let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
-                let span_arg = builder.ins().iconst(I64, span_bits);
-                let fref = get_func_ref(&mut builder, module, helpers.max);
-                let call_inst = builder.ins().call(fref, &[bv, cv, span_arg]);
-                let result = builder.inst_results(call_inst)[0];
-                builder.def_var(vars[a_idx], result);
-                if a_idx < reg_count && reg_always_num[a_idx] {
-                    let rf = builder.ins().bitcast(F64, mf, result);
-                    builder.def_var(f64_vars[a_idx], rf);
+                if b_idx < cur_num.len()
+                    && cur_num[b_idx]
+                    && c_idx < cur_num.len()
+                    && cur_num[c_idx]
+                {
+                    let bf = builder.use_var(f64_vars[b_idx]);
+                    let cf = builder.use_var(f64_vars[c_idx]);
+                    let rf = emit_inline_fmax(&mut builder, bf, cf);
+                    let result = builder.ins().bitcast(I64, mf, rf);
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count {
+                        builder.def_var(f64_vars[a_idx], rf);
+                        cur_num[a_idx] = true;
+                        cur_bool[a_idx] = false;
+                        updated_flow = true;
+                    }
+                } else {
+                    let bv = builder.use_var(vars[b_idx]);
+                    let cv = builder.use_var(vars[c_idx]);
+                    let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
+                    let span_arg = builder.ins().iconst(I64, span_bits);
+                    let fref = get_func_ref(&mut builder, module, helpers.max);
+                    let call_inst = builder.ins().call(fref, &[bv, cv, span_arg]);
+                    let result = builder.inst_results(call_inst)[0];
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count && reg_always_num[a_idx] {
+                        let rf = builder.ins().bitcast(F64, mf, result);
+                        builder.def_var(f64_vars[a_idx], rf);
+                    }
                 }
             }
             OP_FLR => {
-                let bv = builder.use_var(vars[b_idx]);
-                let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
-                let span_arg = builder.ins().iconst(I64, span_bits);
-                let fref = get_func_ref(&mut builder, module, helpers.flr);
-                let call_inst = builder.ins().call(fref, &[bv, span_arg]);
-                let result = builder.inst_results(call_inst)[0];
-                builder.def_var(vars[a_idx], result);
-                if a_idx < reg_count && reg_always_num[a_idx] {
-                    let rf = builder.ins().bitcast(F64, mf, result);
-                    builder.def_var(f64_vars[a_idx], rf);
+                if b_idx < cur_num.len() && cur_num[b_idx] {
+                    let bf = builder.use_var(f64_vars[b_idx]);
+                    let rf = builder.ins().floor(bf);
+                    let result = builder.ins().bitcast(I64, mf, rf);
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count {
+                        builder.def_var(f64_vars[a_idx], rf);
+                        cur_num[a_idx] = true;
+                        cur_bool[a_idx] = false;
+                        updated_flow = true;
+                    }
+                } else {
+                    let bv = builder.use_var(vars[b_idx]);
+                    let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
+                    let span_arg = builder.ins().iconst(I64, span_bits);
+                    let fref = get_func_ref(&mut builder, module, helpers.flr);
+                    let call_inst = builder.ins().call(fref, &[bv, span_arg]);
+                    let result = builder.inst_results(call_inst)[0];
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count && reg_always_num[a_idx] {
+                        let rf = builder.ins().bitcast(F64, mf, result);
+                        builder.def_var(f64_vars[a_idx], rf);
+                    }
                 }
             }
             OP_CEL => {
-                let bv = builder.use_var(vars[b_idx]);
-                let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
-                let span_arg = builder.ins().iconst(I64, span_bits);
-                let fref = get_func_ref(&mut builder, module, helpers.cel);
-                let call_inst = builder.ins().call(fref, &[bv, span_arg]);
-                let result = builder.inst_results(call_inst)[0];
-                builder.def_var(vars[a_idx], result);
-                if a_idx < reg_count && reg_always_num[a_idx] {
-                    let rf = builder.ins().bitcast(F64, mf, result);
-                    builder.def_var(f64_vars[a_idx], rf);
+                if b_idx < cur_num.len() && cur_num[b_idx] {
+                    let bf = builder.use_var(f64_vars[b_idx]);
+                    let rf = builder.ins().ceil(bf);
+                    let result = builder.ins().bitcast(I64, mf, rf);
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count {
+                        builder.def_var(f64_vars[a_idx], rf);
+                        cur_num[a_idx] = true;
+                        cur_bool[a_idx] = false;
+                        updated_flow = true;
+                    }
+                } else {
+                    let bv = builder.use_var(vars[b_idx]);
+                    let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
+                    let span_arg = builder.ins().iconst(I64, span_bits);
+                    let fref = get_func_ref(&mut builder, module, helpers.cel);
+                    let call_inst = builder.ins().call(fref, &[bv, span_arg]);
+                    let result = builder.inst_results(call_inst)[0];
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count && reg_always_num[a_idx] {
+                        let rf = builder.ins().bitcast(F64, mf, result);
+                        builder.def_var(f64_vars[a_idx], rf);
+                    }
                 }
             }
             OP_ROU => {
@@ -2616,11 +2962,34 @@ fn compile_function_body(
                 let result = builder.inst_results(call_inst)[0];
                 builder.def_var(vars[a_idx], result);
             }
-            OP_SQRT | OP_LOG | OP_EXP | OP_SIN | OP_COS | OP_TAN | OP_LOG10 | OP_LOG2 | OP_ASIN
-            | OP_ACOS | OP_ATAN => {
+            OP_SQRT => {
+                if b_idx < cur_num.len() && cur_num[b_idx] {
+                    let bf = builder.use_var(f64_vars[b_idx]);
+                    let rf = builder.ins().sqrt(bf);
+                    let result = builder.ins().bitcast(I64, mf, rf);
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count {
+                        builder.def_var(f64_vars[a_idx], rf);
+                        cur_num[a_idx] = true;
+                        cur_bool[a_idx] = false;
+                        updated_flow = true;
+                    }
+                } else {
+                    let bv = builder.use_var(vars[b_idx]);
+                    let fref = get_func_ref(&mut builder, module, helpers.sqrt);
+                    let call_inst = builder.ins().call(fref, &[bv]);
+                    let result = builder.inst_results(call_inst)[0];
+                    builder.def_var(vars[a_idx], result);
+                    if a_idx < reg_count && reg_always_num[a_idx] {
+                        let rf = builder.ins().bitcast(F64, mf, result);
+                        builder.def_var(f64_vars[a_idx], rf);
+                    }
+                }
+            }
+            OP_LOG | OP_EXP | OP_SIN | OP_COS | OP_TAN | OP_LOG10 | OP_LOG2 | OP_ASIN | OP_ACOS
+            | OP_ATAN => {
                 let bv = builder.use_var(vars[b_idx]);
                 let fid = match op {
-                    OP_SQRT => helpers.sqrt,
                     OP_LOG => helpers.log,
                     OP_EXP => helpers.exp,
                     OP_SIN => helpers.sin,
@@ -3900,17 +4269,18 @@ fn compile_function_body(
 
                 if let Some(fids) = all_func_ids {
                     // Check if the target function is inlinable (pure numeric guard chain).
-                    let can_inline = program
-                        .map(|prog| {
-                            func_idx < prog.chunks.len()
-                                && is_inlinable(
-                                    &prog.chunks[func_idx],
-                                    &prog.nan_constants[func_idx],
-                                )
-                                && n_args == prog.chunks[func_idx].param_count as usize
-                                && inline_var_map.contains_key(&ip)
-                        })
-                        .unwrap_or(false);
+                    let can_inline = op != OP_TAILCALL
+                        && program
+                            .map(|prog| {
+                                func_idx < prog.chunks.len()
+                                    && is_inlinable(
+                                        &prog.chunks[func_idx],
+                                        &prog.nan_constants[func_idx],
+                                    )
+                                    && n_args == prog.chunks[func_idx].param_count as usize
+                                    && inline_var_map.contains_key(&ip)
+                            })
+                            .unwrap_or(false);
 
                     if can_inline {
                         let prog = program.unwrap();
@@ -4033,10 +4403,21 @@ fn compile_function_body(
                 // Update F64 shadow so arithmetic ops can skip bitcast when using this
                 // register as input.  Skip when the block was terminated by a
                 // `return_call` (OP_TAILCALL path) — no further IR is allowed.
-                if !block_terminated && a_idx_call < reg_count && reg_always_num[a_idx_call] {
+                let callee_returns_num = program
+                    .map(|prog| {
+                        func_idx < prog.chunks.len() && prog.chunks[func_idx].all_regs_numeric
+                    })
+                    .unwrap_or(false);
+                if !block_terminated
+                    && a_idx_call < reg_count
+                    && (callee_returns_num || reg_always_num[a_idx_call])
+                {
                     let rv = builder.use_var(vars[a_idx_call]);
                     let rf = builder.ins().bitcast(F64, mf, rv);
                     builder.def_var(f64_vars[a_idx_call], rf);
+                    cur_num[a_idx_call] = true;
+                    cur_bool[a_idx_call] = false;
+                    updated_flow = true;
                 }
             }
             // ── JSON ──
@@ -4536,11 +4917,16 @@ fn compile_function_body(
             // is deferred to a follow-up ticket. Emit nothing here so
             // existing Cranelift tests continue to pass.
             crate::vm::OP_STMT => {
-                // no-op in JIT codegen
+                // no-op in JIT codegen; preserve basic-block flow facts
+                updated_flow = true;
             }
             _ => {
                 return Err(format!("unsupported opcode {} at instruction {}", op, ip));
             }
+        }
+        if !updated_flow && !block_terminated && a_idx < reg_count {
+            cur_num[a_idx] = reg_always_num[a_idx];
+            cur_bool[a_idx] = reg_always_bool[a_idx];
         }
     }
 
