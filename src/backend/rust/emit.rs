@@ -1898,6 +1898,14 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             Expr::With { object, .. } => self.infer_quick_expr_ty(object, local_env),
+            Expr::Index { object, safe, .. } => match self.infer_quick_expr_ty(object, local_env) {
+                Some(RustTy::List(inner)) => Some(if *safe {
+                    RustTy::Optional(inner)
+                } else {
+                    *inner
+                }),
+                _ => None,
+            },
             Expr::Field {
                 object,
                 field,
@@ -2017,9 +2025,9 @@ impl<'a> FnEmitter<'a> {
         }
         match (k_ty, v_ty) {
             (Some(k), Some(v)) => Some((k, v)),
-            // If a later `mset` exists but we couldn't statically resolve its value/key
-            // type, leave `m` as `MapUnknown` so rustc infers `<K, V>` at the `insert`.
-            _ if !msets.is_empty() => None,
+            // If a later `mset` or `mget-or` exists but we couldn't statically resolve its
+            // key/value type, leave `m` as `MapUnknown` so rustc infers `<K, V>` at the use site.
+            _ if !msets.is_empty() || mgets.iter().any(|(_, def)| def.is_some()) => None,
             (k, v) => Some((k.unwrap_or(RustTy::Text), v.unwrap_or(RustTy::Num))),
         }
     }
