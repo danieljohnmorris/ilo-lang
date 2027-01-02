@@ -15,11 +15,11 @@ fn wire_capsule_pack_verify_exec_pure_and_stdin_workflows() {
     let signing_secret = "super-secret-wire-capsule-signing-key-2027";
 
     // 1. Pack an `ilo-clear` (.iloc) pure program with --prove and HMAC signature.
-    let pure_src = td.path().join("discount.iloc");
-    let pure_cap = td.path().join("discount.ilocap.json");
+    let pure_src = td.path().join("double_pos.iloc");
+    let pure_cap = td.path().join("double_pos.ilocap.json");
     std::fs::write(
         &pure_src,
-        "fn apply_discount(price: num, pct: num) -> num requires price >= 0 ensures result >= 0 {\n  price * (100 - pct) / 100\n}\n\nfn main(price: num, pct: num) -> num {\n  apply_discount(price, pct)\n}\n",
+        "fn double_pos(x: num) -> num requires x >= 0 ensures result >= 0 {\n  x + x\n}\n\nfn main(x: num) -> num requires x >= 0 {\n  double_pos(x)\n}\n",
     )
     .unwrap();
 
@@ -48,12 +48,22 @@ fn wire_capsule_pack_verify_exec_pure_and_stdin_workflows() {
         serde_json::from_str(&std::fs::read_to_string(&pure_cap).unwrap()).unwrap();
     assert_eq!(cap_json["schemaVersion"], 1);
     assert_eq!(cap_json["capabilities"]["pure"], true);
+    let dense = cap_json["source_dense"].as_str().unwrap();
+    assert!(dense.contains("double-pos"));
+    // Contracts (`req` / `ens`) MUST survive canonicalization into `source_dense`
+    // and be checked by `--prove` (non-empty obligations, interval-proved).
     assert!(
-        cap_json["source_dense"]
-            .as_str()
-            .unwrap()
-            .contains("apply-discount")
+        dense.contains("req") && dense.contains("ens"),
+        "expected contracts to survive pack canonicalization, got:\n{dense}"
     );
+    assert!(
+        cap_json["proof"]["obligations"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "expected --prove to produce contract obligations, got: {}",
+        cap_json["proof"]
+    );
+    assert_eq!(cap_json["proof"]["verdict"], "proved");
     assert!(cap_json["proof"]["assumption_ledger"].is_array());
     assert_eq!(cap_json["signature"]["algorithm"], "hmac-sha256");
 
@@ -93,8 +103,7 @@ fn wire_capsule_pack_verify_exec_pure_and_stdin_workflows() {
             signing_env,
             "--require-pure",
             "main",
-            "200",
-            "15",
+            "85",
         ])
         .output()
         .unwrap();
@@ -350,5 +359,95 @@ fn wire_capsule_security_negative_cases_fail_closed() {
         String::from_utf8_lossy(&exec_loop.stderr).contains("ILO-R018"),
         "expected ILO-R018 step budget abort, got: {}",
         String::from_utf8_lossy(&exec_loop.stderr)
+    );
+
+    // 7. Unsigned capsule forging `proved-smt` / `proved` verdict on an unproved
+    //    obligation MUST fail closed with ILO-CAP-018.
+    let unproved_src = td.path().join("unproved_contract.iloc");
+    let unproved_cap = td.path().join("unproved_contract.ilocap.json");
+    std::fs::write(
+        &unproved_src,
+        "fn f(x: num, y: num) -> num ensures result >= 0 { x - y }\nfn main() -> num { f(5, 2) }\n",
+    )
+    .unwrap();
+    let pack_unproved = Command::new(ilo_bin())
+        .args([
+            "pack",
+            unproved_src.to_str().unwrap(),
+            "--prove",
+            "--solver",
+            "none",
+            "-o",
+            unproved_cap.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pack_unproved.status.success(),
+        "pack_unproved failed: {}",
+        String::from_utf8_lossy(&pack_unproved.stderr)
+    );
+    let mut forged_proof: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&unproved_cap).unwrap()).unwrap();
+    let n_obs = forged_proof["proof"]["obligations"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert!(n_obs >= 1, "expected at least 1 unproved obligation");
+    for ob in forged_proof["proof"]["obligations"].as_array_mut().unwrap() {
+        ob["status"] = serde_json::json!("proved-smt");
+    }
+    forged_proof["proof"]["solver"] = serde_json::json!("z3");
+    forged_proof["proof"]["ok"] = serde_json::json!(true);
+    forged_proof["proof"]["verdict"] = serde_json::json!("proved");
+    forged_proof["proof"]["proved"] = serde_json::json!(n_obs);
+    forged_proof["proof"]["proved_interval"] = serde_json::json!(0);
+    forged_proof["proof"]["proved_smt"] = serde_json::json!(n_obs);
+    forged_proof["proof"]["unproved"] = serde_json::json!(0);
+    let forged_path = td.path().join("forged_smt.ilocap.json");
+    std::fs::write(
+        &forged_path,
+        serde_json::to_string_pretty(&forged_proof).unwrap(),
+    )
+    .unwrap();
+    let forged_verify = Command::new(ilo_bin())
+        .args(["verify-capsule", forged_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !forged_verify.status.success(),
+        "forged proved-smt on unsigned capsule MUST fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&forged_verify.stderr).contains("ILO-CAP-018"),
+        "expected ILO-CAP-018 for forged proved-smt, got: {}",
+        String::from_utf8_lossy(&forged_verify.stderr)
+    );
+
+    // 8. Tampering with embedded `facts` (`calls` / `obligations`) in an unsigned
+    //    capsule MUST fail closed with ILO-CAP-017.
+    let mut forged_facts: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&unproved_cap).unwrap()).unwrap();
+    for f in forged_facts["facts"]["functions"].as_array_mut().unwrap() {
+        f["calls"] = serde_json::json!([]);
+    }
+    let forged_facts_path = td.path().join("forged_facts.ilocap.json");
+    std::fs::write(
+        &forged_facts_path,
+        serde_json::to_string_pretty(&forged_facts).unwrap(),
+    )
+    .unwrap();
+    let forged_facts_verify = Command::new(ilo_bin())
+        .args(["verify-capsule", forged_facts_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !forged_facts_verify.status.success(),
+        "tampered facts.functions.calls MUST fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&forged_facts_verify.stderr).contains("ILO-CAP-017"),
+        "expected ILO-CAP-017 for tampered facts, got: {}",
+        String::from_utf8_lossy(&forged_facts_verify.stderr)
     );
 }

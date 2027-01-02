@@ -37,7 +37,7 @@ use subtle::ConstantTimeEq;
 use crate::ast::{self, Decl, Expr, Program, Spanned, Stmt};
 use crate::builtins::Builtin;
 use crate::caps::{Caps, Policy};
-use crate::codegen::fmt::{self, FmtMode};
+use crate::codegen::fmt;
 use crate::facts::{self, FunctionFact};
 use crate::graph::{compute_def_sig_hash, compute_fn_hash};
 use crate::lexer;
@@ -705,10 +705,11 @@ pub fn pack_capsule(
         ));
     }
 
-    // Always canonicalize to dense `.@` inside the capsule, then re-parse the
-    // canonical dense source so hashes, facts, effects, and proofs are computed
-    // on the exact wire payload recipients will verify.
-    let source_dense = fmt::format(&parsed, FmtMode::Dense);
+    // Always canonicalize to lossless dense `.@` (preserving contracts, effect
+    // sigils, and generic type parameters) inside the capsule, then re-parse
+    // the canonical dense source so hashes, facts, effects, and proofs are
+    // computed on the exact wire payload recipients will verify.
+    let source_dense = fmt::format_for_roundtrip(&parsed);
     let canonical_program = parse_dense_source(&source_dense)?;
     let canonical_verify = verify::verify_with_effects_strict(&canonical_program, true, false);
     if !canonical_verify.errors.is_empty() {
@@ -959,6 +960,11 @@ pub fn verify_capsule(
         if claimed.fn_hash != actual.fn_hash
             || claimed.def_sig_hash != actual.def_sig_hash
             || claimed.effects_inferred != actual.effects_inferred
+            || claimed.effects_declared != actual.effects_declared
+            || claimed.calls != actual.calls
+            || claimed.called_by != actual.called_by
+            || serde_json::to_value(&claimed.obligations).ok()
+                != serde_json::to_value(&actual.obligations).ok()
         {
             return Err(CapsuleError::new(
                 "ILO-CAP-017",
@@ -972,12 +978,12 @@ pub fn verify_capsule(
 
     // 8. Re-check embedded proof consistency (fast interval pass, < 1 ms)
     let proof_verdict = if let Some(ref proof) = capsule.proof {
-        if proof.counterexamples > 0 || !proof.ok {
+        if proof.counterexamples > 0 || proof.vacuous > 0 {
             return Err(CapsuleError::new(
                 "ILO-CAP-018",
                 format!(
-                    "capsule proof is not valid (ok={}, counterexamples={})",
-                    proof.ok, proof.counterexamples
+                    "capsule proof is not valid (counterexamples={}, vacuous={})",
+                    proof.counterexamples, proof.vacuous
                 ),
             ));
         }
@@ -1037,14 +1043,25 @@ pub fn verify_capsule(
                     ),
                 ));
             }
-            if claimed.status == "proved-smt" && proof.solver == "none" {
-                return Err(CapsuleError::new(
-                    "ILO-CAP-018",
-                    format!(
-                        "capsule proof claims 'proved-smt' for '{}' while solver is 'none'",
-                        claimed.function
-                    ),
-                ));
+            if claimed.status == "proved-smt" {
+                if !signature_verified {
+                    return Err(CapsuleError::new(
+                        "ILO-CAP-018",
+                        format!(
+                            "unsigned capsule cannot claim 'proved-smt' for '{}' without a verified signature",
+                            claimed.function
+                        ),
+                    ));
+                }
+                if proof.solver == "none" {
+                    return Err(CapsuleError::new(
+                        "ILO-CAP-018",
+                        format!(
+                            "capsule proof claims 'proved-smt' for '{}' while solver is 'none'",
+                            claimed.function
+                        ),
+                    ));
+                }
             }
             match claimed.status.as_str() {
                 "proved" => c_interval += 1,
@@ -1063,7 +1080,9 @@ pub fn verify_capsule(
         } else {
             "partial"
         };
-        if proof.proved_interval != c_interval
+        let expected_ok = c_ce == 0 && c_vac == 0 && c_unproved == 0;
+        if proof.ok != expected_ok
+            || proof.proved_interval != c_interval
             || proof.proved_smt != c_smt
             || proof.proved != c_interval + c_smt
             || proof.counterexamples != c_ce
