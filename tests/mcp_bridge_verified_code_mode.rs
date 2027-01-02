@@ -855,4 +855,36 @@ fn main() -> text {{
         "expected allowlist denial from par-map worker, got: {}",
         String::from_utf8_lossy(&par_deny.stderr)
     );
+
+    // 12. `spawn` MUST fail closed in bridge runs even without `--sandbox`, so detached
+    //     background threads can never drop policy errors or outlive receipt minting.
+    let spawn_script = td.path().join("spawn_bridge.iloc");
+    std::fs::write(
+        &spawn_script,
+        "fn bg(x: text) -> text /http { foo_bar(x).unwrap_or(\"ok\") }\nfn main() -> num /http { spawn(bg, \"bg\"); 1 }\n",
+    )
+    .unwrap();
+    let spawn_run = Command::new(ilo_bin())
+        .args([
+            "run",
+            "--mcp-manifest",
+            manifest_path.to_str().unwrap(),
+            "--allow-tool",
+            "foo.bar",
+            "--mock-tools",
+            empty_mocks.to_str().unwrap(),
+            spawn_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !spawn_run.status.success(),
+        "spawn inside an MCP bridge session MUST fail closed even without --sandbox"
+    );
+    assert!(
+        String::from_utf8_lossy(&spawn_run.stderr)
+            .contains("spawn is not permitted during an active MCP bridge session"),
+        "expected spawn denial message, got: {}",
+        String::from_utf8_lossy(&spawn_run.stderr)
+    );
 }
