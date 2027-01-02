@@ -587,3 +587,106 @@ fn main() -> text {
         );
     }
 }
+
+#[test]
+fn clear_greptile_p1_edge_cases_user_shadow_unicode_single_eval_records_and_named_fold() {
+    let td = tempfile::TempDir::new().unwrap();
+
+    // 1. User-defined 3-arg `replace` must NOT be hijacked by free-call sugar,
+    //    and dense->clear->dense roundtrip preserves it via backtick escaping.
+    let dense_user_fn =
+        "replace a:t b:t c:t>t;cat [a b c] \":\"\nmain>t;replace \"x\" \"y\" \"z\"\n";
+    let toks = ilo::lexer::lex(dense_user_fn).unwrap();
+    let spans: Vec<_> = toks
+        .into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                ilo::ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (prog1, errs) = ilo::parser::parse(spans);
+    assert!(errs.is_empty());
+    let clear_rt = ilo::clear::format_clear(&prog1);
+    let prog2 = ilo::clear::parse_clear(&clear_rt).expect("parse escaped user replace");
+    assert_eq!(
+        ilo::clear::canonical_dense_blake3(&prog1),
+        ilo::clear::canonical_dense_blake3(&prog2),
+        "dense->clear->dense must preserve user-defined `replace`"
+    );
+
+    // 2. User-defined `replace`, Unicode variable prefix, single-eval prefix call,
+    //    named reducer in `.fold(init, add)`, and dense formatting of Ok/Err/match inside records & with.
+    let src_path = td.path().join("edge_cases.iloc");
+    let src = r#"
+record box {
+  res: Result<num, text>,
+  tag: text
+}
+
+fn replace(a: text, b: text, c: text) -> text {
+  format("{}:{}:{}", a, b, c)
+}
+
+fn add(acc: num, x: num) -> num {
+  acc + x
+}
+
+fn make_prefix() -> text /io {
+  print("ONCE");
+  "é"
+}
+
+fn main() -> text /io {
+  let u = replace("a", "b", "c");
+  let p = "é";
+  let uni_var = "éx".starts_with(p);
+  let uni_call = "éx".starts_with(make_prefix());
+  let folded = [1, 2, 3].fold(10, add);
+  let b1 = box { res: Ok(folded), tag: match uni_var { true => { "yes" }, _ => { "no" } } };
+  let b2 = b1 with { res: Err("e") };
+  let anon = #{ v: Ok(1), e: Err("x") };
+  format("u={} uv={} uc={} f={} t={} b2={} a={}", u, uni_var, uni_call, folded, b1.tag, b2.res.unwrap_or(99), anon.v.unwrap_or(0))
+}
+"#;
+    std::fs::write(&src_path, src).unwrap();
+    let expected = "ONCE\nu=a:b:c uv=true uc=true f=16 t=yes b2=99 a=1";
+
+    // Run .iloc directly on VM
+    let run_iloc = Command::new(ilo_bin())
+        .args(["run", "--vm", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        run_iloc.status.success(),
+        "edge_cases.iloc failed:\n{}\n{}",
+        String::from_utf8_lossy(&run_iloc.stdout),
+        String::from_utf8_lossy(&run_iloc.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_iloc.stdout).trim(), expected);
+
+    // Format to dense .@ and verify it re-parses and runs identically!
+    let fmt_out = Command::new(ilo_bin())
+        .args(["fmt", "--dense", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(fmt_out.status.success());
+    let dense_path = td.path().join("edge_cases.@");
+    std::fs::write(&dense_path, &fmt_out.stdout).unwrap();
+    let run_dense = Command::new(ilo_bin())
+        .args(["run", "--vm", dense_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        run_dense.status.success(),
+        "edge_cases.@ failed:\n{}\n{}\n--- dense ---\n{}",
+        String::from_utf8_lossy(&run_dense.stdout),
+        String::from_utf8_lossy(&run_dense.stderr),
+        String::from_utf8_lossy(&fmt_out.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_dense.stdout).trim(), expected);
+}

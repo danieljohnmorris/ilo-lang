@@ -166,7 +166,12 @@ fn dense_ident_to_clear(name: &str, is_callee: bool) -> String {
     }
     let mapped = name.replace('-', "_");
     if CLEAR_KEYWORDS.contains(&mapped.as_str())
-        || (is_callee && clear_builtin_to_dense(&mapped).is_some())
+        || (is_callee
+            && (clear_builtin_to_dense(&mapped).is_some()
+                || matches!(
+                    mapped.as_str(),
+                    "sort_by" | "replace" | "starts_with" | "floor" | "ceil" | "round"
+                )))
         || (!is_callee && matches!(mapped.as_str(), "math_e" | "math_pi" | "math_tau"))
     {
         return format!("`{name}`");
@@ -1414,6 +1419,10 @@ struct ClearParser {
     scopes: Vec<HashSet<String>>,
     /// Known top-level declared type names (for distinguishing `RecordName { ... }` from `ident {`).
     type_names: HashSet<String>,
+    /// Top-level `fn`/`tool` names declared in this file so free-call sugar never shadows user functions.
+    defined_fns: HashSet<String>,
+    /// Name of the single-eval Unicode-safe `starts_with` helper function if lifted.
+    sw_helper_name: Option<String>,
     /// Current AST recursion depth (guarded against stack overflow at `CLEAR_MAX_AST_DEPTH`).
     depth: usize,
 }
@@ -1432,17 +1441,102 @@ impl ClearParser {
     fn leave_depth(&mut self) {
         self.depth = self.depth.saturating_sub(1);
     }
+
+    fn desugar_starts_with(&mut self, subject: Expr, prefix: Expr) -> Expr {
+        if let Expr::Literal(Literal::Text(ref s)) = prefix {
+            let head = Expr::Call {
+                function: "slc".to_string(),
+                args: vec![
+                    subject,
+                    Expr::Literal(Literal::Number(0.0)),
+                    Expr::Literal(Literal::Number(s.chars().count() as f64)),
+                ],
+                unwrap: UnwrapMode::None,
+            };
+            return Expr::BinOp {
+                op: BinOp::Equals,
+                left: Box::new(head),
+                right: Box::new(prefix),
+            };
+        }
+        let helper_name = if let Some(ref name) = self.sw_helper_name {
+            name.clone()
+        } else {
+            let mut candidate = "ilo-sw-helper".to_string();
+            let mut suffix = 1usize;
+            while self.defined_fns.contains(&candidate.replace('-', "_")) {
+                candidate = format!("ilo-sw-helper-{suffix}");
+                suffix += 1;
+            }
+            let pre_chars = Expr::Call {
+                function: "chars".to_string(),
+                args: vec![Expr::Ref("p".to_string())],
+                unwrap: UnwrapMode::None,
+            };
+            let pre_char_len = Expr::Call {
+                function: "len".to_string(),
+                args: vec![pre_chars],
+                unwrap: UnwrapMode::None,
+            };
+            let head = Expr::Call {
+                function: "slc".to_string(),
+                args: vec![
+                    Expr::Ref("s".to_string()),
+                    Expr::Literal(Literal::Number(0.0)),
+                    pre_char_len,
+                ],
+                unwrap: UnwrapMode::None,
+            };
+            let cmp = Expr::BinOp {
+                op: BinOp::Equals,
+                left: Box::new(head),
+                right: Box::new(Expr::Ref("p".to_string())),
+            };
+            self.lifted_lambdas.push(Decl::Function {
+                name: candidate.clone(),
+                type_params: vec![],
+                params: vec![
+                    Param {
+                        name: "s".to_string(),
+                        ty: Type::Text,
+                    },
+                    Param {
+                        name: "p".to_string(),
+                        ty: Type::Text,
+                    },
+                ],
+                return_type: Type::Bool,
+                effect_set: None,
+                effect_sigils: vec![],
+                precondition: None,
+                postcondition: None,
+                body: vec![Spanned::unknown(Stmt::Expr(cmp))],
+                span: Span::UNKNOWN,
+            });
+            self.sw_helper_name = Some(candidate.clone());
+            candidate
+        };
+        Expr::Call {
+            function: helper_name,
+            args: vec![subject, prefix],
+            unwrap: UnwrapMode::None,
+        }
+    }
 }
 
 pub fn parse_clear(src: &str) -> Result<Program, String> {
     let toks = lex_clear(src)?;
-    // Pre-scan `record <name>` and `enum <name>` so record literals parse unambiguously.
+    // Pre-scan `record`/`enum`/`alias` and `fn`/`tool` declarations so record literals
+    // parse unambiguously and free-call sugars never shadow user-defined functions.
     let mut type_names = HashSet::new();
+    let mut defined_fns = HashSet::new();
     for w in toks.windows(2) {
-        if let (CTok::Ident(kw), CTok::Ident(tn) | CTok::RawIdent(tn)) = (&w[0].0, &w[1].0)
-            && (kw == "record" || kw == "enum" || kw == "alias")
-        {
-            type_names.insert(tn.clone());
+        if let (CTok::Ident(kw), CTok::Ident(name) | CTok::RawIdent(name)) = (&w[0].0, &w[1].0) {
+            if kw == "record" || kw == "enum" || kw == "alias" {
+                type_names.insert(name.clone());
+            } else if kw == "fn" || kw == "tool" {
+                defined_fns.insert(name.clone());
+            }
         }
     }
 
@@ -1453,6 +1547,8 @@ pub fn parse_clear(src: &str) -> Result<Program, String> {
         lambda_counter: 0,
         scopes: Vec::new(),
         type_names,
+        defined_fns,
+        sw_helper_name: None,
         depth: 0,
     };
     let mut decls = Vec::new();
@@ -2636,7 +2732,7 @@ impl ClearParser {
                                 args.push(self.parse_expr()?);
                                 self.eat(&CTok::Comma);
                             }
-                            expr = desugar_method_call(expr, &method, args, um)?;
+                            expr = self.desugar_method_call(expr, &method, args, um)?;
                         } else {
                             let field = self.parse_field_ident()?;
                             expr = Expr::Field {
@@ -2872,7 +2968,11 @@ impl ClearParser {
                         args.push(self.parse_expr()?);
                         self.eat(&CTok::Comma);
                     }
-                    if !is_raw && let Some(sugar) = desugar_free_call(&raw_name, &args, um) {
+                    if !is_raw
+                        && !self.defined_fns.contains(&raw_name)
+                        && !self.scopes.iter().any(|s| s.contains(&raw_name))
+                        && let Some(sugar) = self.desugar_free_call(&raw_name, &args, um)
+                    {
                         return Ok(sugar);
                     }
                     let function = clear_ident_to_dense(&raw_name, is_raw, true);
@@ -3155,309 +3255,282 @@ fn is_known_result_expr(expr: &Expr) -> bool {
     }
 }
 
-fn is_inline_lambda_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::MakeClosure { fn_name, .. } => fn_name.starts_with("__lit_"),
-        Expr::Ref(name) => name.starts_with("__lit_"),
-        _ => false,
+impl ClearParser {
+    fn desugar_free_call(&mut self, name: &str, args: &[Expr], unwrap: UnwrapMode) -> Option<Expr> {
+        match (name, args.len()) {
+            ("sort_by", 2) => Some(Expr::Call {
+                function: "srt".to_string(),
+                args: args.to_vec(),
+                unwrap,
+            }),
+            ("replace", 3) => {
+                let split_call = Expr::Call {
+                    function: "spl".to_string(),
+                    args: vec![args[0].clone(), args[1].clone()],
+                    unwrap: UnwrapMode::None,
+                };
+                Some(Expr::Call {
+                    function: "cat".to_string(),
+                    args: vec![split_call, args[2].clone()],
+                    unwrap,
+                })
+            }
+            ("starts_with", 2) if matches!(unwrap, UnwrapMode::None) => {
+                Some(self.desugar_starts_with(args[0].clone(), args[1].clone()))
+            }
+            ("floor", 1) => Some(Expr::Call {
+                function: "flr".to_string(),
+                args: args.to_vec(),
+                unwrap,
+            }),
+            ("ceil", 1) => Some(Expr::Call {
+                function: "cel".to_string(),
+                args: args.to_vec(),
+                unwrap,
+            }),
+            ("round", 2) => Some(Expr::Call {
+                function: "rou".to_string(),
+                args: args.to_vec(),
+                unwrap,
+            }),
+            _ => None,
+        }
     }
-}
 
-fn desugar_starts_with(subject: Expr, prefix: Expr) -> Expr {
-    let pre_len = match &prefix {
-        Expr::Literal(Literal::Text(s)) => Expr::Literal(Literal::Number(s.chars().count() as f64)),
-        _ => Expr::Call {
-            function: "len".to_string(),
-            args: vec![prefix.clone()],
-            unwrap: UnwrapMode::None,
-        },
-    };
-    let head = Expr::Call {
-        function: "slc".to_string(),
-        args: vec![subject, Expr::Literal(Literal::Number(0.0)), pre_len],
-        unwrap: UnwrapMode::None,
-    };
-    Expr::BinOp {
-        op: BinOp::Equals,
-        left: Box::new(head),
-        right: Box::new(prefix),
-    }
-}
-
-fn desugar_free_call(name: &str, args: &[Expr], unwrap: UnwrapMode) -> Option<Expr> {
-    match (name, args.len()) {
-        ("sort_by", 2) => Some(Expr::Call {
-            function: "srt".to_string(),
-            args: args.to_vec(),
-            unwrap,
-        }),
-        ("replace", 3) => {
-            let split_call = Expr::Call {
-                function: "spl".to_string(),
-                args: vec![args[0].clone(), args[1].clone()],
-                unwrap: UnwrapMode::None,
-            };
-            Some(Expr::Call {
-                function: "cat".to_string(),
-                args: vec![split_call, args[2].clone()],
+    fn desugar_method_call(
+        &mut self,
+        receiver: Expr,
+        method: &str,
+        mut args: Vec<Expr>,
+        unwrap: UnwrapMode,
+    ) -> Result<Expr, String> {
+        let call = |function: &str, call_args: Vec<Expr>| {
+            Ok(Expr::Call {
+                function: function.to_string(),
+                args: call_args,
                 unwrap,
             })
-        }
-        ("starts_with", 2) if matches!(unwrap, UnwrapMode::None) => {
-            Some(desugar_starts_with(args[0].clone(), args[1].clone()))
-        }
-        ("floor", 1) => Some(Expr::Call {
-            function: "flr".to_string(),
-            args: args.to_vec(),
-            unwrap,
-        }),
-        ("ceil", 1) => Some(Expr::Call {
-            function: "cel".to_string(),
-            args: args.to_vec(),
-            unwrap,
-        }),
-        ("round", 2) => Some(Expr::Call {
-            function: "rou".to_string(),
-            args: args.to_vec(),
-            unwrap,
-        }),
-        _ => None,
-    }
-}
-
-fn desugar_method_call(
-    receiver: Expr,
-    method: &str,
-    mut args: Vec<Expr>,
-    unwrap: UnwrapMode,
-) -> Result<Expr, String> {
-    let call = |function: &str, call_args: Vec<Expr>| {
-        Ok(Expr::Call {
-            function: function.to_string(),
-            args: call_args,
-            unwrap,
-        })
-    };
-    let check_arity = |expected: usize| -> Result<(), String> {
-        if args.len() != expected {
-            Err(format!(
-                "method '.{method}()' expects {expected} argument(s), got {}",
-                args.len()
-            ))
-        } else {
-            Ok(())
-        }
-    };
-    match method {
-        // Collection HOF pipelines (fn-first in canonical AST)
-        "map" => {
-            check_arity(1)?;
-            let f = args.remove(0);
-            call("map", vec![f, receiver])
-        }
-        "filter" => {
-            check_arity(1)?;
-            let f = args.remove(0);
-            call("flt", vec![f, receiver])
-        }
-        "fold" | "reduce" => {
-            check_arity(2)?;
-            let a = args.remove(0);
-            let b = args.remove(0);
-            let (f, init) = if is_inline_lambda_expr(&a) && !is_inline_lambda_expr(&b) {
-                (a, b)
+        };
+        let check_arity = |expected: usize| -> Result<(), String> {
+            if args.len() != expected {
+                Err(format!(
+                    "method '.{method}()' expects {expected} argument(s), got {}",
+                    args.len()
+                ))
             } else {
-                (b, a)
-            };
-            call("fld", vec![f, receiver, init])
-        }
-        "sort_by" => {
-            check_arity(1)?;
-            let f = args.remove(0);
-            call("srt", vec![f, receiver])
-        }
-        "group_by" => {
-            check_arity(1)?;
-            let f = args.remove(0);
-            call("grp", vec![f, receiver])
-        }
-        // Count-first list builtins
-        "take" => {
-            check_arity(1)?;
-            let n = args.remove(0);
-            call("take", vec![n, receiver])
-        }
-        "drop" => {
-            check_arity(1)?;
-            let n = args.remove(0);
-            call("drop", vec![n, receiver])
-        }
-        // 0-arg list / string / math / conversion methods
-        "sort" => {
-            check_arity(0)?;
-            call("srt", vec![receiver])
-        }
-        "rsort" => {
-            check_arity(0)?;
-            call("rsrt", vec![receiver])
-        }
-        "reverse" => {
-            check_arity(0)?;
-            call("rev", vec![receiver])
-        }
-        "unique" => {
-            check_arity(0)?;
-            call("unq", vec![receiver])
-        }
-        "flat" | "flatten" => {
-            check_arity(0)?;
-            call("flat", vec![receiver])
-        }
-        "sum" => {
-            check_arity(0)?;
-            call("sum", vec![receiver])
-        }
-        "avg" => {
-            check_arity(0)?;
-            call("avg", vec![receiver])
-        }
-        "len" => {
-            check_arity(0)?;
-            call("len", vec![receiver])
-        }
-        "enumerate" => {
-            check_arity(0)?;
-            call("enumerate", vec![receiver])
-        }
-        "trim" => {
-            check_arity(0)?;
-            call("trm", vec![receiver])
-        }
-        "upper" => {
-            check_arity(0)?;
-            call("upr", vec![receiver])
-        }
-        "lower" => {
-            check_arity(0)?;
-            call("lwr", vec![receiver])
-        }
-        "parse_num" => {
-            check_arity(0)?;
-            call("num", vec![receiver])
-        }
-        "chars" => {
-            check_arity(0)?;
-            call("chars", vec![receiver])
-        }
-        "to_str" => {
-            check_arity(0)?;
-            call("str", vec![receiver])
-        }
-        "abs" => {
-            check_arity(0)?;
-            call("abs", vec![receiver])
-        }
-        "floor" => {
-            check_arity(0)?;
-            call("flr", vec![receiver])
-        }
-        "ceil" => {
-            check_arity(0)?;
-            call("cel", vec![receiver])
-        }
-        // Receiver-first 1-arg and 2-arg methods
-        "round" => {
-            check_arity(1)?;
-            let n = args.remove(0);
-            call("rou", vec![receiver, n])
-        }
-        "split" => {
-            check_arity(1)?;
-            let sep = args.remove(0);
-            call("spl", vec![receiver, sep])
-        }
-        "join" => {
-            check_arity(1)?;
-            let sep = args.remove(0);
-            call("cat", vec![receiver, sep])
-        }
-        "contains" => {
-            check_arity(1)?;
-            let needle = args.remove(0);
-            call("has", vec![receiver, needle])
-        }
-        "slice" => {
-            check_arity(2)?;
-            let start = args.remove(0);
-            let end = args.remove(0);
-            call("slc", vec![receiver, start, end])
-        }
-        "replace" => {
-            check_arity(2)?;
-            let old = args.remove(0);
-            let new = args.remove(0);
-            let split_call = Expr::Call {
-                function: "spl".to_string(),
-                args: vec![receiver, old],
-                unwrap: UnwrapMode::None,
-            };
-            call("cat", vec![split_call, new])
-        }
-        "starts_with" => {
-            check_arity(1)?;
-            if !matches!(unwrap, UnwrapMode::None) {
-                return Err("method '.starts_with()' does not support unwrap suffix".to_string());
+                Ok(())
             }
-            let prefix = args.remove(0);
-            Ok(desugar_starts_with(receiver, prefix))
+        };
+        match method {
+            // Collection HOF pipelines (fn-first in canonical AST)
+            "map" => {
+                check_arity(1)?;
+                let f = args.remove(0);
+                call("map", vec![f, receiver])
+            }
+            "filter" => {
+                check_arity(1)?;
+                let f = args.remove(0);
+                call("flt", vec![f, receiver])
+            }
+            "fold" | "reduce" => {
+                // Consistent Rust-style initial-value-first order: `xs.fold(init, f)`
+                // works identically for both inline lambdas and named reducer functions.
+                check_arity(2)?;
+                let init = args.remove(0);
+                let f = args.remove(0);
+                call("fld", vec![f, receiver, init])
+            }
+            "sort_by" => {
+                check_arity(1)?;
+                let f = args.remove(0);
+                call("srt", vec![f, receiver])
+            }
+            "group_by" => {
+                check_arity(1)?;
+                let f = args.remove(0);
+                call("grp", vec![f, receiver])
+            }
+            // Count-first list builtins
+            "take" => {
+                check_arity(1)?;
+                let n = args.remove(0);
+                call("take", vec![n, receiver])
+            }
+            "drop" => {
+                check_arity(1)?;
+                let n = args.remove(0);
+                call("drop", vec![n, receiver])
+            }
+            // 0-arg list / string / math / conversion methods
+            "sort" => {
+                check_arity(0)?;
+                call("srt", vec![receiver])
+            }
+            "rsort" => {
+                check_arity(0)?;
+                call("rsrt", vec![receiver])
+            }
+            "reverse" => {
+                check_arity(0)?;
+                call("rev", vec![receiver])
+            }
+            "unique" => {
+                check_arity(0)?;
+                call("unq", vec![receiver])
+            }
+            "flat" | "flatten" => {
+                check_arity(0)?;
+                call("flat", vec![receiver])
+            }
+            "sum" => {
+                check_arity(0)?;
+                call("sum", vec![receiver])
+            }
+            "avg" => {
+                check_arity(0)?;
+                call("avg", vec![receiver])
+            }
+            "len" => {
+                check_arity(0)?;
+                call("len", vec![receiver])
+            }
+            "enumerate" => {
+                check_arity(0)?;
+                call("enumerate", vec![receiver])
+            }
+            "trim" => {
+                check_arity(0)?;
+                call("trm", vec![receiver])
+            }
+            "upper" => {
+                check_arity(0)?;
+                call("upr", vec![receiver])
+            }
+            "lower" => {
+                check_arity(0)?;
+                call("lwr", vec![receiver])
+            }
+            "parse_num" => {
+                check_arity(0)?;
+                call("num", vec![receiver])
+            }
+            "chars" => {
+                check_arity(0)?;
+                call("chars", vec![receiver])
+            }
+            "to_str" => {
+                check_arity(0)?;
+                call("str", vec![receiver])
+            }
+            "abs" => {
+                check_arity(0)?;
+                call("abs", vec![receiver])
+            }
+            "floor" => {
+                check_arity(0)?;
+                call("flr", vec![receiver])
+            }
+            "ceil" => {
+                check_arity(0)?;
+                call("cel", vec![receiver])
+            }
+            // Receiver-first 1-arg and 2-arg methods
+            "round" => {
+                check_arity(1)?;
+                let n = args.remove(0);
+                call("rou", vec![receiver, n])
+            }
+            "split" => {
+                check_arity(1)?;
+                let sep = args.remove(0);
+                call("spl", vec![receiver, sep])
+            }
+            "join" => {
+                check_arity(1)?;
+                let sep = args.remove(0);
+                call("cat", vec![receiver, sep])
+            }
+            "contains" => {
+                check_arity(1)?;
+                let needle = args.remove(0);
+                call("has", vec![receiver, needle])
+            }
+            "slice" => {
+                check_arity(2)?;
+                let start = args.remove(0);
+                let end = args.remove(0);
+                call("slc", vec![receiver, start, end])
+            }
+            "replace" => {
+                check_arity(2)?;
+                let old = args.remove(0);
+                let new = args.remove(0);
+                let split_call = Expr::Call {
+                    function: "spl".to_string(),
+                    args: vec![receiver, old],
+                    unwrap: UnwrapMode::None,
+                };
+                call("cat", vec![split_call, new])
+            }
+            "starts_with" => {
+                check_arity(1)?;
+                if !matches!(unwrap, UnwrapMode::None) {
+                    return Err(
+                        "method '.starts_with()' does not support unwrap suffix".to_string()
+                    );
+                }
+                let prefix = args.remove(0);
+                Ok(self.desugar_starts_with(receiver, prefix))
+            }
+            "unwrap_or" => {
+                check_arity(1)?;
+                let def = args.remove(0);
+                call("default-on-err", vec![receiver, def])
+            }
+            // Map methods
+            "get" => {
+                check_arity(1)?;
+                let k = args.remove(0);
+                call("mget", vec![receiver, k])
+            }
+            "get_or" => {
+                check_arity(2)?;
+                let k = args.remove(0);
+                let def = args.remove(0);
+                call("mget-or", vec![receiver, k, def])
+            }
+            "set" => {
+                check_arity(2)?;
+                let k = args.remove(0);
+                let v = args.remove(0);
+                call("mset", vec![receiver, k, v])
+            }
+            "has" => {
+                check_arity(1)?;
+                let k = args.remove(0);
+                call("mhas", vec![receiver, k])
+            }
+            "del" => {
+                check_arity(1)?;
+                let k = args.remove(0);
+                call("mdel", vec![receiver, k])
+            }
+            "keys" => {
+                check_arity(0)?;
+                call("mkeys", vec![receiver])
+            }
+            "vals" => {
+                check_arity(0)?;
+                call("mvals", vec![receiver])
+            }
+            "pairs" => {
+                check_arity(0)?;
+                call("mpairs", vec![receiver])
+            }
+            _ => Err(format!(
+                "unknown method '.{method}()' in ilo-clear; supported methods include map, filter, fold, sort, rsort, sort_by, group_by, reverse, unique, flat, sum, avg, len, take, drop, slice, join, contains, trim, upper, lower, split, replace, starts_with, parse_num, to_str, unwrap_or, get, get_or, set, has, del, keys, vals, pairs, abs, floor, ceil, round"
+            )),
         }
-        "unwrap_or" => {
-            check_arity(1)?;
-            let def = args.remove(0);
-            call("default-on-err", vec![receiver, def])
-        }
-        // Map methods
-        "get" => {
-            check_arity(1)?;
-            let k = args.remove(0);
-            call("mget", vec![receiver, k])
-        }
-        "get_or" => {
-            check_arity(2)?;
-            let k = args.remove(0);
-            let def = args.remove(0);
-            call("mget-or", vec![receiver, k, def])
-        }
-        "set" => {
-            check_arity(2)?;
-            let k = args.remove(0);
-            let v = args.remove(0);
-            call("mset", vec![receiver, k, v])
-        }
-        "has" => {
-            check_arity(1)?;
-            let k = args.remove(0);
-            call("mhas", vec![receiver, k])
-        }
-        "del" => {
-            check_arity(1)?;
-            let k = args.remove(0);
-            call("mdel", vec![receiver, k])
-        }
-        "keys" => {
-            check_arity(0)?;
-            call("mkeys", vec![receiver])
-        }
-        "vals" => {
-            check_arity(0)?;
-            call("mvals", vec![receiver])
-        }
-        "pairs" => {
-            check_arity(0)?;
-            call("mpairs", vec![receiver])
-        }
-        _ => Err(format!(
-            "unknown method '.{method}()' in ilo-clear; supported methods include map, filter, fold, sort, rsort, sort_by, group_by, reverse, unique, flat, sum, avg, len, take, drop, slice, join, contains, trim, upper, lower, split, replace, starts_with, parse_num, to_str, unwrap_or, get, get_or, set, has, del, keys, vals, pairs, abs, floor, ceil, round"
-        )),
     }
 }

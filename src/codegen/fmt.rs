@@ -1306,6 +1306,9 @@ fn fmt_atom_expr_ctx(
         | Expr::UnaryOp { .. }
         | Expr::NilCoalesce { .. }
         | Expr::With { .. }
+        | Expr::Ok(_)
+        | Expr::Err(_)
+        | Expr::Match { .. }
         | Expr::Todo(_)
         | Expr::Panic(_) => true,
         _ => false,
