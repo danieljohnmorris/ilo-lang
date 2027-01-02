@@ -725,4 +725,100 @@ fn main() -> text {{
         !swap_verify.status.success(),
         "receipt MUST reflect executed source bytes and fail verification if disk file was swapped mid-run"
     );
+
+    // 8. `--bench` combined with `--sandbox` / MCP bridge / `--receipt` MUST fail closed (exit 2)
+    //    and never execute side effects.
+    let bench_marker = td.path().join("bench_escaped.txt");
+    let bench_script = td.path().join("bench_escape.iloc");
+    std::fs::write(
+        &bench_script,
+        format!(
+            "fn main() -> text /fs {{ let _ = write_file(\"{}\", \"pwned\"); \"ok\" }}\n",
+            bench_marker.display()
+        ),
+    )
+    .unwrap();
+    let bench_run = Command::new(ilo_bin())
+        .args([
+            "run",
+            "--bench",
+            "--sandbox",
+            "--mcp-manifest",
+            manifest_path.to_str().unwrap(),
+            bench_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bench_run.status.code(),
+        Some(2),
+        "--bench with --sandbox/--mcp-manifest must fail closed with exit 2"
+    );
+    assert!(
+        !bench_marker.exists(),
+        "--bench rejection must happen before executing any untrusted code"
+    );
+
+    // 9. `--dense --mcp-manifest` injects static tool declarations so formatting verifies cleanly
+    //    without executing the script or touching tools.
+    let fmt_script = td.path().join("fmt_with_manifest.iloc");
+    std::fs::write(
+        &fmt_script,
+        "fn main() -> text { foo_bar_2(\"src\", \"dst\").unwrap_or(\"none\") }\n",
+    )
+    .unwrap();
+    let dense_out = Command::new(ilo_bin())
+        .args([
+            "run",
+            "--dense",
+            "--mcp-manifest",
+            manifest_path.to_str().unwrap(),
+            fmt_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dense_out.status.success(),
+        "--dense --mcp-manifest must verify and format cleanly: {}",
+        String::from_utf8_lossy(&dense_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dense_out.stdout).contains("foo-bar-2"),
+        "formatted dense output must include manifest tool declaration/call"
+    );
+
+    // 10. A `defer` helper (delegated to tree interpreter) MUST recover ordinary backend errors
+    //     via `.unwrap_or(...)` just like direct VM calls, while policy denials remain fatal.
+    let defer_recover_script = td.path().join("defer_recover.iloc");
+    let empty_mocks = td.path().join("empty_mocks.json");
+    std::fs::write(&empty_mocks, r#"{ "tools": {} }"#).unwrap();
+    std::fs::write(
+        &defer_recover_script,
+        "fn helper() -> text /http /io { defer print(\"done\"); foo_bar_2(\"a\", \"b\").unwrap_or(\"recovered_in_defer\") }\nfn main() -> text /http /io { helper() }\n",
+    )
+    .unwrap();
+    let defer_recover = Command::new(ilo_bin())
+        .args([
+            "run",
+            "--sandbox",
+            "--mcp-manifest",
+            manifest_path.to_str().unwrap(),
+            "--allow-tool",
+            "foo.bar",
+            "--mock-tools",
+            empty_mocks.to_str().unwrap(),
+            defer_recover_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        defer_recover.status.success(),
+        "defer helper should recover ordinary backend failure as Value::Err: {}",
+        String::from_utf8_lossy(&defer_recover.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&defer_recover.stdout).contains("recovered_in_defer"),
+        "expected recovered_in_defer in stdout, got: {}",
+        String::from_utf8_lossy(&defer_recover.stdout)
+    );
 }

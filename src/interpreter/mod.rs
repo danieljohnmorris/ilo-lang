@@ -10223,7 +10223,9 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
                             crate::tools::ToolError::PolicyDenied(msg)
                             | crate::tools::ToolError::BudgetExceeded(msg),
                         ) => Err(RuntimeError::new("ILO-R098", msg)),
-                        Err(e) => Err(RuntimeError::new("ILO-R099", e.to_string())),
+                        Err(e) => Ok(Value::Err(Box::new(Value::Text(std::sync::Arc::new(
+                            e.to_string(),
+                        ))))),
                     };
                 }
                 #[cfg(feature = "tools")]

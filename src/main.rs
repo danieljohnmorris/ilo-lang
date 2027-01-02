@@ -6835,6 +6835,26 @@ fn dispatch_run(
     // Build capability policy from --allow-* flags.
     let caps = build_caps(&r);
 
+    // Fail closed if `--bench` is combined with sandbox/capability controls,
+    // MCP bridge flags, or `--receipt`: `run_bench` loops across unfiltered
+    // engines and must never silently bypass `--sandbox`, `--allow-tool`, or
+    // receipt minting.
+    let bridge_active = r.bridge.mcp_manifest.is_some()
+        || r.bridge.mcp_stdio.is_some()
+        || r.bridge.mock_tools.is_some();
+    if r.bench
+        && (bridge_active
+            || r.bridge.receipt.is_some()
+            || !r.bridge.allow_tool.is_empty()
+            || r.bridge.max_tool_calls.is_some()
+            || !matches!(*caps, ilo::caps::Caps::Permissive))
+    {
+        eprintln!(
+            "error: --bench cannot be combined with --sandbox/--allow-* capability flags, MCP bridge flags, or --receipt"
+        );
+        return 2;
+    }
+
     let source_arg = &r.source;
 
     // Read source from file or treat as inline code
@@ -6912,33 +6932,42 @@ fn dispatch_run(
     // Works in all builds (no tokio/tools feature required), enforces fail-closed
     // `--allow-tool` allowlist + `--max-tool-calls` budget, and logs secret-scrubbed
     // SHA-256 tool call entries for `--receipt`.
+    //
+    // Inspection/formatting modes (`--ast`, `--dense`, `--expanded`, `--explain`,
+    // `--emit`) still load static `--mcp-manifest` declarations so verification and
+    // formatting see the declared tool signatures, without starting any backend
+    // provider or spawning `--mcp-stdio` subprocesses.
     let is_non_exec_mode = r.ast || r.dense || r.expanded || r.explain || r.emit.is_some();
-    let bridge_active = r.bridge.mcp_manifest.is_some()
-        || r.bridge.mcp_stdio.is_some()
-        || r.bridge.mock_tools.is_some();
     let mut bridge_provider: Option<Arc<tools::mcp_bridge::McpBridgeProvider>> = None;
-    if bridge_active && !is_non_exec_mode {
-        let bridge_tools = if let Some(ref manifest_path) = r.bridge.mcp_manifest {
+    let bridge_tools_opt: Option<Vec<tools::mcp_bridge::McpBridgeTool>> =
+        if let Some(ref manifest_path) = r.bridge.mcp_manifest {
             match tools::mcp_bridge::parse_manifest_file(std::path::Path::new(manifest_path)) {
-                Ok(ts) => ts,
+                Ok(ts) => Some(ts),
                 Err(e) => {
                     eprintln!("error: {e}");
                     return 1;
                 }
             }
-        } else if let Some(ref cmd_line) = r.bridge.mcp_stdio {
-            match tools::mcp_bridge::discover_tools_from_stdio(cmd_line) {
-                Ok(ts) => ts,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 1;
+        } else if !is_non_exec_mode {
+            if let Some(ref cmd_line) = r.bridge.mcp_stdio {
+                match tools::mcp_bridge::discover_tools_from_stdio(cmd_line) {
+                    Ok(ts) => Some(ts),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 1;
+                    }
                 }
+            } else if r.bridge.mock_tools.is_some() {
+                eprintln!("error: --mock-tools requires --mcp-manifest <tools.json>");
+                return 1;
+            } else {
+                None
             }
         } else {
-            eprintln!("error: --mock-tools requires --mcp-manifest <tools.json>");
-            return 1;
+            None
         };
 
+    if let Some(bridge_tools) = bridge_tools_opt {
         let existing_tools: std::collections::HashMap<String, Vec<ast::Param>> = program
             .declarations
             .iter()
@@ -6974,44 +7003,46 @@ fn dispatch_run(
             .collect();
         program.declarations.append(&mut injected);
 
-        let allowed = tools::mcp_bridge::parse_allow_tools(&r.bridge.allow_tool);
-        let provider = if let Some(ref mock_path) = r.bridge.mock_tools {
-            let fixtures = match tools::mcp_bridge::MockToolFixtures::from_file(
-                std::path::Path::new(mock_path),
-            ) {
-                Ok(f) => f,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 1;
+        if !is_non_exec_mode {
+            let allowed = tools::mcp_bridge::parse_allow_tools(&r.bridge.allow_tool);
+            let provider = if let Some(ref mock_path) = r.bridge.mock_tools {
+                let fixtures = match tools::mcp_bridge::MockToolFixtures::from_file(
+                    std::path::Path::new(mock_path),
+                ) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 1;
+                    }
+                };
+                tools::mcp_bridge::McpBridgeProvider::new_mock(
+                    bridge_tools,
+                    allowed,
+                    r.bridge.max_tool_calls,
+                    fixtures,
+                )
+            } else if let Some(ref cmd_line) = r.bridge.mcp_stdio {
+                match tools::mcp_bridge::McpBridgeProvider::new_stdio(
+                    bridge_tools,
+                    allowed,
+                    r.bridge.max_tool_calls,
+                    cmd_line,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 1;
+                    }
                 }
+            } else {
+                tools::mcp_bridge::McpBridgeProvider::new_deny_only(
+                    bridge_tools,
+                    allowed,
+                    r.bridge.max_tool_calls,
+                )
             };
-            tools::mcp_bridge::McpBridgeProvider::new_mock(
-                bridge_tools,
-                allowed,
-                r.bridge.max_tool_calls,
-                fixtures,
-            )
-        } else if let Some(ref cmd_line) = r.bridge.mcp_stdio {
-            match tools::mcp_bridge::McpBridgeProvider::new_stdio(
-                bridge_tools,
-                allowed,
-                r.bridge.max_tool_calls,
-                cmd_line,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 1;
-                }
-            }
-        } else {
-            tools::mcp_bridge::McpBridgeProvider::new_deny_only(
-                bridge_tools,
-                allowed,
-                r.bridge.max_tool_calls,
-            )
-        };
-        bridge_provider = Some(Arc::new(provider));
+            bridge_provider = Some(Arc::new(provider));
+        }
     }
 
     // MCP injection
