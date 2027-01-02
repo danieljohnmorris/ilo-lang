@@ -477,3 +477,113 @@ fn clear_fmt_dense_inlines_closures_and_variadic_fmt_and_build_accepts_iloc() {
         "re-parsing zero-param lambda failed:\n{zero_dense}\n{parse_errs:?}"
     );
 }
+
+#[test]
+fn clear_method_pipelines_and_unified_coalesce_cross_engine() {
+    let td = tempfile::TempDir::new().unwrap();
+    let src_path = td.path().join("pipelines.iloc");
+    let src = r#"
+record svc {
+  name: text,
+  p95: num
+}
+
+fn main() -> text {
+  let raw = "  alpha:40, beta:90, gamma:90, bad:nope  ";
+  let items = raw.trim()
+    .split(",")
+    .map(|p| p.trim())
+    .filter(|p| p.len() > 0 && !p.starts_with("bad"))
+    .map(|p| {
+      let cols = p.split(":");
+      svc { name: cols[0].trim(), p95: cols[1].trim().parse_num() ?? 0 }
+    })
+    .sort_by(|s| s.name)
+    .sort_by(|s| -s.p95);
+
+  let m = map_new().set("k", 7);
+  let mv = m.get("k") ?? 0;
+  let miss = m.get("z") ?? 3;
+  let tot = [1, 2, 3, 4].filter(|x| x > 1).fold(0, |acc, x| acc + x);
+  let escaped = "a&b<c".replace("&", "&amp;").replace("<", "&lt;");
+  let names = items.map(|s| format("{}:{}", s.name, floor(s.p95))).join("|");
+  let fallback = ("nope".parse_num()).unwrap_or(5);
+  format("{} mv={} miss={} tot={} esc={} fb={}", names, mv, miss, tot, escaped, fallback)
+}
+"#;
+    std::fs::write(&src_path, src).unwrap();
+    let expected = "beta:90|gamma:90|alpha:40 mv=7 miss=3 tot=9 esc=a&amp;b&lt;c fb=5";
+
+    // Check + fmt --dense must succeed cleanly
+    let chk = Command::new(ilo_bin())
+        .args(["check", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "ilo check failed:\n{}\n{}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    let dense_out = Command::new(ilo_bin())
+        .args(["fmt", "--dense", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(dense_out.status.success());
+    let dense_str = String::from_utf8_lossy(&dense_out.stdout);
+    let dense_path = td.path().join("pipelines.@");
+    std::fs::write(&dense_path, dense_str.as_bytes()).unwrap();
+
+    // Run on default, --vm, --jit, and formatted dense .@
+    for (label, args) in [
+        ("iloc-default", vec!["run", src_path.to_str().unwrap()]),
+        ("iloc-vm", vec!["run", "--vm", src_path.to_str().unwrap()]),
+        ("iloc-jit", vec!["run", "--jit", src_path.to_str().unwrap()]),
+        (
+            "dense-vm",
+            vec!["run", "--vm", dense_path.to_str().unwrap()],
+        ),
+    ] {
+        let out = Command::new(ilo_bin()).args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{label} failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected,
+            "{label}"
+        );
+    }
+
+    // Cranelift AOT direct build from .iloc
+    #[cfg(feature = "cranelift")]
+    {
+        let aot_bin = td.path().join("pipelines_aot");
+        let build = Command::new(ilo_bin())
+            .args([
+                "build",
+                src_path.to_str().unwrap(),
+                "-o",
+                aot_bin.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "ilo build .iloc failed:\n{}\n{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&aot_bin).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            expected,
+            "iloc-aot"
+        );
+    }
+}

@@ -1291,6 +1291,32 @@ fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
     fmt_expr_ctx(expr, mode, &empty, &mut visiting)
 }
 
+fn fmt_atom_expr_ctx(
+    expr: &Expr,
+    mode: FmtMode,
+    lifted: &LiftedMap<'_>,
+    visiting: &mut HashSet<String>,
+) -> String {
+    let rendered = fmt_expr_ctx(expr, mode, lifted, visiting);
+    let needs_parens = match expr {
+        Expr::Call { args: inner, .. } => !inner.is_empty(),
+        Expr::Record { fields, .. } => !fields.is_empty(),
+        Expr::BinOp { .. }
+        | Expr::Ternary { .. }
+        | Expr::UnaryOp { .. }
+        | Expr::NilCoalesce { .. }
+        | Expr::With { .. }
+        | Expr::Todo(_)
+        | Expr::Panic(_) => true,
+        _ => false,
+    };
+    if needs_parens {
+        format!("({rendered})")
+    } else {
+        rendered
+    }
+}
+
 fn fmt_expr_wrap_variadic(
     expr: &Expr,
     mode: FmtMode,
@@ -1474,7 +1500,7 @@ fn fmt_expr_ctx(
         Expr::AnonRecord { fields } => {
             let fields_str: Vec<String> = fields
                 .iter()
-                .map(|(n, v)| format!("{}:{}", n, fmt_expr_ctx(v, mode, lifted, visiting)))
+                .map(|(n, v)| format!("{}:{}", n, fmt_atom_expr_ctx(v, mode, lifted, visiting)))
                 .collect();
             format!("{{{}}}", fields_str.join(" "))
         }
@@ -1484,7 +1510,7 @@ fn fmt_expr_ctx(
             }
             let fields_str: Vec<String> = fields
                 .iter()
-                .map(|(n, v)| format!("{}:{}", n, fmt_expr_ctx(v, mode, lifted, visiting)))
+                .map(|(n, v)| format!("{}:{}", n, fmt_atom_expr_ctx(v, mode, lifted, visiting)))
                 .collect();
             format!("{} {}", type_name, fields_str.join(" "))
         }
@@ -1522,7 +1548,7 @@ fn fmt_expr_ctx(
         Expr::With { object, updates } => {
             let updates_str: Vec<String> = updates
                 .iter()
-                .map(|(n, v)| format!("{}:{}", n, fmt_expr_ctx(v, mode, lifted, visiting)))
+                .map(|(n, v)| format!("{}:{}", n, fmt_atom_expr_ctx(v, mode, lifted, visiting)))
                 .collect();
             format!(
                 "{} with {}",
