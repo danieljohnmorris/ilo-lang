@@ -6,6 +6,7 @@ pub mod backend;
 pub mod blocks;
 pub mod builtins;
 pub mod caps;
+pub mod capsule;
 pub mod clear;
 pub mod cli_parse;
 pub mod codegen;
