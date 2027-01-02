@@ -1464,7 +1464,7 @@ impl ClearParser {
         } else {
             let mut candidate = "ilo-sw-helper".to_string();
             let mut suffix = 1usize;
-            while self.defined_fns.contains(&candidate.replace('-', "_")) {
+            while self.defined_fns.contains(&candidate) {
                 candidate = format!("ilo-sw-helper-{suffix}");
                 suffix += 1;
             }
@@ -1527,15 +1527,27 @@ impl ClearParser {
 pub fn parse_clear(src: &str) -> Result<Program, String> {
     let toks = lex_clear(src)?;
     // Pre-scan `record`/`enum`/`alias` and `fn`/`tool` declarations so record literals
-    // parse unambiguously and free-call sugars never shadow user-defined functions.
+    // parse unambiguously and free-call sugars / lifted helpers never shadow user functions.
     let mut type_names = HashSet::new();
     let mut defined_fns = HashSet::new();
     for w in toks.windows(2) {
-        if let (CTok::Ident(kw), CTok::Ident(name) | CTok::RawIdent(name)) = (&w[0].0, &w[1].0) {
-            if kw == "record" || kw == "enum" || kw == "alias" {
-                type_names.insert(name.clone());
-            } else if kw == "fn" || kw == "tool" {
-                defined_fns.insert(name.clone());
+        if let CTok::Ident(kw) = &w[0].0 {
+            match &w[1].0 {
+                CTok::Ident(name) => {
+                    if kw == "record" || kw == "enum" || kw == "alias" {
+                        type_names.insert(name.clone());
+                    } else if kw == "fn" || kw == "tool" {
+                        defined_fns.insert(clear_ident_to_dense(name, false, false));
+                    }
+                }
+                CTok::RawIdent(name) => {
+                    if kw == "record" || kw == "enum" || kw == "alias" {
+                        type_names.insert(name.clone());
+                    } else if kw == "fn" || kw == "tool" {
+                        defined_fns.insert(name.clone());
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2968,9 +2980,10 @@ impl ClearParser {
                         args.push(self.parse_expr()?);
                         self.eat(&CTok::Comma);
                     }
+                    let dense_candidate = clear_ident_to_dense(&raw_name, is_raw, false);
                     if !is_raw
-                        && !self.defined_fns.contains(&raw_name)
-                        && !self.scopes.iter().any(|s| s.contains(&raw_name))
+                        && !self.defined_fns.contains(&dense_candidate)
+                        && !self.scopes.iter().any(|s| s.contains(&dense_candidate))
                         && let Some(sugar) = self.desugar_free_call(&raw_name, &args, um)
                     {
                         return Ok(sugar);

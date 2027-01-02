@@ -1869,7 +1869,7 @@ impl<'a> FnEmitter<'a> {
                         | "min" | "max" | "clamp" | "mod" | "sqrt" | "log" | "log10" | "log2"
                         | "exp" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2"
                         | "pow" | "pi" | "tau" | "e" => Some(RustTy::Num),
-                        "spl" => Some(RustTy::List(Box::new(RustTy::Text))),
+                        "spl" | "chars" => Some(RustTy::List(Box::new(RustTy::Text))),
                         "range" | "rng" => Some(RustTy::List(Box::new(RustTy::Num))),
                         "hd" | "at" if !args.is_empty() => {
                             match self.infer_quick_expr_ty(&args[0], local_env) {
@@ -4816,6 +4816,16 @@ impl<'a> FnEmitter<'a> {
                     return Err(unsupported("lwr_non_text"));
                 }
                 Ok((format!("({a}).to_lowercase()"), RustTy::Text))
+            }
+            ("chars", 1) => {
+                let (s, st) = self.emit_expr(&args[0], false)?;
+                if st != RustTy::Text {
+                    return Err(unsupported("chars_non_text"));
+                }
+                Ok((
+                    format!("({s}).chars().map(|c| c.to_string()).collect::<Vec<String>>()"),
+                    RustTy::List(Box::new(RustTy::Text)),
+                ))
             }
             ("spl", 2) => {
                 let (s, st) = self.emit_expr(&args[0], false)?;

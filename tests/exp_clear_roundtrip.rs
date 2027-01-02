@@ -689,4 +689,42 @@ fn main() -> text /io {
         String::from_utf8_lossy(&fmt_out.stdout)
     );
     assert_eq!(String::from_utf8_lossy(&run_dense.stdout).trim(), expected);
+
+    // 3. Raw-escaped `fn `ilo-sw-helper`` must not collide with lifted helper, and
+    //    `ilo build --rs` must compile variable-prefix Unicode `starts_with` cleanly.
+    let rs_sw_path = td.path().join("rs_sw.iloc");
+    std::fs::write(
+        &rs_sw_path,
+        concat!(
+            "fn `ilo-sw-helper`(x: num) -> num { x + 1 }\n",
+            "fn main() -> text {\n",
+            "  let p = \"é\";\n",
+            "  let ok = \"éx\".starts_with(p);\n",
+            "  let no = \"ex\".starts_with(p);\n",
+            "  let n = `ilo-sw-helper`(41);\n",
+            "  if ok && !no { n.to_str() } else { \"bad\" }\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let rs_bin = td.path().join("rs_sw_bin");
+    let build_rs = Command::new(ilo_bin())
+        .args([
+            "build",
+            "--rs",
+            rs_sw_path.to_str().unwrap(),
+            "-o",
+            rs_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_rs.status.success(),
+        "ilo build --rs variable starts_with failed:\n{}\n{}",
+        String::from_utf8_lossy(&build_rs.stdout),
+        String::from_utf8_lossy(&build_rs.stderr)
+    );
+    let run_rs = Command::new(&rs_bin).output().unwrap();
+    assert!(run_rs.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_rs.stdout).trim(), "42");
 }
