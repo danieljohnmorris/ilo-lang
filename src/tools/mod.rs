@@ -1,12 +1,43 @@
 pub mod http_provider;
+pub mod mcp_bridge;
 #[cfg(feature = "tools")]
 pub mod mcp_client;
 #[cfg(feature = "tools")]
 pub mod mcp_provider;
 
 use crate::interpreter::Value;
+use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+
+std::thread_local! {
+    static ACTIVE_TOOL_PROVIDER: RefCell<Option<Arc<dyn ToolProvider>>> = const { RefCell::new(None) };
+}
+
+/// RAII guard restoring the previous thread-local `ToolProvider` on drop.
+/// Ensures `defer`-delegated functions and tree-bridged HOF callbacks inherit
+/// the active Verified Code Mode provider (allowlist, call budget, audit log).
+pub struct ActiveToolProviderGuard {
+    prev: Option<Arc<dyn ToolProvider>>,
+}
+
+impl Drop for ActiveToolProviderGuard {
+    fn drop(&mut self) {
+        ACTIVE_TOOL_PROVIDER.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+pub fn enter_active_tool_provider(provider: Arc<dyn ToolProvider>) -> ActiveToolProviderGuard {
+    let prev = ACTIVE_TOOL_PROVIDER.with(|cell| cell.borrow_mut().replace(provider));
+    ActiveToolProviderGuard { prev }
+}
+
+pub fn active_tool_provider() -> Option<Arc<dyn ToolProvider>> {
+    ACTIVE_TOOL_PROVIDER.with(|cell| cell.borrow().clone())
+}
 
 #[derive(Debug, thiserror::Error)]
 #[allow(dead_code)] // variants used when `tools` feature is enabled
@@ -19,6 +50,10 @@ pub enum ToolError {
     Json(String, String),
     #[error("timeout calling tool '{0}'")]
     Timeout(String),
+    #[error("tool policy denied: {0}")]
+    PolicyDenied(String),
+    #[error("tool call budget exceeded: {0}")]
+    BudgetExceeded(String),
 }
 
 #[allow(dead_code)] // method used when `tools` feature is enabled
@@ -28,6 +63,19 @@ pub trait ToolProvider: Send + Sync {
         name: &str,
         args: Vec<Value>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ToolError>> + Send + '_>>;
+
+    /// Optional synchronous fast path used by `McpBridgeProvider` so Verified
+    /// Code Mode runs in default builds without requiring a tokio runtime.
+    fn call_sync(&self, _name: &str, _args: Vec<Value>) -> Option<Result<Value, ToolError>> {
+        None
+    }
+
+    /// Whether detached fire-and-forget `spawn` must be rejected while this
+    /// provider is active (true for Verified Code Mode / `McpBridgeProvider`,
+    /// where detached threads cannot be awaited before receipt minting).
+    fn disallow_detached_spawn(&self) -> bool {
+        false
+    }
 }
 
 #[allow(dead_code)] // used in tests and when the tools feature is enabled
