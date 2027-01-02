@@ -1,6 +1,6 @@
 # ilo v2.0.0 Handoff
 
-Updated: 2026-12-30
+Updated: 2027-01-02
 Active repo: `/Users/dan/code/future-of-agents/ilo-v26.13-work` (`main`, clean worktree)
 Untouched checkout: `/Users/dan/code/future-of-agents/ilo` (`experiment/compact-spec` @ `69565d44`, 54 uncommitted files — left untouched; `bench/JOURNEY.md` and `bench/MANIFESTO-METRIC.md` are already present in `ilo-v26.13-work/bench/`).
 Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/comparators/emery-cars/ilo/`
@@ -31,6 +31,11 @@ Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/compa
 - **PR #856 (`84ef9405`)**: `docs(bench): add iloBench v2 harness, results report, and update HANDOFF`
 - **PR #857 (`b6ac4915`)**: `feat(clear,aot): support direct .iloc build, fix dense closure fmt, fix AOT List/sum parity, and dead-strip fast AOT linking`
 - **PR #858 (`c919c960`)**: `feat(vm,cranelift): native OP_RDIN/OP_RDINL/OP_DEFAULT_ON_ERR/OP_FMT and v2 multi-model & AOT benchmarks`
+- **PR #859 (`98880e79`)**: `feat(clear,fmt): method-chaining pipelines, unified ?? coalescing, trimmed clear-spec.md (1,311 tokens), and v3 iloBench v2 results`
+- **PR #860 (`24d727f1`)**: `feat(mcp-bridge): Verified Code Mode CLI (ilo mcp-bridge stub, --mcp-manifest, fail-closed --allow-tool, --max-tool-calls, deterministic mocks, live stdio JSON-RPC 2.0, and secret-scrubbed HMAC receipts)`
+- **PR #863 (`2d12774b`)**: `feat(capsule): first-class verifiable wire capsules (ilo pack, ilo verify-capsule, ilo exec --capsule, lossless roundtrip dense canonicalization, anti-lie AST capability re-derivation, least-privilege cap intersection)`
+- **PR #864 (`ba95b8bd`)**: `feat(aot,rs): native Cranelift HOF closure trampolines (zero AST blob), native mget-or, and --rs fmt/sort_by`
+- **Phase 5 (`feat/agent-exec-3axis-bench`)**: 3-Axis Agent Execution Benchmark (`bench/agent_exec_bench/` + `bench/results/agent-exec-3axis-report.md`) + dangling-symlink `--rw-dir` containment hardening in `src/caps.rs`
 
 ## Benchmarks
 
@@ -55,9 +60,13 @@ Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/compa
     - `agy_helium` v3: **6/6 first-pass** (`0.00` repairs), median source `o200k_base` **`379` (-42%, matching dense `.@` and beating TS/PHP/Rust/Go/Zig)**, avg emitted `T5` **`972` (-78%, beating TS/Rust/PHP/Go)**, `csv_etl` `T6` dropped `2,190 → 1,165` (-47%; suite avg `T6=2,016` vs `1,876` v2 / `5,181` initial).
     - `agy_hydrogen` v3: median source `o200k_base` dropped `466.5 → 378.5` (-19%), `csv_etl` `T6` `3,009 → 1,720` (-43%), `5/6` verified (1 `agy` double-JSON wrapper on `finance_invoice`).
   - **Multi-model confirmation (`clear-spec.md` v2, 4 models, 24 jobs)**: **23/24 (95.8%) verified, 21/24 (87.5%) first-pass**: `agy_helium` 6/6, `agy_hydrogen` 6/6, `spark3_qwen4` 6/6 (4/6 first-pass), `spark1_nemochonk` 5/6 first-pass (`o200k=355`, `T6=1,150`).
-  - **Native speed across all 6 domains (`n=9` median, exact stdout verified, post native `OP_RDIN`/`OP_RDINL`/`OP_DEFAULT_ON_ERR`/`OP_FMT`)**:
-    - **`ilo build --rs`**: **6/6 domains at `1.90 ms` suite median** — beats hand-generated **Zig (`2.00 ms`)**, **Rust (`2.15 ms`)**, and **Go (`2.76 ms`)** on suite median.
-    - **`ilo build` (Cranelift AOT, zero `rustc`)**: **6/6 domains at `1.93 ms` suite median** (`1.65–2.31 ms`, **`652–730 KB` / `708 KB` median** on non-HOF CLI programs — down from `13.9 MB` / `5.55 ms`), beating **Zig (`2.00 ms`)**, **Rust (`2.15 ms`)**, **Go (`2.76 ms`)**, and **Python (`17.71 ms`, `9.2×` slower)** on the 6-domain suite median with **zero `rustc` toolchain**.
+  - **Native speed across all 6 domains (`n=9` median, exact stdout verified, post PR #864 native Cranelift HOF closure trampolines + native `mget-or` + `--rs` `fmt`/`sort_by`)**:
+    - **`ilo build --rs`**: **6/6 v2 AND 6/6 v3 (12/12) domains at `1.77 ms` suite median** (`500–541 KB`) — beats hand-generated **Zig (`2.12 ms`)**, **Rust (`2.22 ms`)**, **Go (`3.07 ms`)**, and **Python (`16.70 ms`, `9.4×` faster)**.
+    - **`ilo build` (Cranelift AOT, zero `rustc`)**: **6/6 domains at `1.88 ms` suite median** (`1.66–2.28 ms`, **`652–768 KB` across ALL 6/6 domains including HOF closures `csv_etl` `729 KB` & `voxel_car_mini` `707 KB`** — down from `5.6–5.9 MB`), beating **Zig (`2.12 ms`)**, **Rust (`2.22 ms`)**, **Go (`3.07 ms`)**, and **Python (`16.70 ms`, `8.9×` faster)** with **zero `rustc` toolchain**.
+- **3-Axis Agent Execution Benchmark (`bench/agent_exec_bench/`)** — full report in `bench/results/agent-exec-3axis-report.md`:
+  - **Axis 1 (Sandboxed End-to-End Latency, `n=15` median)**: `ilo exec --capsule` **`3.82 ms`** (`2.68 KB` capsule, zero-trust HMAC + AST re-derivation + least-privilege sandbox), `ilo verify-capsule` **`3.86 ms`**, Verified Code Mode 3-tool composition + HMAC receipt **`4.10 ms`**, `ilo run --sandbox` **`4.11 ms`** — **3.0–7.6× faster** than real macOS `sandbox-exec`-wrapped Bash (`12.23 ms`), Ruby (`15.38 ms`), Python (`21.55 ms`), and Node (`31.32 ms`), and **3.5× faster than naked Python (`14.29 ms`)**; zero-`rustc` Cranelift AOT compiles in `54.03 ms` (`2.2×` faster than Go, `2.7×` faster than Rust) and executes in `1.87 ms`.
+  - **Axis 2 (Amortized Billed Tokens per Verified Task, `agy_helium`)**: `ilo_clear` v3 hits **6/6 first-pass (0.00 repairs)**, `T5 = 972` (beating TS/Rust/PHP/Go/Zig), `3,119` billed tokens/task at `N = 10` (`3,001` at `N = 100`, within `6.6%` of Go and `3.9×` cheaper than Zig).
+  - **Axis 3 (Adversarial Containment, 10 Live Payloads)**: **10/10 blocked natively by `ilo` (`3.69–4.50 ms` for runtime/capsule gates, `35.65 ms` for `ilo diff --base HEAD`)** with zero containers (and caught + fixed a real dangling-symlink `--rw-dir` escape in `src/caps.rs`).
 
 ## Ecosystem / Playground (Deferred — On Hold Until Requested)
 

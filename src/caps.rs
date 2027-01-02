@@ -635,35 +635,64 @@ fn normalize_path_for_caps(raw: &str) -> Option<std::path::PathBuf> {
     };
 
     // Pass 1: lexical normalization to collapse `..` and `.` before probing disk.
-    let lexical = lexically_normalize(&abs);
+    let mut current = lexically_normalize(&abs);
 
-    // Pass 2: walk up to the deepest existing ancestor and canonicalize symlinks.
-    let mut probe = lexical.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let resolved = loop {
-        if let Ok(canon) = std::fs::canonicalize(probe) {
-            let mut full = canon;
-            for seg in tail.into_iter().rev() {
-                full.push(seg);
+    // Pass 2: walk up to the deepest existing ancestor and canonicalize symlinks,
+    // explicitly following dangling symlinks (up to 32 hops) so a dangling symlink
+    // inside `--rw-dir` pointing to a non-existent file outside `--rw-dir` cannot
+    // escape the sandbox when `wr` creates the target file.
+    for _hop in 0..32 {
+        let mut probe = current.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut followed_dangling: Option<std::path::PathBuf> = None;
+        let resolved = loop {
+            if let Ok(canon) = std::fs::canonicalize(probe) {
+                let mut full = canon;
+                for seg in tail.into_iter().rev() {
+                    full.push(seg);
+                }
+                break Some(lexically_normalize(&full));
             }
-            break lexically_normalize(&full);
-        }
-        match (probe.parent(), probe.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name.to_os_string());
-                probe = parent;
+            if let Ok(meta) = std::fs::symlink_metadata(probe)
+                && meta.file_type().is_symlink()
+            {
+                let link_target = std::fs::read_link(probe).ok()?;
+                let next_base = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    probe.parent()?.join(link_target)
+                };
+                let mut next = next_base;
+                for seg in tail.into_iter().rev() {
+                    next.push(seg);
+                }
+                followed_dangling = Some(lexically_normalize(&next));
+                break None;
             }
-            _ => break lexical,
+            match (probe.parent(), probe.file_name()) {
+                (Some(parent), Some(name)) => {
+                    tail.push(name.to_os_string());
+                    probe = parent;
+                }
+                _ => break Some(current.clone()),
+            }
+        };
+        if let Some(next_path) = followed_dangling {
+            current = next_path;
+            continue;
         }
-    };
-    // Reject any residual `..` component.
-    if resolved
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
+        let final_path = resolved?;
+        // Reject any residual `..` component.
+        if final_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return None;
+        }
+        return Some(final_path);
     }
-    Some(resolved)
+    // Symlink hop limit exceeded (cycle or excessive indirection) -> fail closed.
+    None
 }
 
 fn lexically_normalize(path: &std::path::Path) -> std::path::PathBuf {
@@ -1027,5 +1056,53 @@ mod tests {
             env: Policy::List(vec!["*".to_owned()]),
         };
         assert!(caps.check_env("*").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_write_escape_and_symlink_cycle_are_blocked() {
+        let td = tempfile::TempDir::new().unwrap();
+        let safe = td.path().join("safe");
+        let outside = td.path().join("outside");
+        std::fs::create_dir(&safe).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+
+        let outside_target = outside.join("nonexistent.txt");
+        let escape_link = safe.join("escape_link.txt");
+        std::os::unix::fs::symlink(&outside_target, &escape_link).unwrap();
+
+        let caps = Caps::from_cli_flags_with_dirs(
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(safe.to_str().unwrap()),
+        );
+        // Writing to a normal file inside `safe` is allowed.
+        assert!(
+            caps.check_write(safe.join("ok.txt").to_str().unwrap())
+                .is_ok()
+        );
+        // Writing through a dangling symlink pointing outside `safe` MUST fail closed.
+        assert!(
+            caps.check_write(escape_link.to_str().unwrap()).is_err(),
+            "dangling symlink escaping --rw-dir MUST be denied"
+        );
+
+        // Cyclic symlink loop MUST fail closed.
+        let loop_a = safe.join("loop_a");
+        let loop_b = safe.join("loop_b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        assert!(
+            caps.check_write(loop_a.to_str().unwrap()).is_err(),
+            "cyclic symlink MUST fail closed"
+        );
     }
 }
