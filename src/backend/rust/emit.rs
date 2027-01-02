@@ -837,6 +837,103 @@ fn __ilo_fmt2(val: f64, digits_f: f64) -> String {
     format!("{:.*}", digits, val)
 }
 
+enum __IloFmtArg {
+    Num(f64),
+    Text(String),
+}
+
+impl __IloFmtArg {
+    fn as_text(&self) -> String {
+        match self {
+            __IloFmtArg::Num(n) => n.ilo_fmt(),
+            __IloFmtArg::Text(s) => s.clone(),
+        }
+    }
+}
+
+fn __ilo_fmt(template: &str, args: &[__IloFmtArg]) -> String {
+    let mut result = String::with_capacity(template.len());
+    let mut arg_idx = 0usize;
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '{' && matches!(chars.peek(), Some('}') | Some(':') | Some('.')) {
+            let mut spec = String::from("{");
+            let mut terminated = false;
+            for sc in chars.by_ref() {
+                spec.push(sc);
+                if sc == '}' {
+                    terminated = true;
+                    break;
+                }
+            }
+            if !terminated {
+                result.push_str(&spec);
+                continue;
+            }
+            if spec == "{}" {
+                if arg_idx < args.len() {
+                    result.push_str(&args[arg_idx].as_text());
+                    arg_idx += 1;
+                } else {
+                    result.push_str("{}");
+                }
+                continue;
+            }
+            let inner = &spec[1..spec.len() - 1];
+            let inner = inner.strip_prefix(':').unwrap_or(inner);
+            if arg_idx >= args.len() {
+                eprintln!("runtime error[ILO-R009]: fmt template spec `{spec}` has no matching value arg");
+                std::process::exit(1);
+            }
+            let arg = &args[arg_idx];
+            arg_idx += 1;
+            if let Some(prec_s) = inner.strip_prefix('.').and_then(|s| s.strip_suffix('f'))
+                && let Ok(prec) = prec_s.parse::<usize>()
+            {
+                let v = match arg {
+                    __IloFmtArg::Num(n) => *n,
+                    __IloFmtArg::Text(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+                };
+                result.push_str(&format!("{:.*}", prec.min(20), v));
+            } else if let Some(w_s) = inner.strip_prefix('<')
+                && let Ok(w) = w_s.parse::<usize>()
+            {
+                let s = arg.as_text();
+                let len = s.chars().count();
+                result.push_str(&s);
+                for _ in len..w {
+                    result.push(' ');
+                }
+            } else if let Some(w_s) = inner.strip_suffix('d')
+                && let Ok(w) = w_s.parse::<usize>()
+            {
+                let s = match arg {
+                    __IloFmtArg::Num(n) => format!("{}", n.trunc() as i64),
+                    __IloFmtArg::Text(t) => t.clone(),
+                };
+                let len = s.chars().count();
+                for _ in len..w {
+                    result.push(' ');
+                }
+                result.push_str(&s);
+            } else if let Ok(w) = inner.parse::<usize>() {
+                let s = arg.as_text();
+                let len = s.chars().count();
+                for _ in len..w {
+                    result.push(' ');
+                }
+                result.push_str(&s);
+            } else {
+                eprintln!("runtime error[ILO-R009]: fmt: unsupported placeholder spec `{spec}`");
+                std::process::exit(1);
+            }
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
 #[inline(always)]
 fn __ilo_range(a: f64, b: f64) -> Vec<f64> {
     if !a.is_finite() || !b.is_finite() || a.fract() != 0.0 || b.fract() != 0.0 {
@@ -1861,7 +1958,7 @@ impl<'a> FnEmitter<'a> {
                     Some(sig.ret.clone())
                 } else {
                     match function.as_str() {
-                        "str" | "trm" | "upr" | "lwr" | "cat" | "rpl" | "fmt2" => {
+                        "str" | "trm" | "upr" | "lwr" | "cat" | "rpl" | "fmt" | "fmt2" => {
                             Some(RustTy::Text)
                         }
                         "has" | "mhas" | "within" => Some(RustTy::Bool),
@@ -4979,6 +5076,54 @@ impl<'a> FnEmitter<'a> {
                     _ => Err(unsupported("srt_unsupported")),
                 }
             }
+            ("srt", 2) => {
+                let (fname, sig, cap_lets, cap_args, xs_code, elem_ty) =
+                    if self.hof_needs_item_types(&args[0], 1) {
+                        let (xs_code, xs_ty) = self.emit_expr(&args[1], false)?;
+                        let RustTy::List(inner) = xs_ty else {
+                            return Err(unsupported("srt_non_list"));
+                        };
+                        let elem_ty = *inner;
+                        let (fname, sig, cap_lets, cap_args) =
+                            self.resolve_hof_callback(&args[0], 1, &[Some(elem_ty.clone())])?;
+                        (fname, sig, cap_lets, cap_args, xs_code, elem_ty)
+                    } else {
+                        let (fname, sig, cap_lets, cap_args) =
+                            self.resolve_hof_callback(&args[0], 1, &[])?;
+                        let elem_hint = RustTy::List(Box::new(sig.params[0].1.clone()));
+                        let (xs_code, xs_ty) =
+                            self.emit_expr_hint(&args[1], false, Some(&elem_hint))?;
+                        let elem_ty = match xs_ty {
+                            RustTy::List(inner) => *inner,
+                            RustTy::ListUnknown => sig.params[0].1.clone(),
+                            _ => return Err(unsupported("srt_non_list")),
+                        };
+                        (fname, sig, cap_lets, cap_args, xs_code, elem_ty)
+                    };
+                let item_var = self.fresh_tmp("item");
+                let pairs_var = self.fresh_tmp("pairs");
+                let mut call_args = Vec::new();
+                if sig.uses_io {
+                    call_args.push("__ilo_out".to_string());
+                }
+                let item_expr = if elem_ty.is_copy() {
+                    coerce_expr(item_var.clone(), &elem_ty, &sig.params[0].1)?
+                } else {
+                    coerce_expr(format!("{item_var}.clone()"), &elem_ty, &sig.params[0].1)?
+                };
+                call_args.push(item_expr);
+                call_args.extend(cap_args);
+                let cmp_expr = match sig.ret {
+                    RustTy::Num => "a.0.total_cmp(&b.0)",
+                    RustTy::Int | RustTy::Text | RustTy::Bool => "a.0.cmp(&b.0)",
+                    _ => return Err(unsupported("srt_key_unsupported")),
+                };
+                let code = format!(
+                    "{{ {cap_lets}let mut {pairs_var} = Vec::new(); for {item_var} in (&({xs_code})).iter() {{ let {item_var} = (*{item_var}).clone(); let __k = {fname}({}); {pairs_var}.push((__k, {item_var})); }} {pairs_var}.sort_by(|a, b| {cmp_expr}); {pairs_var}.into_iter().map(|(_, v)| v).collect::<Vec<_>>() }}",
+                    call_args.join(", ")
+                );
+                Ok((code, RustTy::List(Box::new(elem_ty))))
+            }
             ("take", 2) => {
                 let n = self.emit_f64_arg(&args[0])?;
                 let (xs, xst) = self.emit_expr(&args[1], false)?;
@@ -5327,6 +5472,28 @@ impl<'a> FnEmitter<'a> {
                 let val = self.emit_f64_arg(&args[0])?;
                 let dec = self.emit_f64_arg(&args[1])?;
                 Ok((format!("__ilo_fmt2({val}, {dec})"), RustTy::Text))
+            }
+            ("fmt", n) if n >= 1 => {
+                let (tpl_code, tpl_ty) = self.emit_expr(&args[0], false)?;
+                if tpl_ty != RustTy::Text {
+                    return Err(unsupported("fmt_non_text_template"));
+                }
+                let mut fmt_args = Vec::with_capacity(n - 1);
+                for arg in &args[1..] {
+                    let (ac, aty) = self.emit_expr(arg, false)?;
+                    match aty {
+                        RustTy::Num => fmt_args.push(format!("__IloFmtArg::Num({ac})")),
+                        RustTy::Int => fmt_args.push(format!("__IloFmtArg::Num(({ac}) as f64)")),
+                        _ => fmt_args.push(format!("__IloFmtArg::Text(({ac}).ilo_fmt())")),
+                    }
+                }
+                Ok((
+                    format!(
+                        "__ilo_fmt(({tpl_code}).as_str(), &[{}])",
+                        fmt_args.join(", ")
+                    ),
+                    RustTy::Text,
+                ))
             }
             ("slc", 3) => {
                 let (col, cty) = self.emit_expr_hint(&args[0], false, expected)?;
