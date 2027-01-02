@@ -5551,12 +5551,15 @@ impl<'a> FnEmitter<'a> {
                     match aty {
                         RustTy::Num => fmt_args.push(format!("__IloFmtArg::Num({ac})")),
                         RustTy::Int => fmt_args.push(format!("__IloFmtArg::Num(({ac}) as f64)")),
-                        RustTy::ListUnknown => {
-                            fmt_args.push("__IloFmtArg::Text(\"[]\".to_string())".to_string())
-                        }
-                        RustTy::MapUnknown => {
-                            fmt_args.push("__IloFmtArg::Text(\"{}\".to_string())".to_string())
-                        }
+                        RustTy::ListUnknown => fmt_args.push(format!(
+                            "{{ let __v: Vec<f64> = {ac}; __IloFmtArg::Text(__v.ilo_fmt()) }}"
+                        )),
+                        RustTy::MapUnknown => fmt_args.push(format!(
+                            "{{ let __m: std::collections::BTreeMap<String, f64> = {ac}; __IloFmtArg::Text(__m.ilo_fmt()) }}"
+                        )),
+                        RustTy::NilUnknown => fmt_args.push(format!(
+                            "{{ let __o: Option<f64> = {ac}; __IloFmtArg::Text(__o.ilo_fmt()) }}"
+                        )),
                         _ => fmt_args.push(format!("__IloFmtArg::Text(({ac}).ilo_fmt())")),
                     }
                 }
