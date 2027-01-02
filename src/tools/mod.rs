@@ -69,6 +69,13 @@ pub trait ToolProvider: Send + Sync {
     fn call_sync(&self, _name: &str, _args: Vec<Value>) -> Option<Result<Value, ToolError>> {
         None
     }
+
+    /// Whether detached fire-and-forget `spawn` must be rejected while this
+    /// provider is active (true for Verified Code Mode / `McpBridgeProvider`,
+    /// where detached threads cannot be awaited before receipt minting).
+    fn disallow_detached_spawn(&self) -> bool {
+        false
+    }
 }
 
 #[allow(dead_code)] // used in tests and when the tools feature is enabled

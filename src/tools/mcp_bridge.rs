@@ -956,6 +956,10 @@ impl ToolProvider for McpBridgeProvider {
     fn call_sync(&self, name: &str, args: Vec<Value>) -> Option<Result<Value, ToolError>> {
         Some(self.execute_sync(name, args))
     }
+
+    fn disallow_detached_spawn(&self) -> bool {
+        true
+    }
 }
 
 /// Parse comma-separated `--allow-tool` values into a set.

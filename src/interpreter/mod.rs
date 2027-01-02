@@ -5652,7 +5652,15 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
         if let Err(msg) = env.caps.check_spawn() {
             return Err(RuntimeError::new("ILO-CAP-001", msg));
         }
-        if env.tool_provider.is_some() || crate::tools::active_tool_provider().is_some() {
+        let active_provider = env
+            .tool_provider
+            .as_ref()
+            .cloned()
+            .or_else(crate::tools::active_tool_provider);
+        if active_provider
+            .as_ref()
+            .is_some_and(|p| p.disallow_detached_spawn())
+        {
             return Err(RuntimeError::new(
                 "ILO-R098",
                 "spawn is not permitted during an active MCP bridge session; use par-map for bounded parallel calls",
