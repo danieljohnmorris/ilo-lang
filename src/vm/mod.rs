@@ -9353,11 +9353,15 @@ pub fn run_with_tools(
 /// Run a compiled program with a synchronous `ToolProvider` (such as
 /// `McpBridgeProvider`) AND an active `Caps` sandbox policy in any build
 /// configuration (no `tokio` runtime required).
+///
+/// Installs both `enter_active_caps` and `enter_active_tool_provider` TLS
+/// guards so `defer`-delegated functions and tree-bridged HOF callbacks
+/// enforce the exact same allowlist, budget, and audit log.
 pub fn run_with_sync_tools_and_caps(
     compiled: &CompiledProgram,
     func_name: Option<&str>,
     args: Vec<Value>,
-    provider: &dyn crate::tools::ToolProvider,
+    provider: Arc<dyn crate::tools::ToolProvider>,
     caps: Arc<Caps>,
 ) -> Result<Value, VmRuntimeError> {
     let target = match func_name {
@@ -9385,7 +9389,8 @@ pub fn run_with_sync_tools_and_caps(
     })?;
     check_entry_arity(compiled, func_idx, &target, args.len())?;
     let _caps_guard = crate::caps::enter_active_caps(caps.clone());
-    VM::new_with_sync_tools_and_caps(compiled, provider, caps).call(func_idx, args)
+    let _tool_guard = crate::tools::enter_active_tool_provider(provider.clone());
+    VM::new_with_sync_tools_and_caps(compiled, provider.as_ref(), caps).call(func_idx, args)
 }
 
 /// Run a compiled program with a per-statement trace callback (ILO-343).

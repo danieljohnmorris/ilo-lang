@@ -83,6 +83,8 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdout_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observations_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub def_sig_hashes: Option<BTreeMap<String, String>>,
@@ -109,7 +111,10 @@ pub struct RunReceiptExtras {
     pub tool_calls_digest: Option<String>,
     pub verdict: Option<String>,
     pub exit_code: Option<i32>,
-    pub stdout_sha256: Option<String>,
+    pub result_sha256: Option<String>,
+    /// Pre-execution transitive imports digest (captured BEFORE running untrusted code
+    /// so a script with file-write access cannot swap its own source/imports mid-run).
+    pub pre_exec_imports_digest: Option<Option<String>>,
 }
 
 /// Inputs collected during a passing `ilo check` run to mint a signed receipt.
@@ -418,6 +423,9 @@ fn payload_value(receipt: &Receipt) -> Value {
     );
     if let Some(ref out) = receipt.stdout_sha256 {
         map.insert("stdout_sha256".into(), Value::from(out.clone()));
+    }
+    if let Some(ref res) = receipt.result_sha256 {
+        map.insert("result_sha256".into(), Value::from(res.clone()));
     }
     if let Some(ref hashes) = receipt.def_sig_hashes {
         map.insert("def_sig_hashes".into(), serde_json::json!(hashes));
@@ -755,6 +763,7 @@ pub fn sign_receipt_in_memory(
         strict_mode: input.strict_mode,
         engines_verified: input.engines_verified.to_vec(),
         stdout_sha256: None,
+        result_sha256: None,
         observations_sha256: None,
         def_sig_hashes: None,
         declared_effects: None,
@@ -784,7 +793,10 @@ pub fn sign_and_write_run_receipt(
         .map_err(|e| ReceiptError::verify_failed(format!("source file is not valid UTF-8: {e}")))?;
     let artefact_sha256 =
         compute_artefact_sha256_from_source_for_path(input.source_path, source_str)?;
-    let imports_digest = compute_transitive_imports_digest(input.source_path)?;
+    let imports_digest = match &extras.pre_exec_imports_digest {
+        Some(pre) => pre.clone(),
+        None => compute_transitive_imports_digest(input.source_path)?,
+    };
     let tests_digest = compute_tests_digest(input.program, input.test_transcript);
     let policy_digest = compute_policy_digest(input.caps, input.max_steps, input.strict_mode);
     let timestamp_utc = chrono::Utc::now().to_rfc3339();
@@ -801,7 +813,8 @@ pub fn sign_and_write_run_receipt(
         policy_digest,
         strict_mode: input.strict_mode,
         engines_verified: input.engines_verified.to_vec(),
-        stdout_sha256: extras.stdout_sha256.clone(),
+        stdout_sha256: None,
+        result_sha256: extras.result_sha256.clone(),
         observations_sha256: None,
         def_sig_hashes: extras.def_sig_hashes.clone(),
         declared_effects: extras.declared_effects.clone(),

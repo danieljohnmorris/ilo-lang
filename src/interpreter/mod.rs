@@ -10211,7 +10211,11 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
                     }
                 }
             }
-            if let Some(ref provider) = env.tool_provider {
+            let effective_provider = env
+                .tool_provider
+                .clone()
+                .or_else(crate::tools::active_tool_provider);
+            if let Some(ref provider) = effective_provider {
                 if let Some(sync_res) = provider.call_sync(&name, args.clone()) {
                     return match sync_res {
                         Ok(v) => Ok(v),

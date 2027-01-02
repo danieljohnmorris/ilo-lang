@@ -6912,11 +6912,12 @@ fn dispatch_run(
     // Works in all builds (no tokio/tools feature required), enforces fail-closed
     // `--allow-tool` allowlist + `--max-tool-calls` budget, and logs secret-scrubbed
     // SHA-256 tool call entries for `--receipt`.
+    let is_non_exec_mode = r.ast || r.dense || r.expanded || r.explain || r.emit.is_some();
     let bridge_active = r.bridge.mcp_manifest.is_some()
         || r.bridge.mcp_stdio.is_some()
         || r.bridge.mock_tools.is_some();
-    let mut bridge_provider: Option<tools::mcp_bridge::McpBridgeProvider> = None;
-    if bridge_active {
+    let mut bridge_provider: Option<Arc<tools::mcp_bridge::McpBridgeProvider>> = None;
+    if bridge_active && !is_non_exec_mode {
         let bridge_tools = if let Some(ref manifest_path) = r.bridge.mcp_manifest {
             match tools::mcp_bridge::parse_manifest_file(std::path::Path::new(manifest_path)) {
                 Ok(ts) => ts,
@@ -6938,23 +6939,40 @@ fn dispatch_run(
             return 1;
         };
 
-        let existing_tools: std::collections::HashSet<String> = program
+        let existing_tools: std::collections::HashMap<String, Vec<ast::Param>> = program
             .declarations
             .iter()
             .filter_map(|d| match d {
-                ast::Decl::Tool { name, .. } => Some(name.clone()),
+                ast::Decl::Tool { name, params, .. } => Some((name.clone(), params.clone())),
                 _ => None,
             })
             .collect();
+        // Reject saved in-file `tool` stubs whose parameter names, types, or order
+        // diverge from the manifest so positional args can never be miswired.
+        for mt in &bridge_tools {
+            if let Some(existing_params) = existing_tools.get(&mt.ilo_name) {
+                let mismatch = existing_params.len() != mt.ilo_params.len()
+                    || existing_params
+                        .iter()
+                        .zip(mt.ilo_params.iter())
+                        .any(|(a, b)| a.name != b.name || a.ty != b.ty);
+                if mismatch {
+                    eprintln!(
+                        "error: in-file tool '{}' signature does not match MCP manifest '{}' (expected {:?}, found {:?})",
+                        mt.ilo_name, mt.wire_name, mt.ilo_params, existing_params
+                    );
+                    return 1;
+                }
+            }
+        }
         let mut injected: Vec<ast::Decl> = tools::mcp_bridge::tool_decls(&bridge_tools)
             .into_iter()
             .filter(|d| match d {
-                ast::Decl::Tool { name, .. } => !existing_tools.contains(name),
+                ast::Decl::Tool { name, .. } => !existing_tools.contains_key(name),
                 _ => true,
             })
             .collect();
-        injected.append(&mut program.declarations);
-        program.declarations = injected;
+        program.declarations.append(&mut injected);
 
         let allowed = tools::mcp_bridge::parse_allow_tools(&r.bridge.allow_tool);
         let provider = if let Some(ref mock_path) = r.bridge.mock_tools {
@@ -6993,7 +7011,7 @@ fn dispatch_run(
                 r.bridge.max_tool_calls,
             )
         };
-        bridge_provider = Some(provider);
+        bridge_provider = Some(Arc::new(provider));
     }
 
     // MCP injection
@@ -7135,105 +7153,24 @@ fn dispatch_run(
     }
 
     // Dispatch based on mode flags
-    let exit_code = if bridge_provider.is_some() || r.bridge.receipt.is_some() {
-        let rest = &r.rest;
-        let (func_name, raw) = resolve_engine_func_name(&program, rest);
-        let run_args = parse_cli_args_typed(&program, func_name, raw);
-        if let Err(code) = check_cli_arity(&program, func_name, run_args.len(), &source, mode) {
-            return code;
-        }
-        if let Err(code) = check_cli_arg_types(&program, func_name, &run_args, &source, mode) {
-            return code;
-        }
-        let compiled = match vm::compile(&program) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("Compile error: {e}");
-                return 1;
-            }
-        };
-        let suppress = program_result_should_suppress(&program, func_name);
-        let vm_res = if let Some(ref provider) = bridge_provider {
-            vm::run_with_sync_tools_and_caps(&compiled, func_name, run_args, provider, caps.clone())
-        } else {
-            vm::run_with_caps(&compiled, func_name, run_args, caps.clone())
-        };
-        let (code, stdout_hash) = match vm_res {
-            Ok(val) => {
-                let rendered = format!("{val}");
-                print_value(&val, explicit_json, suppress);
-                (
-                    program_exit_code(&val),
-                    Some(ilo::receipt::sha256_hex(rendered.as_bytes())),
-                )
-            }
-            Err(e) => {
-                report_diagnostic(&Diagnostic::from(&e).with_source(source.to_string()), mode);
-                (1, None)
-            }
-        };
-
-        if let Some(ref receipt_path) = r.bridge.receipt {
-            if !is_file {
-                eprintln!("error: --receipt requires a source file path");
-                return 1;
-            }
-            let src_path = std::path::Path::new(source_arg);
-            let source_bytes = match std::fs::read(src_path) {
-                Ok(b) => b,
+    // Snapshot pre-execution transitive imports digest BEFORE executing any
+    // untrusted code so a script with write access cannot swap files mid-run.
+    let pre_exec_imports_digest: Option<Option<String>> =
+        if !is_non_exec_mode && r.bridge.receipt.is_some() && is_file {
+            match ilo::receipt::compute_transitive_imports_digest(std::path::Path::new(source_arg))
+            {
+                Ok(d) => Some(d),
                 Err(e) => {
-                    eprintln!(
-                        "error: failed to read source '{}' for receipt: {e}",
-                        source_arg
-                    );
+                    eprintln!("error: {e}");
                     return 1;
                 }
-            };
-            let audit = bridge_provider
-                .as_ref()
-                .map(|p| p.audit_log())
-                .unwrap_or_default();
-            let (tool_calls_count, tool_calls_digest) = bridge_provider
-                .as_ref()
-                .map(|p| {
-                    let (c, d) = p.audit_digest_and_count();
-                    (Some(c), Some(d))
-                })
-                .unwrap_or((None, None));
-            let extras = ilo::receipt::RunReceiptExtras {
-                def_sig_hashes: Some(tools::mcp_bridge::program_def_sig_hashes(&program)),
-                declared_effects: Some(tools::mcp_bridge::program_declared_effects(
-                    &program, &audit,
-                )),
-                tool_calls_count,
-                tool_calls_digest,
-                verdict: Some(if code == 0 { "pass" } else { "fail" }.to_string()),
-                exit_code: Some(code),
-                stdout_sha256: stdout_hash,
-            };
-            let engines = vec!["vm".to_string()];
-            let input = ilo::receipt::ReceiptInput {
-                source_path: src_path,
-                source_bytes: &source_bytes,
-                program: &program,
-                tests_passed: 0,
-                test_transcript: &[],
-                caps: &caps,
-                max_steps: ilo::runtime_guard::max_steps(),
-                strict_mode: r.strict,
-                engines_verified: &engines,
-            };
-            if let Err(e) = ilo::receipt::sign_and_write_run_receipt(
-                &input,
-                &extras,
-                std::path::Path::new(receipt_path),
-                r.bridge.key.as_deref().map(std::path::Path::new),
-            ) {
-                eprintln!("error: {e}");
-                return 1;
             }
-        }
-        code
+        } else {
+            None
+        };
+
+    let exit_code = if r.ast {
+        dump_ast_json(&program)
     } else if r.bench {
         let func_name = r.rest.first().map(|s| s.as_str());
         let raw = if r.rest.len() > 1 {
@@ -7281,6 +7218,104 @@ fn dispatch_run(
             codegen::fmt::format(&program, codegen::fmt::FmtMode::Expanded)
         );
         0
+    } else if bridge_provider.is_some() || r.bridge.receipt.is_some() {
+        let rest = &r.rest;
+        let (func_name, raw) = resolve_engine_func_name(&program, rest);
+        let run_args = parse_cli_args_typed(&program, func_name, raw);
+        if let Err(code) = check_cli_arity(&program, func_name, run_args.len(), &source, mode) {
+            return code;
+        }
+        if let Err(code) = check_cli_arg_types(&program, func_name, &run_args, &source, mode) {
+            return code;
+        }
+        let compiled = match vm::compile(&program) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Compile error: {e}");
+                return 1;
+            }
+        };
+        let suppress = program_result_should_suppress(&program, func_name);
+        let vm_res = if let Some(ref provider) = bridge_provider {
+            let dyn_provider: Arc<dyn tools::ToolProvider> = provider.clone();
+            vm::run_with_sync_tools_and_caps(
+                &compiled,
+                func_name,
+                run_args,
+                dyn_provider,
+                caps.clone(),
+            )
+        } else {
+            vm::run_with_caps(&compiled, func_name, run_args, caps.clone())
+        };
+        let (code, result_hash) = match vm_res {
+            Ok(val) => {
+                let rendered = format!("{val}");
+                print_value(&val, explicit_json, suppress);
+                (
+                    program_exit_code(&val),
+                    Some(ilo::receipt::sha256_hex(rendered.as_bytes())),
+                )
+            }
+            Err(e) => {
+                report_diagnostic(&Diagnostic::from(&e).with_source(source.to_string()), mode);
+                (1, None)
+            }
+        };
+
+        if let Some(ref receipt_path) = r.bridge.receipt {
+            if !is_file {
+                eprintln!("error: --receipt requires a source file path");
+                return 1;
+            }
+            let src_path = std::path::Path::new(source_arg);
+            let audit = bridge_provider
+                .as_ref()
+                .map(|p| p.audit_log())
+                .unwrap_or_default();
+            let (tool_calls_count, tool_calls_digest) = bridge_provider
+                .as_ref()
+                .map(|p| {
+                    let (c, d) = p.audit_digest_and_count();
+                    (Some(c), Some(d))
+                })
+                .unwrap_or((None, None));
+            let extras = ilo::receipt::RunReceiptExtras {
+                def_sig_hashes: Some(tools::mcp_bridge::program_def_sig_hashes(&program)),
+                declared_effects: Some(tools::mcp_bridge::program_declared_effects(
+                    &program, &audit,
+                )),
+                tool_calls_count,
+                tool_calls_digest,
+                verdict: Some(if code == 0 { "pass" } else { "fail" }.to_string()),
+                exit_code: Some(code),
+                result_sha256: result_hash,
+                pre_exec_imports_digest,
+            };
+            let engines = vec!["vm".to_string()];
+            let input = ilo::receipt::ReceiptInput {
+                source_path: src_path,
+                // Always hash the exact in-memory `source` that was parsed and executed.
+                source_bytes: source.as_bytes(),
+                program: &program,
+                tests_passed: 0,
+                test_transcript: &[],
+                caps: &caps,
+                max_steps: ilo::runtime_guard::max_steps(),
+                strict_mode: r.strict,
+                engines_verified: &engines,
+            };
+            if let Err(e) = ilo::receipt::sign_and_write_run_receipt(
+                &input,
+                &extras,
+                std::path::Path::new(receipt_path),
+                r.bridge.key.as_deref().map(std::path::Path::new),
+            ) {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+        code
     } else {
         // Execution dispatch based on engine.
         // Fail closed: when capability sandboxing or a `--max-steps` budget is

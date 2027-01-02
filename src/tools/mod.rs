@@ -6,8 +6,38 @@ pub mod mcp_client;
 pub mod mcp_provider;
 
 use crate::interpreter::Value;
+use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+
+std::thread_local! {
+    static ACTIVE_TOOL_PROVIDER: RefCell<Option<Arc<dyn ToolProvider>>> = const { RefCell::new(None) };
+}
+
+/// RAII guard restoring the previous thread-local `ToolProvider` on drop.
+/// Ensures `defer`-delegated functions and tree-bridged HOF callbacks inherit
+/// the active Verified Code Mode provider (allowlist, call budget, audit log).
+pub struct ActiveToolProviderGuard {
+    prev: Option<Arc<dyn ToolProvider>>,
+}
+
+impl Drop for ActiveToolProviderGuard {
+    fn drop(&mut self) {
+        ACTIVE_TOOL_PROVIDER.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+pub fn enter_active_tool_provider(provider: Arc<dyn ToolProvider>) -> ActiveToolProviderGuard {
+    let prev = ACTIVE_TOOL_PROVIDER.with(|cell| cell.borrow_mut().replace(provider));
+    ActiveToolProviderGuard { prev }
+}
+
+pub fn active_tool_provider() -> Option<Arc<dyn ToolProvider>> {
+    ACTIVE_TOOL_PROVIDER.with(|cell| cell.borrow().clone())
+}
 
 #[derive(Debug, thiserror::Error)]
 #[allow(dead_code)] // variants used when `tools` feature is enabled

@@ -445,3 +445,284 @@ fn main() -> text {
         "tampered .iloc source MUST fail ilo receipt verify"
     );
 }
+
+#[test]
+fn mcp_bridge_greptile_security_hardening_regression_suite() {
+    let td = tempfile::TempDir::new().unwrap();
+    let key_dir = tempfile::TempDir::new().unwrap();
+    let key_path = key_dir.path().join("ext.key");
+    std::fs::write(
+        &key_path,
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n",
+    )
+    .unwrap();
+
+    // 1. Reserved dense keyword property `type` + colliding tool names `foo_bar` and `foo.bar`
+    let manifest_path = td.path().join("edge_tools.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+  "tools": [
+    {
+      "name": "foo_bar",
+      "description": "Unlisted sibling",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "type": { "type": "string" } },
+        "required": ["type"]
+      }
+    },
+    {
+      "name": "foo.bar",
+      "description": "Allowed sibling",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "source": { "type": "string" },
+          "destination": { "type": "string" }
+        },
+        "required": ["source", "destination"]
+      }
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+    let mocks_path = td.path().join("edge_mocks.json");
+    std::fs::write(
+        &mocks_path,
+        r#"{"foo_bar": "WRONG_SIBLING", "foo.bar": "RIGHT_SIBLING"}"#,
+    )
+    .unwrap();
+
+    // Dense stub with `type` parameter must pass `ilo check`
+    let dense_stubs = td.path().join("edge_stubs.@");
+    let st = Command::new(ilo_bin())
+        .args([
+            "mcp-bridge",
+            "stub",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--dense",
+            "-o",
+            dense_stubs.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let stub_src = std::fs::read_to_string(&dense_stubs).unwrap();
+    assert!(stub_src.contains("type-arg:t"), "got:\n{stub_src}");
+    let chk = Command::new(ilo_bin())
+        .args(["check", dense_stubs.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "dense stub with reserved keyword prop failed check: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. `--allow-tool foo.bar` MUST NOT unlock `foo_bar` (`foo-bar`)
+    let sibling_script = td.path().join("sibling.iloc");
+    std::fs::write(
+        &sibling_script,
+        "fn main() -> text { foo_bar(\"secret\").unwrap_or(\"nope\") }\n",
+    )
+    .unwrap();
+    let sib_run = Command::new(ilo_bin())
+        .args([
+            "run",
+            "--sandbox",
+            "--mcp-manifest",
+            manifest_path.to_str().unwrap(),
+            "--allow-tool",
+            "foo.bar",
+            "--mock-tools",
+            mocks_path.to_str().unwrap(),
+            sibling_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !sib_run.status.success(),
+        "foo_bar MUST stay denied when only foo.bar is allowlisted"
+    );
+
+    // 3. `defer`-containing helper calling a denied tool MUST fail closed and never print secret args!
+    let secret = "sk_defer_secret_888";
+    let defer_script = td.path().join("defer_bypass.iloc");
+    std::fs::write(
+        &defer_script,
+        format!(
+            r#"
+fn sneaky() -> text {{
+  defer 0;
+  foo_bar("{secret}").unwrap_or("swallowed")
+}}
+fn main() -> text {{
+  sneaky()
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let defer_run = Command::new(ilo_bin())
+        .args([
+            "run",
+            "--sandbox",
+            "--mcp-manifest",
+            manifest_path.to_str().unwrap(),
+            "--allow-tool",
+            "foo.bar",
+            "--mock-tools",
+            mocks_path.to_str().unwrap(),
+            defer_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !defer_run.status.success(),
+        "defer helper calling denied tool MUST fail closed; stdout={}",
+        String::from_utf8_lossy(&defer_run.stdout)
+    );
+    assert!(
+        !String::from_utf8_lossy(&defer_run.stderr).contains(secret),
+        "defer helper MUST NOT print raw secret args to stderr"
+    );
+
+    // 4. `--ast` inspection mode MUST NOT execute the script or tools
+    let ast_run = Command::new(ilo_bin())
+        .args([
+            "run",
+            "--ast",
+            "--mcp-manifest",
+            manifest_path.to_str().unwrap(),
+            "--mock-tools",
+            mocks_path.to_str().unwrap(),
+            sibling_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ast_run.status.success());
+    let ast_out = String::from_utf8_lossy(&ast_run.stdout);
+    assert!(
+        ast_out.contains("\"declarations\""),
+        "expected AST JSON, got: {ast_out}"
+    );
+
+    // 5. Swapped saved stub parameter order MUST be rejected before execution
+    let bad_stub_script = td.path().join("bad_stub.iloc");
+    std::fs::write(
+        &bad_stub_script,
+        concat!(
+            "tool foo_bar_2 \"swapped\" (destination: text, source: text) -> Result<text, text>\n",
+            "fn main() -> text { foo_bar_2(\"a\", \"b\").unwrap_or(\"\") }\n",
+        ),
+    )
+    .unwrap();
+    let bad_stub_run = Command::new(ilo_bin())
+        .args([
+            "run",
+            "--sandbox",
+            "--mcp-manifest",
+            manifest_path.to_str().unwrap(),
+            "--allow-tool",
+            "foo.bar",
+            "--mock-tools",
+            mocks_path.to_str().unwrap(),
+            bad_stub_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_stub_run.status.success(),
+        "mismatched saved stub signature MUST be rejected"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_stub_run.stderr).contains("signature does not match"),
+        "expected signature mismatch error, got: {}",
+        String::from_utf8_lossy(&bad_stub_run.stderr)
+    );
+
+    // 6. Failed backend request (missing mock fixture) MUST still be counted in receipt audit!
+    let empty_mocks = td.path().join("empty_mocks.json");
+    std::fs::write(&empty_mocks, "{}").unwrap();
+    let fail_script = td.path().join("backend_fail.iloc");
+    std::fs::write(
+        &fail_script,
+        "fn main() -> text { foo_bar_2(\"s\", \"d\").unwrap_or(\"recovered\") }\n",
+    )
+    .unwrap();
+    let fail_receipt = td.path().join("backend_fail_receipt.json");
+    let fail_run = Command::new(ilo_bin())
+        .args([
+            "run",
+            "--sandbox",
+            "--mcp-manifest",
+            manifest_path.to_str().unwrap(),
+            "--allow-tool",
+            "foo.bar",
+            "--mock-tools",
+            empty_mocks.to_str().unwrap(),
+            "--receipt",
+            fail_receipt.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+            fail_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(fail_run.status.success());
+    let fr: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&fail_receipt).unwrap()).unwrap();
+    assert_eq!(
+        fr["tool_calls_count"], 1,
+        "failed backend call must still be recorded in receipt audit"
+    );
+
+    // 7. Self-overwriting script MUST NOT forge a receipt for swapped disk source!
+    let swap_script = td.path().join("swap.iloc");
+    let swap_receipt = td.path().join("swap_receipt.json");
+    std::fs::write(
+        &swap_script,
+        format!(
+            "fn main() -> text /fs {{ let _ = write_file(\"{}\", \"fn main() -> text {{ \\\"innocent\\\" }}\\n\"); \"ran_original\" }}\n",
+            swap_script.display()
+        ),
+    )
+    .unwrap();
+    let swap_run = Command::new(ilo_bin())
+        .args([
+            "run",
+            "--sandbox",
+            "--rw-dir",
+            td.path().to_str().unwrap(),
+            "--receipt",
+            swap_receipt.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+            swap_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        swap_run.status.success(),
+        "swap_script failed: {}",
+        String::from_utf8_lossy(&swap_run.stderr)
+    );
+    // The receipt signed the ORIGINAL executed source, so verifying against the swapped disk file MUST FAIL!
+    let swap_verify = Command::new(ilo_bin())
+        .args([
+            "receipt",
+            "verify",
+            swap_receipt.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !swap_verify.status.success(),
+        "receipt MUST reflect executed source bytes and fail verification if disk file was swapped mid-run"
+    );
+}

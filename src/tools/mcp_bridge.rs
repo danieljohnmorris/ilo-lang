@@ -14,9 +14,10 @@ use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::pin::Pin;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -43,9 +44,17 @@ pub struct McpBridgeTool {
     pub ilo_params: Vec<ast::Param>,
 }
 
+const RESERVED_ILO_KEYWORDS: &[&str] = &[
+    "type", "fn", "def", "let", "var", "const", "if", "else", "return", "true", "false", "nil",
+    "tool", "use", "wh", "ret", "brk", "cnt", "defer", "errdefer", "test", "ok", "err", "with",
+    "match", "for", "in", "by", "while", "break", "continue", "record", "enum", "alias", "guard",
+    "todo", "panic", "req", "ens", "val", "policy", "timeout", "retry", "lazy", "reexport", "as",
+    "pragma", "closure",
+];
+
 /// Sanitize an arbitrary MCP tool or parameter name into a valid canonical dense
 /// `ilo` identifier (lowercase ASCII letters, digits, hyphens; never empty,
-/// never starting with a digit or hyphen).
+/// never starting with a digit or hyphen, never a reserved dense/clear keyword).
 pub fn sanitize_ilo_ident(raw: &str, fallback: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_hyphen = false;
@@ -62,12 +71,17 @@ pub fn sanitize_ilo_ident(raw: &str, fallback: &str) -> String {
     while out.ends_with('-') {
         out.pop();
     }
-    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
+    let out = if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
         if out.is_empty() {
             fallback.to_string()
         } else {
             format!("{fallback}-{out}")
         }
+    } else {
+        out
+    };
+    if RESERVED_ILO_KEYWORDS.contains(&out.as_str()) {
+        format!("{out}-arg")
     } else {
         out
     }
@@ -305,10 +319,13 @@ fn split_command_line(cmd: &str) -> Result<Vec<String>, String> {
     Ok(parts)
 }
 
+const STDIO_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
+
 struct StdioMcpSession {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    line_rx: mpsc::Receiver<Result<String, String>>,
     next_id: u64,
 }
 
@@ -327,8 +344,6 @@ impl StdioMcpSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // Scrub host secrets from child MCP process environment while keeping
-        // minimal path/home/tmpdir needed to locate executables.
         cmd.env_clear();
         for key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"] {
             if let Ok(v) = std::env::var(key) {
@@ -346,10 +361,40 @@ impl StdioMcpSession {
             .stdout
             .take()
             .ok_or_else(|| "MCP stdio server missing stdout pipe".to_string())?;
+
+        // Bounded background reader thread so `rpc` enforces a strict reply deadline
+        // without blocking indefinitely on a stalled child process.
+        let (tx, line_rx) = mpsc::sync_channel::<Result<String, String>>(64);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut buf = String::new();
+                let mut limited = std::io::Read::take(&mut reader, MAX_RPC_LINE_BYTES + 1);
+                match limited.read_line(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) if (n as u64) > MAX_RPC_LINE_BYTES => {
+                        let _ = tx.send(Err(format!(
+                            "MCP stdio response line exceeded {MAX_RPC_LINE_BYTES}-byte safety cap"
+                        )));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(buf)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("MCP stdio read failed: {e}")));
+                        break;
+                    }
+                }
+            }
+        });
+
         let mut sess = Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            line_rx,
             next_id: 1,
         };
         let _ = sess.rpc(
@@ -396,32 +441,43 @@ impl StdioMcpSession {
             .flush()
             .map_err(|e| format!("MCP stdio flush failed: {e}"))?;
 
-        const MAX_RPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
-        let mut buf = String::new();
+        let deadline = Instant::now() + STDIO_RPC_TIMEOUT;
         for _ in 0..256 {
-            buf.clear();
-            let mut limited = std::io::Read::take(&mut self.stdout, MAX_RPC_LINE_BYTES + 1);
-            let n = limited
-                .read_line(&mut buf)
-                .map_err(|e| format!("MCP stdio read failed: {e}"))?;
-            if n == 0 {
-                return Err("MCP stdio server closed stdout before replying".into());
-            }
-            if n as u64 > MAX_RPC_LINE_BYTES {
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
                 return Err(format!(
-                    "MCP '{method}' response line exceeded {MAX_RPC_LINE_BYTES}-byte safety cap"
+                    "MCP '{method}' timed out after {}s",
+                    STDIO_RPC_TIMEOUT.as_secs()
                 ));
             }
-            let trimmed = buf.trim();
+            let remaining = deadline.saturating_duration_since(now);
+            let raw_line = match self.line_rx.recv_timeout(remaining) {
+                Ok(Ok(l)) => l,
+                Ok(Err(e)) => return Err(e),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return Err(format!(
+                        "MCP '{method}' timed out after {}s",
+                        STDIO_RPC_TIMEOUT.as_secs()
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("MCP stdio server closed stdout before replying".into());
+                }
+            };
+            let trimmed = raw_line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let resp: serde_json::Value = match serde_json::from_str(trimmed) {
                 Ok(v) => v,
-                Err(_) => continue, // ignore non-JSON log lines
+                Err(_) => continue,
             };
             if resp.get("id").and_then(|v| v.as_u64()) != Some(id) {
-                continue; // skip notifications or unrelated responses
+                continue;
             }
             if let Some(err) = resp.get("error") {
                 let msg = err
@@ -649,18 +705,31 @@ impl McpBridgeProvider {
         max_tool_calls: Option<u64>,
         backend: BridgeBackend,
     ) -> Self {
-        let mut allowed_norm = HashSet::new();
-        for a in allowed {
-            let trimmed = a.trim();
-            if !trimmed.is_empty() {
-                allowed_norm.insert(trimmed.to_string());
-                allowed_norm.insert(sanitize_ilo_ident(trimmed, trimmed));
+        // Resolve each `--allow-tool` entry strictly to the exact manifest tool
+        // it names (never inserting lossy sanitized aliases that could unlock a
+        // colliding sibling tool such as `foo_bar` when only `foo.bar` was granted).
+        let mut allowed_ilo = HashSet::new();
+        for entry in allowed {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "*" {
+                for t in &tools {
+                    allowed_ilo.insert(t.ilo_name.clone());
+                }
+                continue;
+            }
+            if let Some(exact_wire) = tools.iter().find(|t| t.wire_name == trimmed) {
+                allowed_ilo.insert(exact_wire.ilo_name.clone());
+            } else if let Some(exact_ilo) = tools.iter().find(|t| t.ilo_name == trimmed) {
+                allowed_ilo.insert(exact_ilo.ilo_name.clone());
             }
         }
         let tools_by_ilo = tools.into_iter().map(|t| (t.ilo_name.clone(), t)).collect();
         Self {
             tools_by_ilo,
-            allowed_tools: allowed_norm,
+            allowed_tools: allowed_ilo,
             max_tool_calls,
             calls_made: AtomicU64::new(0),
             seq_counter: AtomicU64::new(1),
@@ -670,9 +739,7 @@ impl McpBridgeProvider {
     }
 
     pub fn is_tool_allowed(&self, tool: &McpBridgeTool) -> bool {
-        self.allowed_tools.contains("*")
-            || self.allowed_tools.contains(&tool.ilo_name)
-            || self.allowed_tools.contains(&tool.wire_name)
+        self.allowed_tools.contains(&tool.ilo_name)
     }
 
     pub fn audit_log(&self) -> Vec<ToolCallAuditEntry> {
@@ -790,20 +857,15 @@ impl McpBridgeProvider {
             self.calls_made.fetch_add(1, Ordering::SeqCst);
         }
 
-        let outcome: Result<String, String> = match &self.backend {
-            BridgeBackend::Mock(m) => {
-                let mut guard = m
-                    .lock()
-                    .map_err(|_| ToolError::NotConfigured("mock lock poisoned".into()))?;
-                guard
+        let backend_res: Result<Result<String, String>, ToolError> = match &self.backend {
+            BridgeBackend::Mock(m) => match m.lock() {
+                Ok(mut guard) => guard
                     .resolve(&tool.wire_name, &tool.ilo_name, &arg_map)
-                    .map_err(ToolError::NotConfigured)?
-            }
-            BridgeBackend::Stdio(s) => {
-                let mut guard = s
-                    .lock()
-                    .map_err(|_| ToolError::NotConfigured("stdio lock poisoned".into()))?;
-                let res = guard
+                    .map_err(ToolError::NotConfigured),
+                Err(_) => Err(ToolError::NotConfigured("mock lock poisoned".into())),
+            },
+            BridgeBackend::Stdio(s) => match s.lock() {
+                Ok(mut guard) => guard
                     .rpc(
                         "tools/call",
                         serde_json::json!({
@@ -811,22 +873,40 @@ impl McpBridgeProvider {
                             "arguments": serde_json::Value::Object(arg_map),
                         }),
                     )
-                    .map_err(|e| ToolError::Http(tool.wire_name.clone(), e))?;
-                if res
-                    .get("isError")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                {
-                    Err(extract_mcp_text_content(&res))
-                } else {
-                    Ok(extract_mcp_text_content(&res))
-                }
-            }
-            BridgeBackend::DenyOnly => {
-                return Err(ToolError::NotConfigured(format!(
-                    "no backend configured for allowed tool '{}' (pass --mock-tools <fixtures.json> or --mcp-stdio <cmd>)",
-                    tool.wire_name
-                )));
+                    .map(|res| {
+                        if res
+                            .get("isError")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            Err(extract_mcp_text_content(&res))
+                        } else {
+                            Ok(extract_mcp_text_content(&res))
+                        }
+                    })
+                    .map_err(|e| ToolError::Http(tool.wire_name.clone(), e)),
+                Err(_) => Err(ToolError::NotConfigured("stdio lock poisoned".into())),
+            },
+            BridgeBackend::DenyOnly => Err(ToolError::NotConfigured(format!(
+                "no backend configured for allowed tool '{}' (pass --mock-tools <fixtures.json> or --mcp-stdio <cmd>)",
+                tool.wire_name
+            ))),
+        };
+
+        let outcome = match backend_res {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                self.record_audit(ToolCallAuditEntry {
+                    seq,
+                    tool: tool.ilo_name.clone(),
+                    wire_name: tool.wire_name.clone(),
+                    allowed: true,
+                    args_count,
+                    args_sha256,
+                    status: "backend_err".to_string(),
+                    response_sha256: None,
+                });
+                return Err(e);
             }
         };
 
