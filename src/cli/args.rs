@@ -168,6 +168,16 @@ pub enum Cmd {
     /// Verified Code Mode MCP bridge (`ilo mcp-bridge stub --manifest <tools.json>`).
     #[command(name = "mcp-bridge")]
     McpBridge(McpBridgeArgs),
+
+    /// Pack an `.iloc` or `.@` source file into a canonical verifiable wire capsule (`.ilocap.json`).
+    Pack(PackArgs),
+
+    /// Zero-trust fail-closed verification of a wire capsule (`< 5 ms` before execution).
+    #[command(name = "verify-capsule")]
+    VerifyCapsule(VerifyCapsuleArgs),
+
+    /// Verify and execute a wire capsule inside a least-privilege sandbox (`ilo exec --capsule ...`).
+    Exec(ExecArgs),
 }
 
 // ── McpBridge ─────────────────────────────────────────────────────────────────
@@ -237,6 +247,175 @@ pub struct McpBridgeRunArgs {
     /// Explicit external HMAC key path for `--receipt` (must live outside project/git dir).
     #[arg(long = "key", value_name = "PATH")]
     pub key: Option<String>,
+}
+
+// ── Wire Capsules (`pack`, `verify-capsule`, `exec --capsule`) ───────────────
+
+#[derive(Args, Debug)]
+pub struct PackArgs {
+    /// Source file (`.iloc` or `.@`) to canonicalize and pack into a wire capsule.
+    pub source: String,
+
+    /// Run `ilo prove` and embed proof verdict algebra + assumption ledger.
+    #[arg(long)]
+    pub prove: bool,
+
+    /// Solver mode for `--prove`: `auto`, `none`, or `z3`.
+    #[arg(long, default_value = "auto")]
+    pub solver: String,
+
+    /// Per-VC Z3 solver timeout in milliseconds when `--prove` is set.
+    #[arg(long = "prove-timeout-ms", default_value_t = 2000)]
+    pub prove_timeout_ms: u64,
+
+    /// Environment variable holding the HMAC-SHA256 signing key (>= 16 bytes).
+    #[arg(long = "sign-key-env", value_name = "ENV", conflicts_with = "key")]
+    pub sign_key_env: Option<String>,
+
+    /// Path to external HMAC-SHA256 signing key file (>= 16 bytes).
+    #[arg(long = "key", value_name = "PATH", conflicts_with = "sign_key_env")]
+    pub key: Option<String>,
+
+    /// Write wire capsule JSON to a file instead of stdout.
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    pub output: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct VerifyCapsuleArgs {
+    /// Path to wire capsule JSON (`.ilocap.json`).
+    pub capsule: String,
+
+    /// Environment variable holding the HMAC-SHA256 verification key.
+    #[arg(long = "sign-key-env", value_name = "ENV", conflicts_with = "key")]
+    pub sign_key_env: Option<String>,
+
+    /// Path to external HMAC-SHA256 verification key file.
+    #[arg(long = "key", value_name = "PATH", conflicts_with = "sign_key_env")]
+    pub key: Option<String>,
+
+    /// Fail closed if the capsule requires any side effects.
+    #[arg(long = "require-pure")]
+    pub require_pure: bool,
+
+    /// Comma-separated or repeatable allowlist of permitted effects (e.g. `io:stdin,io:stdout`).
+    #[arg(long = "allow-effects", value_name = "EFFECTS")]
+    pub allow_effects: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ExecArgs {
+    /// Path to wire capsule JSON (`.ilocap.json`) to verify and execute.
+    #[arg(long = "capsule", value_name = "PATH", required = true)]
+    pub capsule: String,
+
+    /// Environment variable holding the HMAC-SHA256 verification key.
+    #[arg(long = "sign-key-env", value_name = "ENV", conflicts_with = "key")]
+    pub sign_key_env: Option<String>,
+
+    /// Path to external HMAC-SHA256 verification key file.
+    #[arg(long = "key", value_name = "PATH", conflicts_with = "sign_key_env")]
+    pub key: Option<String>,
+
+    /// Fail closed if the capsule requires any side effects.
+    #[arg(long = "require-pure")]
+    pub require_pure: bool,
+
+    /// Comma-separated or repeatable allowlist of permitted effects.
+    #[arg(long = "allow-effects", value_name = "EFFECTS")]
+    pub allow_effects: Vec<String>,
+
+    /// Grant HTTP access (intersected with capsule's re-derived required effects).
+    #[arg(
+        long = "allow-http",
+        value_name = "HOSTS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "*"
+    )]
+    pub allow_http: Option<String>,
+
+    /// Grant filesystem access (intersected with capsule's re-derived required effects).
+    #[arg(
+        long = "allow-fs",
+        value_name = "PATHS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "*"
+    )]
+    pub allow_fs: Option<String>,
+
+    /// Grant network access (intersected with capsule's re-derived required effects).
+    #[arg(
+        long = "allow-net",
+        value_name = "HOSTS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "*"
+    )]
+    pub allow_net: Option<String>,
+
+    /// Grant stdin I/O (`--allow-io=stdin` or `--allow-io`).
+    #[arg(
+        long = "allow-io",
+        value_name = "TARGETS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "*"
+    )]
+    pub allow_io: Option<String>,
+
+    /// Grant file reads (path prefixes or `*`).
+    #[arg(
+        long = "allow-read",
+        value_name = "PATHS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "*"
+    )]
+    pub allow_read: Option<String>,
+
+    /// Grant file writes (path prefixes or `*`).
+    #[arg(
+        long = "allow-write",
+        value_name = "PATHS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "*"
+    )]
+    pub allow_write: Option<String>,
+
+    /// Grant read-only directory prefixes (canonicalized).
+    #[arg(long = "ro-dir", value_name = "DIRS", require_equals = true)]
+    pub ro_dir: Option<String>,
+
+    /// Grant read-write directory prefixes (canonicalized).
+    #[arg(long = "rw-dir", value_name = "DIRS", require_equals = true)]
+    pub rw_dir: Option<String>,
+
+    /// Grant environment variable access.
+    #[arg(
+        long = "allow-env",
+        value_name = "VARS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "*"
+    )]
+    pub allow_env: Option<String>,
+
+    /// Grant subprocess execution.
+    #[arg(
+        long = "allow-run",
+        value_name = "CMDS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "*"
+    )]
+    pub allow_run: Option<String>,
+
+    /// Optional function name and positional arguments passed to the capsule.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub rest: Vec<String>,
 }
 
 // ── Prove ─────────────────────────────────────────────────────────────────────

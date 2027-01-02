@@ -352,13 +352,20 @@ pub fn format(program: &Program, mode: FmtMode) -> String {
 /// test blocks, and `Decl::Use` imports, and parenthesizes nested compound
 /// call arguments so re-parsing never shifts operator/arity boundaries.
 pub fn format_for_roundtrip(program: &Program) -> String {
+    let lifted = collect_inlineable_lifted(program);
+    let mut visiting = HashSet::new();
     let mut parts = Vec::new();
     for decl in &program.declarations {
         if matches!(decl, Decl::Error { .. }) {
             continue;
         }
+        if let Decl::Function { name, .. } = decl
+            && lifted.contains_key(name.as_str())
+        {
+            continue;
+        }
         let mut out = String::new();
-        fmt_decl_roundtrip(&mut out, decl);
+        fmt_decl_roundtrip(&mut out, decl, &lifted, &mut visiting);
         if !out.is_empty() {
             parts.push(out);
         }
@@ -366,7 +373,12 @@ pub fn format_for_roundtrip(program: &Program) -> String {
     parts.join("\n")
 }
 
-fn fmt_decl_roundtrip(out: &mut String, decl: &Decl) {
+fn fmt_decl_roundtrip(
+    out: &mut String,
+    decl: &Decl,
+    lifted: &LiftedMap<'_>,
+    visiting: &mut HashSet<String>,
+) {
     match decl {
         Decl::Function {
             name,
@@ -416,15 +428,15 @@ fn fmt_decl_roundtrip(out: &mut String, decl: &Decl) {
             }
             if let Some(req) = precondition {
                 out.push_str(" req ");
-                out.push_str(&fmt_expr_rt(req));
+                out.push_str(&fmt_expr_rt(req, lifted, visiting));
             }
             if let Some(ens) = postcondition {
                 out.push_str(" ens ");
-                out.push_str(&fmt_expr_rt(ens));
+                out.push_str(&fmt_expr_rt(ens, lifted, visiting));
             }
             if !body.is_empty() {
                 out.push(';');
-                out.push_str(&fmt_body_rt(body));
+                out.push_str(&fmt_body_rt(body, lifted, visiting));
             }
         }
         Decl::Const { bindings, .. } => {
@@ -508,23 +520,31 @@ fn fmt_decl_roundtrip(out: &mut String, decl: &Decl) {
                 }
             }
         }
-        other => fmt_decl(out, other, FmtMode::Dense),
+        other => fmt_decl_ctx(out, other, FmtMode::Dense, lifted, visiting),
     }
 }
 
-fn fmt_body_rt(stmts: &[Spanned<Stmt>]) -> String {
+fn fmt_body_rt(
+    stmts: &[Spanned<Stmt>],
+    lifted: &LiftedMap<'_>,
+    visiting: &mut HashSet<String>,
+) -> String {
     stmts
         .iter()
-        .map(|s| fmt_stmt_rt(&s.node))
+        .map(|s| fmt_stmt_rt(&s.node, lifted, visiting))
         .collect::<Vec<_>>()
         .join(";")
 }
 
-fn fmt_stmt_rt(stmt: &Stmt) -> String {
+fn fmt_stmt_rt(stmt: &Stmt, lifted: &LiftedMap<'_>, visiting: &mut HashSet<String>) -> String {
     match stmt {
-        Stmt::Let { name, value } => format!("{name}={}", fmt_expr_rt(value)),
+        Stmt::Let { name, value } => format!("{name}={}", fmt_expr_rt(value, lifted, visiting)),
         Stmt::Destructure { bindings, value } => {
-            format!("{{{}}}={}", bindings.join(";"), fmt_expr_rt(value))
+            format!(
+                "{{{}}}={}",
+                bindings.join(";"),
+                fmt_expr_rt(value, lifted, visiting)
+            )
         }
         Stmt::Guard {
             condition,
@@ -537,27 +557,40 @@ fn fmt_stmt_rt(stmt: &Stmt) -> String {
             if *braceless {
                 let body_s = if body.len() == 1 {
                     if let Stmt::Expr(e) = &body[0].node {
-                        fmt_expr_rt(e)
+                        fmt_expr_rt(e, lifted, visiting)
                     } else {
-                        fmt_body_rt(body)
+                        fmt_body_rt(body, lifted, visiting)
                     }
                 } else {
-                    fmt_body_rt(body)
+                    fmt_body_rt(body, lifted, visiting)
                 };
-                format!("{neg}{} {body_s}", fmt_expr_rt(condition))
+                format!("{neg}{} {body_s}", fmt_expr_rt(condition, lifted, visiting))
             } else {
-                let main = format!("{neg}{}{{ {} }}", fmt_expr_rt(condition), fmt_body_rt(body));
+                let main = format!(
+                    "{neg}{}{{ {} }}",
+                    fmt_expr_rt(condition, lifted, visiting),
+                    fmt_body_rt(body, lifted, visiting)
+                );
                 match else_body {
-                    Some(eb) => format!("{main}{{ {} }}", fmt_body_rt(eb)),
+                    Some(eb) => format!("{main}{{ {} }}", fmt_body_rt(eb, lifted, visiting)),
                     None => main,
                 }
             }
         }
         Stmt::Match { subject, arms } => {
-            let subj = subject.as_ref().map(fmt_expr_rt).unwrap_or_default();
+            let subj = subject
+                .as_ref()
+                .map(|s| fmt_expr_rt(s, lifted, visiting))
+                .unwrap_or_default();
             let arms_s: Vec<String> = arms
                 .iter()
-                .map(|a| format!("{}:{}", fmt_pattern(&a.pattern), fmt_body_rt(&a.body)))
+                .map(|a| {
+                    format!(
+                        "{}:{}",
+                        fmt_pattern(&a.pattern),
+                        fmt_body_rt(&a.body, lifted, visiting)
+                    )
+                })
                 .collect();
             format!("?{subj}{{{}}}", arms_s.join(";"))
         }
@@ -567,8 +600,8 @@ fn fmt_stmt_rt(stmt: &Stmt) -> String {
             body,
         } => format!(
             "@{binding} {}{{ {} }}",
-            fmt_expr_rt(collection),
-            fmt_body_rt(body)
+            fmt_expr_rt(collection, lifted, visiting),
+            fmt_body_rt(body, lifted, visiting)
         ),
         Stmt::ForRange {
             binding,
@@ -579,20 +612,24 @@ fn fmt_stmt_rt(stmt: &Stmt) -> String {
         } => {
             let step_s = step
                 .as_ref()
-                .map(|s| format!(" by {}", fmt_expr_rt(s)))
+                .map(|s| format!(" by {}", fmt_expr_rt(s, lifted, visiting)))
                 .unwrap_or_default();
             format!(
                 "@{binding} {}..{}{step_s}{{ {} }}",
-                fmt_expr_rt(start),
-                fmt_expr_rt(end),
-                fmt_body_rt(body)
+                fmt_expr_rt(start, lifted, visiting),
+                fmt_expr_rt(end, lifted, visiting),
+                fmt_body_rt(body, lifted, visiting)
             )
         }
         Stmt::While { condition, body } => {
-            format!("wh {}{{ {} }}", fmt_expr_rt(condition), fmt_body_rt(body))
+            format!(
+                "wh {}{{ {} }}",
+                fmt_expr_rt(condition, lifted, visiting),
+                fmt_body_rt(body, lifted, visiting)
+            )
         }
-        Stmt::Return(e) => format!("ret {}", fmt_expr_rt(e)),
-        Stmt::Break(Some(e)) => format!("brk {}", fmt_expr_rt(e)),
+        Stmt::Return(e) => format!("ret {}", fmt_expr_rt(e, lifted, visiting)),
+        Stmt::Break(Some(e)) => format!("brk {}", fmt_expr_rt(e, lifted, visiting)),
         Stmt::Break(None) => "brk".to_string(),
         Stmt::Continue => "cnt".to_string(),
         Stmt::Defer { expr, kind } => {
@@ -600,32 +637,50 @@ fn fmt_stmt_rt(stmt: &Stmt) -> String {
                 DeferKind::Always => "defer",
                 DeferKind::OnError => "errdefer",
             };
-            format!("{kw} {}", fmt_expr_rt(expr))
+            format!("{kw} {}", fmt_expr_rt(expr, lifted, visiting))
         }
-        Stmt::Expr(e) => fmt_expr_rt(e),
+        Stmt::Expr(e) => fmt_expr_rt(e, lifted, visiting),
     }
 }
 
-fn fmt_expr_arg_rt(expr: &Expr) -> String {
+fn fmt_expr_arg_rt(expr: &Expr, lifted: &LiftedMap<'_>, visiting: &mut HashSet<String>) -> String {
     match expr {
         Expr::BinOp { .. }
         | Expr::Call { .. }
         | Expr::Ternary { .. }
         | Expr::UnaryOp { .. }
         | Expr::NilCoalesce { .. }
-        | Expr::With { .. } => format!("({})", fmt_expr_rt(expr)),
-        _ => fmt_expr_rt(expr),
+        | Expr::With { .. } => format!("({})", fmt_expr_rt(expr, lifted, visiting)),
+        _ => fmt_expr_rt(expr, lifted, visiting),
     }
 }
 
-fn fmt_expr_rt(expr: &Expr) -> String {
+fn fmt_expr_rt(expr: &Expr, lifted: &LiftedMap<'_>, visiting: &mut HashSet<String>) -> String {
     match expr {
+        Expr::Ref(name) => {
+            if let Some(&lam) = lifted.get(name.as_str())
+                && let Some(inlined) = fmt_inline_lambda(name, lam, 0, lifted, visiting)
+            {
+                return inlined;
+            }
+            name.clone()
+        }
+        Expr::MakeClosure { fn_name, captures } => {
+            if let Some(&lam) = lifted.get(fn_name.as_str())
+                && is_inlineable_closure_captures(lam, captures)
+                && let Some(inlined) =
+                    fmt_inline_lambda(fn_name, lam, captures.len(), lifted, visiting)
+            {
+                return inlined;
+            }
+            fn_name.clone()
+        }
         Expr::BinOp { op, left, right } => {
             format!(
                 "{} {} {}",
                 fmt_binop(op),
-                fmt_expr_arg_rt(left),
-                fmt_expr_arg_rt(right)
+                fmt_expr_arg_rt(left, lifted, visiting),
+                fmt_expr_arg_rt(right, lifted, visiting)
             )
         }
         Expr::Call {
@@ -642,39 +697,54 @@ fn fmt_expr_rt(expr: &Expr) -> String {
             if args.is_empty() {
                 format!("{function}{bang}()")
             } else {
-                let args_s: Vec<String> = args.iter().map(fmt_expr_arg_rt).collect();
+                let args_s: Vec<String> = args
+                    .iter()
+                    .map(|a| fmt_expr_arg_rt(a, lifted, visiting))
+                    .collect();
                 format!("{function}{bang} {}", args_s.join(" "))
             }
         }
         Expr::UnaryOp { op, operand } => match op {
-            UnaryOp::Negate => format!("- {}", fmt_expr_arg_rt(operand)),
-            UnaryOp::Not => format!("!{}", fmt_expr_arg_rt(operand)),
+            UnaryOp::Negate => format!("- {}", fmt_expr_arg_rt(operand, lifted, visiting)),
+            UnaryOp::Not => format!("!{}", fmt_expr_arg_rt(operand, lifted, visiting)),
         },
-        Expr::Ok(inner) => format!("~{}", fmt_expr_arg_rt(inner)),
-        Expr::Err(inner) => format!("^{}", fmt_expr_arg_rt(inner)),
+        Expr::Ok(inner) => format!("~{}", fmt_expr_arg_rt(inner, lifted, visiting)),
+        Expr::Err(inner) => format!("^{}", fmt_expr_arg_rt(inner, lifted, visiting)),
         Expr::Ternary {
             condition,
             then_expr,
             else_expr,
         } => format!(
             "?h {} {} {}",
-            fmt_expr_arg_rt(condition),
-            fmt_expr_arg_rt(then_expr),
-            fmt_expr_arg_rt(else_expr)
+            fmt_expr_arg_rt(condition, lifted, visiting),
+            fmt_expr_arg_rt(then_expr, lifted, visiting),
+            fmt_expr_arg_rt(else_expr, lifted, visiting)
         ),
         Expr::List(items) => {
-            let items_s: Vec<String> = items.iter().map(fmt_expr_rt).collect();
+            let items_s: Vec<String> = items
+                .iter()
+                .map(|i| fmt_expr_rt(i, lifted, visiting))
+                .collect();
             format!("[{}]", items_s.join(", "))
         }
         Expr::Match { subject, arms } => {
-            let subj = subject.as_deref().map(fmt_expr_rt).unwrap_or_default();
+            let subj = subject
+                .as_deref()
+                .map(|s| fmt_expr_rt(s, lifted, visiting))
+                .unwrap_or_default();
             let arms_s: Vec<String> = arms
                 .iter()
-                .map(|a| format!("{}:{}", fmt_pattern(&a.pattern), fmt_body_rt(&a.body)))
+                .map(|a| {
+                    format!(
+                        "{}:{}",
+                        fmt_pattern(&a.pattern),
+                        fmt_body_rt(&a.body, lifted, visiting)
+                    )
+                })
                 .collect();
             format!("?{subj}{{{}}}", arms_s.join(";"))
         }
-        other => fmt_expr(other, FmtMode::Expanded),
+        other => fmt_expr_ctx(other, FmtMode::Dense, lifted, visiting),
     }
 }
 
@@ -1285,6 +1355,7 @@ fn fmt_arm_expanded_ctx(
 // In Dense mode: operators glue to first operand (e.g. `>=sp 1000`)
 // In Expanded mode: space between operator and operand (e.g. `>= sp 1000`)
 
+#[cfg(test)]
 fn fmt_expr(expr: &Expr, mode: FmtMode) -> String {
     let empty = LiftedMap::new();
     let mut visiting = HashSet::new();

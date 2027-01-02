@@ -4361,6 +4361,22 @@ fn dispatch_cli(cli: cli::Cli, bare_has_bin: bool) -> i32 {
             ilo::output_mode::resolve_compact_json(cli.global.compact, cli.global.no_compact),
         ),
         Some(cli::Cmd::McpBridge(mb)) => mcp_bridge_cmd(mb),
+        Some(cli::Cmd::Pack(pk)) => pack_cmd(
+            pk,
+            &cli.global,
+            ilo::output_mode::resolve_compact_json(cli.global.compact, cli.global.no_compact),
+        ),
+        Some(cli::Cmd::VerifyCapsule(vc)) => verify_capsule_cmd(
+            vc,
+            cli.global.explicit_json(),
+            ilo::output_mode::resolve_compact_json(cli.global.compact, cli.global.no_compact),
+        ),
+        Some(cli::Cmd::Exec(ex)) => exec_capsule_cmd(
+            ex,
+            &cli.global,
+            cli.global.output_mode(),
+            cli.global.explicit_json(),
+        ),
 
         Some(cli::Cmd::Version) => version_cmd(cli.global.explicit_json()),
         Some(cli::Cmd::Add(a)) => std::process::exit(ilo::pkg::cmd_add(&a.package)),
@@ -6073,6 +6089,294 @@ fn mcp_bridge_cmd(args: cli::args::McpBridgeArgs) -> i32 {
                 print!("{rendered}");
             }
             0
+        }
+    }
+}
+
+fn pack_cmd(args: cli::args::PackArgs, global: &cli::Global, compact: bool) -> i32 {
+    let source = match std::fs::read_to_string(&args.source) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: failed to read '{}': {e}", args.source);
+            return 1;
+        }
+    };
+    let solver = match ilo::smt::SolverMode::parse(&args.solver) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let signing_key = match ilo::capsule::load_signing_key(
+        args.sign_key_env.as_deref(),
+        args.key.as_deref().map(std::path::Path::new),
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let cli_steps = match ilo::runtime_guard::max_steps() {
+        0 => global.max_steps.unwrap_or(0),
+        n => n,
+    };
+    let opts = ilo::capsule::PackOptions {
+        prove: args.prove,
+        solver,
+        prove_timeout_ms: args.prove_timeout_ms,
+        max_steps: cli_steps,
+        max_output_bytes: global.max_output_bytes.unwrap_or(0),
+        signing_key,
+    };
+    let capsule =
+        match ilo::capsule::pack_capsule(std::path::Path::new(&args.source), &source, &opts) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        };
+    let rendered = match serde_json::to_value(&capsule) {
+        Ok(v) => ilo::output_mode::format_json(&v, compact),
+        Err(e) => {
+            eprintln!("error: failed to serialize capsule: {e}");
+            return 1;
+        }
+    };
+    if let Some(ref out_path) = args.output {
+        if let Err(e) = std::fs::write(out_path, format!("{rendered}\n")) {
+            eprintln!("error: failed to write capsule '{}': {e}", out_path);
+            return 1;
+        }
+    } else {
+        println!("{rendered}");
+    }
+    0
+}
+
+fn verify_capsule_cmd(args: cli::args::VerifyCapsuleArgs, as_json: bool, compact: bool) -> i32 {
+    let emit_err = |code: &str, msg: String| {
+        if as_json {
+            let v = serde_json::json!({
+                "schemaVersion": ilo::capsule::CAPSULE_SCHEMA_VERSION,
+                "ok": false,
+                "code": code,
+                "error": msg,
+            });
+            println!("{}", ilo::output_mode::format_json(&v, compact));
+        } else {
+            eprintln!("error: [{code}] {msg}");
+        }
+    };
+
+    let raw = match std::fs::read_to_string(&args.capsule) {
+        Ok(s) => s,
+        Err(e) => {
+            emit_err(
+                "ILO-CAP-001",
+                format!("failed to read capsule '{}': {e}", args.capsule),
+            );
+            return 1;
+        }
+    };
+    let capsule: ilo::capsule::WireCapsule = match serde_json::from_str(&raw) {
+        Ok(c) => c,
+        Err(e) => {
+            emit_err("ILO-CAP-001", format!("invalid capsule JSON: {e}"));
+            return 1;
+        }
+    };
+    let signing_key = match ilo::capsule::load_signing_key(
+        args.sign_key_env.as_deref(),
+        args.key.as_deref().map(std::path::Path::new),
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            emit_err(e.code, e.message);
+            return 1;
+        }
+    };
+    let allow_effects = if args.allow_effects.is_empty() {
+        None
+    } else {
+        Some(ilo::capsule::parse_allow_effects(&args.allow_effects))
+    };
+    let opts = ilo::capsule::VerifyOptions {
+        signing_key,
+        require_pure: args.require_pure,
+        allow_effects,
+    };
+    match ilo::capsule::verify_capsule(capsule, &opts) {
+        Ok(verified) => {
+            if as_json {
+                let v = serde_json::to_value(&verified.report).expect("serializable");
+                println!("{}", ilo::output_mode::format_json(&v, compact));
+            } else {
+                let effs = if verified.report.pure {
+                    "pure".to_string()
+                } else {
+                    verified.report.required_effects.join(", ")
+                };
+                println!(
+                    "ok: capsule verified (signed={}, sig_ok={}, effects=[{}], sha256={}..)",
+                    verified.report.signed,
+                    verified.report.signature_verified,
+                    effs,
+                    &verified.report.source_sha256[..12]
+                );
+            }
+            0
+        }
+        Err(e) => {
+            emit_err(e.code, e.message);
+            1
+        }
+    }
+}
+
+fn exec_capsule_cmd(
+    mut args: cli::args::ExecArgs,
+    global: &cli::Global,
+    mode: OutputMode,
+    explicit_json: bool,
+) -> i32 {
+    if let Err(msg) = cli::reject_unknown_flags(&args.rest) {
+        eprintln!("{msg}");
+        return 1;
+    }
+    if let Some(idx) = args.rest.iter().position(|s| s == "--") {
+        args.rest.remove(idx);
+    }
+
+    let raw = match std::fs::read_to_string(&args.capsule) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: failed to read capsule '{}': {e}", args.capsule);
+            return 1;
+        }
+    };
+    let capsule: ilo::capsule::WireCapsule = match serde_json::from_str(&raw) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: invalid capsule JSON: {e}");
+            return 1;
+        }
+    };
+    let signing_key = match ilo::capsule::load_signing_key(
+        args.sign_key_env.as_deref(),
+        args.key.as_deref().map(std::path::Path::new),
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let allow_effects = if args.allow_effects.is_empty() {
+        None
+    } else {
+        Some(ilo::capsule::parse_allow_effects(&args.allow_effects))
+    };
+    let verify_opts = ilo::capsule::VerifyOptions {
+        signing_key,
+        require_pure: args.require_pure,
+        allow_effects,
+    };
+
+    // 1. Zero-trust fail-closed verification BEFORE executing anything.
+    let verified = match ilo::capsule::verify_capsule(capsule, &verify_opts) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: capsule verification failed: {e}");
+            return 1;
+        }
+    };
+
+    // 2. Intersect capsule's re-derived required effects with operator's explicit grants.
+    let granted_caps = Caps::from_cli_flags_with_dirs(
+        true,
+        args.allow_http.as_deref(),
+        args.allow_fs.as_deref(),
+        args.allow_net.as_deref(),
+        args.allow_io.as_deref(),
+        args.allow_env.as_deref(),
+        args.allow_read.as_deref(),
+        args.allow_write.as_deref(),
+        args.allow_run.as_deref(),
+        args.ro_dir.as_deref(),
+        args.rw_dir.as_deref(),
+    );
+    let effective_caps = match ilo::capsule::intersect_capsule_caps(
+        &verified.report.required_effects,
+        &granted_caps,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    // 3. Enforce strictest resource limits (min of capsule recommendation and CLI).
+    let cli_steps = match ilo::runtime_guard::max_steps() {
+        0 => global.max_steps,
+        n => Some(n),
+    };
+    let effective_steps = ilo::capsule::effective_limit(
+        verified.report.recommended_limits.max_steps,
+        cli_steps,
+        ilo::capsule::DEFAULT_CAPSULE_MAX_STEPS,
+    );
+    let effective_output_bytes = ilo::capsule::effective_limit(
+        verified.report.recommended_limits.max_output_bytes,
+        global.max_output_bytes,
+        ilo::capsule::DEFAULT_CAPSULE_MAX_OUTPUT_BYTES,
+    );
+    let secs = global
+        .max_runtime
+        .unwrap_or(ilo::runtime_guard::DEFAULT_MAX_RUNTIME_SECS);
+    let abort_mode = if matches!(mode, OutputMode::Json) {
+        ilo::runtime_guard::AbortMode::Json
+    } else {
+        ilo::runtime_guard::AbortMode::Text
+    };
+    ilo::runtime_guard::install(
+        std::time::Duration::from_secs(secs),
+        effective_output_bytes,
+        abort_mode,
+    );
+    ilo::runtime_guard::set_max_steps(effective_steps);
+
+    // 4. Execute verified dense program in sandboxed VM.
+    let source = verified.capsule.source_dense.clone();
+    let (func_name, raw_args) = resolve_engine_func_name(&verified.program, &args.rest);
+    let run_args = parse_cli_args_typed(&verified.program, func_name, raw_args);
+    if let Err(code) = check_cli_arity(&verified.program, func_name, run_args.len(), &source, mode)
+    {
+        return code;
+    }
+    if let Err(code) = check_cli_arg_types(&verified.program, func_name, &run_args, &source, mode) {
+        return code;
+    }
+    let compiled = match vm::compile(&verified.program) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Compile error: {e}");
+            return 1;
+        }
+    };
+    let suppress = program_result_should_suppress(&verified.program, func_name);
+    let res = vm::run_with_caps(&compiled, func_name, run_args, effective_caps);
+    match res {
+        Ok(val) => {
+            print_value(&val, explicit_json, suppress);
+            program_exit_code(&val)
+        }
+        Err(e) => {
+            report_diagnostic(&Diagnostic::from(&e).with_source(source), mode);
+            1
         }
     }
 }
