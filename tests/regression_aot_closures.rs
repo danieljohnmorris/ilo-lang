@@ -233,3 +233,267 @@ fn aot_map_toplevel_fnref_still_works() {
         b"[2, 4, 6]\n",
     );
 }
+
+// ── Phase 4: blob-free native HOF closure trampolines & `--rs` fmt/sort_by ──
+
+#[test]
+fn aot_fnref_display_preserves_name_without_blob() {
+    let src = "sq x:n>n;*x x\nmain>t;fmt \"{}\" sq\n";
+    let tokens = ilo::lexer::lex(src).unwrap();
+    let spans: Vec<_> = tokens
+        .into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                ilo::ast::Span {
+                    start: r.start,
+                    end: r.end,
+                },
+            )
+        })
+        .collect();
+    let (mut prog, errs) = ilo::parser::parse(spans);
+    assert!(errs.is_empty());
+    ilo::ast::resolve_aliases(&mut prog);
+    ilo::ast::desugar_dot_var_index(&mut prog);
+    let compiled = ilo::vm::compile(&prog).unwrap();
+    assert!(
+        !ilo::vm::compile_cranelift::program_needs_aot_blob(&compiled),
+        "fnref display should not require AOT blob"
+    );
+    assert_cross_engine("fnref-display", src, b"<fn:sq>\n");
+}
+
+#[test]
+fn native_hof_closures_need_no_aot_blob_and_execute_cleanly() {
+    let cases: &[(&str, &str, &[u8])] = &[
+        (
+            "map_flt_capturing",
+            "fn main() -> num {\n  let mult = 3;\n  let thresh = 10;\n  [1, 2, 3, 4, 5, 6].map(|x| x * mult).filter(|x| x >= thresh).sum()\n}\n",
+            b"45\n",
+        ),
+        (
+            "sort_by_capturing_map_get_or",
+            "fn main() -> text {\n  let scores = map_new().set(\"b\", 10).set(\"a\", 50).set(\"c\", 30);\n  scores.keys().sort().sort_by(|k| -scores.get_or(k, 0)).map(|k| format(\"{}:{:.0f}\", k, scores.get_or(k, 0))).join(\",\")\n}\n",
+            b"a:50,c:30,b:10\n",
+        ),
+        (
+            "grp_and_uniqby_closures",
+            "fn main() -> num {\n  let xs = [1, 2, 3, 4, 5, 6];\n  let g = xs.group_by(|x| if mod(x, 2) == 0 { \"even\" } else { \"odd\" });\n  g.get_or(\"even\", []).len() + xs.unique().len()\n}\n",
+            b"9\n",
+        ),
+        (
+            "nested_closures_and_fold",
+            "fn main() -> num {\n  let bias = 2;\n  let rows = [[1, 2], [3, 4]];\n  rows.map(|r| r.map(|x| x + bias).fold(0, |a, b| a + b)).sum()\n}\n",
+            b"18\n",
+        ),
+    ];
+
+    let td = tempfile::TempDir::new().unwrap();
+    for (name, src, expected) in cases {
+        let mut prog = ilo::clear::parse_clear(src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        ilo::ast::resolve_aliases(&mut prog);
+        ilo::ast::desugar_dot_var_index(&mut prog);
+        let compiled = ilo::vm::compile(&prog).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            !ilo::vm::compile_cranelift::program_needs_aot_blob(&compiled),
+            "case '{name}' unexpectedly required AOT blob!"
+        );
+
+        let src_path = td.path().join(format!("{name}.iloc"));
+        let bin_path = td.path().join(format!("{name}_aot"));
+        std::fs::write(&src_path, src).unwrap();
+        let build = ilo()
+            .args(["build"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{name}: ilo build failed: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let out = Command::new(&bin_path).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: AOT binary exited non-zero: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stdout.as_slice(),
+            *expected,
+            "{name}: AOT output mismatch: got {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Verify all 6 `iloBench v2` v3 pipeline programs compile with `program_needs_aot_blob == false`.
+    let v3_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("bench/results/ilobench_v2/ilo_clear_v3_pipelines_agy.jsonl");
+    if v3_path.is_file() {
+        let raw = std::fs::read_to_string(&v3_path).unwrap();
+        let mut checked = 0usize;
+        for line in raw.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            if row["model"] != "agy_helium" || row["verified"] != true {
+                continue;
+            }
+            let task = row["task_id"].as_str().unwrap();
+            let code = row["code"].as_str().unwrap();
+            let mut prog =
+                ilo::clear::parse_clear(code).unwrap_or_else(|e| panic!("{task}: parse {e}"));
+            ilo::ast::resolve_aliases(&mut prog);
+            ilo::ast::desugar_dot_var_index(&mut prog);
+            let compiled = ilo::vm::compile(&prog).unwrap_or_else(|e| panic!("{task}: {e}"));
+            assert!(
+                !ilo::vm::compile_cranelift::program_needs_aot_blob(&compiled),
+                "iloBench v2 v3 task '{task}' still requires AOT blob!"
+            );
+            checked += 1;
+        }
+        assert_eq!(
+            checked, 6,
+            "expected to verify all 6 iloBench v2 v3 domains"
+        );
+    }
+}
+
+#[test]
+fn cross_engine_parity_hof_closures_mget_or_and_rs_fmt() {
+    let td = tempfile::TempDir::new().unwrap();
+    let src_path = td.path().join("hof_parity.iloc");
+    std::fs::write(
+        &src_path,
+        r#"fn main() -> text {
+  let factor = 10;
+  let m = map_new().set("alpha", 3).set("beta", 1).set("gamma", 2);
+  let ordered = m.keys().sort().sort_by(|k| -m.get_or(k, 0));
+  let missing = m.get_or("delta", 99);
+  let lines = ordered.map(|k| {
+    let v = m.get_or(k, 0) * factor;
+    format("{:<6} {:4d} {:.2f}", k, v, v / 3)
+  });
+  let total = [1, 2, 3, 4, 5].filter(|x| x > 2).map(|x| x * factor).fold(0, |a, b| a + b);
+  let bool_sorted = [3, -1, 2, -2].sort_by(|x| x > 0);
+  let empty_fmt = format("{}|{}|{:.21f}|{}", [], map_new(), 1, bool_sorted);
+  lines.join(";") + format("|miss={:.0f}|tot={:.0f}|", missing, total) + empty_fmt
+}
+"#,
+    )
+    .unwrap();
+
+    let vm_out = ilo()
+        .args(["run", "--vm", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        vm_out.status.success(),
+        "VM failed: {}",
+        String::from_utf8_lossy(&vm_out.stderr)
+    );
+    let vm_stdout = String::from_utf8_lossy(&vm_out.stdout).to_string();
+
+    let jit_out = ilo()
+        .args(["run", "--jit", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(jit_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&jit_out.stdout), vm_stdout);
+
+    let rs_bin = td.path().join("hof_parity_rs");
+    let rs_build = ilo()
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "--rs",
+            "-o",
+            rs_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rs_build.status.success(),
+        "ilo build --rs failed: {}",
+        String::from_utf8_lossy(&rs_build.stderr)
+    );
+    let rs_run = Command::new(&rs_bin).output().unwrap();
+    assert!(
+        rs_run.status.success(),
+        "--rs binary failed: {}",
+        String::from_utf8_lossy(&rs_run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&rs_run.stdout),
+        vm_stdout,
+        "--rs binary diverged from VM"
+    );
+
+    let aot_bin = td.path().join("hof_parity_aot");
+    let aot_build = ilo()
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            aot_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        aot_build.status.success(),
+        "ilo build failed: {}",
+        String::from_utf8_lossy(&aot_build.stderr)
+    );
+    let aot_run = Command::new(&aot_bin).output().unwrap();
+    assert!(aot_run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&aot_run.stdout),
+        vm_stdout,
+        "Cranelift AOT diverged from VM"
+    );
+
+    // Negative `--rs` fmt checks: reject non-numeric {:.2f}, computed zero-padded {:06d}, and huge OOM width.
+    for (tag, bad_src) in [
+        (
+            "bad_prec_text",
+            "fn main() -> text { let tpl = \"{:.2\" + \"f}\"; format(tpl, \"oops\") }\n",
+        ),
+        (
+            "bad_zero_pad",
+            "fn main() -> text { let tpl = \"{:0\" + \"6d}\"; format(tpl, 42) }\n",
+        ),
+        (
+            "bad_oom_width",
+            "fn main() -> text { let tpl = \"{:40000\" + \"00000}\"; format(tpl, 1) }\n",
+        ),
+    ] {
+        let p = td.path().join(format!("{tag}.iloc"));
+        let b = td.path().join(format!("{tag}_rs"));
+        std::fs::write(&p, bad_src).unwrap();
+        let build = ilo()
+            .args([
+                "build",
+                p.to_str().unwrap(),
+                "--rs",
+                "-o",
+                b.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{tag}: build failed: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&b).output().unwrap();
+        assert!(
+            !run.status.success(),
+            "{tag}: expected runtime error, got stdout={}",
+            String::from_utf8_lossy(&run.stdout)
+        );
+    }
+}

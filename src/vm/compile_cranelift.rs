@@ -215,6 +215,9 @@ struct HelperFuncs {
     call_builtin_tree: FuncId,
     // Dynamic-dispatch bridge for OP_CALL_DYN (HOF callbacks: `map`, ...)
     call_dyn: FuncId,
+    // Zero-bloat native dynamic-dispatch helper for blob-free AOT binaries
+    // (dispatches user FnRef & closures directly to compiled Cranelift trampolines).
+    call_dyn_native: FuncId,
     // Closure construction bridge for OP_MAKE_CLOSURE (Phase 2 inline lambdas
     // with free vars). Takes a FnRef NanVal + a stack slot of capture NanVals,
     // returns the closure heap-pointer NanVal.
@@ -228,6 +231,9 @@ struct HelperFuncs {
     aot_init: FuncId,
     aot_fini: FuncId,
     aot_set_registry: FuncId,
+    /// Register a compiled native trampoline for user function `func_idx` in
+    /// `AOT_NATIVE_FNS` so `OP_CALL_DYN` dispatches natively without an AST blob.
+    aot_register_native_fn: FuncId,
     /// Deserialise an embedded `CompiledProgram` blob and publish it via the
     /// `with_active_registry` TLS slots so HOF / closure dispatch helpers can
     /// re-enter the VM. See `ilo_aot_publish_program` in `src/vm/mod.rs` and
@@ -443,6 +449,7 @@ fn declare_all_helpers(module: &mut ObjectModule) -> HelperFuncs {
         dtparse: declare_helper(module, "jit_dtparse", 3, 1),
         call_builtin_tree: declare_helper(module, "jit_call_builtin_tree", 4, 1),
         call_dyn: declare_helper(module, "jit_call_dyn", 4, 1),
+        call_dyn_native: declare_helper(module, "jit_call_dyn_native", 4, 1),
         make_closure: declare_helper(module, "jit_make_closure", 3, 1),
         panic_unwrap: declare_helper(module, "jit_panic_unwrap", 2, 1),
         // AOT-specific helpers
@@ -451,6 +458,7 @@ fn declare_all_helpers(module: &mut ObjectModule) -> HelperFuncs {
         aot_init: declare_helper(module, "ilo_aot_init", 0, 0),
         aot_fini: declare_helper(module, "ilo_aot_fini", 0, 0),
         aot_set_registry: declare_helper(module, "ilo_aot_set_registry", 2, 0),
+        aot_register_native_fn: declare_helper(module, "ilo_aot_register_native_fn", 5, 0),
         aot_publish_program: declare_helper(module, "ilo_aot_publish_program", 2, 1),
         aot_parse_arg: declare_helper(module, "ilo_aot_parse_arg", 1, 1),
         aot_parse_arg_list: declare_helper(module, "ilo_aot_parse_arg_list", 1, 1),
@@ -636,9 +644,15 @@ fn link_aot_objects(obj_paths: &[&str], output_path: &str, libilo_dir: &str) -> 
     ))
 }
 
-/// Returns true iff any chunk in `program` executes an opcode that relies on
-/// `ACTIVE_PROGRAM`, `ACTIVE_AST_PROGRAM`, or `ACTIVE_FUNC_NAMES` TLS slots
+/// Returns true iff any chunk in `program` executes an opcode that still relies
+/// on `ACTIVE_PROGRAM`, `ACTIVE_AST_PROGRAM`, or `ACTIVE_FUNC_NAMES` TLS slots
 /// populated by `ilo_aot_publish_program`.
+///
+/// Pure user-function HOFs and inline closures (`OP_MAKE_CLOSURE`, `OP_CALL_DYN`
+/// targeting user functions, `OP_LOADFN` for user functions, `OP_SRT_BY_KEY`,
+/// `OP_GRP_BY_KEY`, `OP_UNIQ_BY_KEY`) dispatch natively through compiled
+/// Cranelift trampolines (`ilo_aot_register_native_fn` + `jit_call_dyn_native`)
+/// and do NOT require the AOT program blob.
 pub fn program_needs_aot_blob(program: &CompiledProgram) -> bool {
     for chunk in &program.chunks {
         let mut i = 0;
@@ -646,16 +660,98 @@ pub fn program_needs_aot_blob(program: &CompiledProgram) -> bool {
             let inst = chunk.code[i];
             let op = (inst >> 24) as u8;
             match op {
-                OP_CALL_DYN | OP_CALL_BUILTIN_TREE | OP_LOADFN | OP_MAKE_CLOSURE
-                | OP_GRP_BY_KEY | OP_SRT_BY_KEY | OP_UNIQ_BY_KEY | OP_UNIQBY | OP_PARTITION => {
+                OP_CALL_BUILTIN_TREE | OP_UNIQBY | OP_PARTITION => {
                     return true;
                 }
-                OP_CLAMP | OP_RGXSUB | OP_PADLC | OP_PADRC => i += 2,
+                OP_LOADFN => {
+                    let bx = (inst & 0xFFFF) as u16;
+                    if (bx & 0x8000) != 0 {
+                        // Builtin FnRef routes through the tree-bridge in jit_call_dyn.
+                        return true;
+                    }
+                    i += 1;
+                }
+                OP_MAKE_CLOSURE => {
+                    let n = (inst & 0xFF) as usize;
+                    i += 1 + n.div_ceil(4);
+                }
+                OP_CLAMP | OP_WINDOW_VIEW | OP_SLC | OP_RGXSUB | OP_MSET | OP_PADLC | OP_PADRC
+                | OP_POSTH => i += 2,
                 _ => i += 1,
             }
         }
     }
     false
+}
+
+/// Returns true iff any chunk in `program` performs dynamic dispatch
+/// (`OP_CALL_DYN`, `OP_MAKE_CLOSURE`, or `OP_LOADFN`), so we should emit and
+/// register native C-ABI trampolines for user functions.
+fn program_uses_dyn_dispatch(program: &CompiledProgram) -> bool {
+    for chunk in &program.chunks {
+        let mut i = 0;
+        while i < chunk.code.len() {
+            let inst = chunk.code[i];
+            let op = (inst >> 24) as u8;
+            match op {
+                OP_CALL_DYN | OP_MAKE_CLOSURE | OP_LOADFN => return true,
+                OP_CLAMP | OP_WINDOW_VIEW | OP_SLC | OP_RGXSUB | OP_MSET | OP_PADLC | OP_PADRC
+                | OP_POSTH => i += 2,
+                _ => i += 1,
+            }
+        }
+    }
+    false
+}
+
+/// Emit a thin SystemV C-ABI trampoline `extern "C" fn(args_ptr: *const u64, argc: u64) -> u64`
+/// that loads `param_count` arguments from `args_ptr` and calls `target_func_id` (`CallConv::Tail`).
+fn emit_dyn_trampoline(
+    module: &mut ObjectModule,
+    name: &str,
+    linkage: Linkage,
+    target_func_id: FuncId,
+    param_count: usize,
+) -> Result<FuncId, String> {
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(I64)); // args_ptr
+    sig.params.push(AbiParam::new(I64)); // argc
+    sig.returns.push(AbiParam::new(I64)); // result NanVal
+
+    let tramp_id = module
+        .declare_function(name, linkage, &sig)
+        .map_err(|e| e.to_string())?;
+
+    let mut ctx = Context::new();
+    ctx.func.signature = sig;
+    let mut fn_builder_ctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fn_builder_ctx);
+
+    let entry_block = builder.create_block();
+    builder.append_block_params_for_function_params(entry_block);
+    builder.switch_to_block(entry_block);
+    builder.seal_block(entry_block);
+
+    let args_ptr = builder.block_params(entry_block)[0];
+    let mf = MemFlags::new();
+    let mut call_args = Vec::with_capacity(param_count);
+    for idx in 0..param_count {
+        let arg = builder.ins().load(I64, mf, args_ptr, (idx * 8) as i32);
+        call_args.push(arg);
+    }
+
+    let target_fref = module.declare_func_in_func(target_func_id, builder.func);
+    let call_inst = builder.ins().call(target_fref, &call_args);
+    let result = builder.inst_results(call_inst)[0];
+    builder.ins().return_(&[result]);
+
+    builder.seal_all_blocks();
+    builder.finalize();
+
+    module
+        .define_function(tramp_id, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    Ok(tramp_id)
 }
 
 // ── Compile to binary ───────────────────────────────────────────────
@@ -815,6 +911,30 @@ pub fn compile_to_binary(
         Vec::new()
     };
 
+    // Emit native SystemV trampolines for all user functions when dynamic
+    // dispatch (`OP_CALL_DYN` / `OP_MAKE_CLOSURE` / `OP_LOADFN`) is present so
+    // HOF callbacks invoke compiled Cranelift machine code directly without
+    // linking the VM, tree-walker, or AST blob.
+    let mut native_tramps: Vec<(usize, usize, FuncId, String)> = Vec::new();
+    if program_uses_dyn_dispatch(program) {
+        for (i, chunk) in program.chunks.iter().enumerate() {
+            let tramp_name = format!("ilo_dyn_tramp_{i}");
+            let tramp_id = emit_dyn_trampoline(
+                &mut module,
+                &tramp_name,
+                Linkage::Local,
+                func_ids[i],
+                chunk.param_count as usize,
+            )?;
+            native_tramps.push((
+                i,
+                chunk.param_count as usize,
+                tramp_id,
+                program.func_names[i].clone(),
+            ));
+        }
+    }
+
     // Resolve per-param list-ness for the entry function from the retained
     // AST. We need this so `main args:L t` (or any param typed `L _`) is
     // bound from argv via the list-coercing helper. Inline programs whose
@@ -831,6 +951,7 @@ pub fn compile_to_binary(
         &helpers,
         &registry_bytes,
         &program_blob,
+        &native_tramps,
         &param_is_list,
         entry_func,
         suppress_auto_echo,
@@ -2596,7 +2717,13 @@ fn compile_function_body(
 
                 let span_bits = super::jit_cranelift::pack_span_bits(chunk.spans[ip]);
                 let span_arg = builder.ins().iconst(I64, span_bits);
-                let fref = get_func_ref(&mut builder, module, helpers.call_dyn);
+                let use_native_dyn = program.is_some_and(|p| !program_needs_aot_blob(p));
+                let helper_id = if use_native_dyn {
+                    helpers.call_dyn_native
+                } else {
+                    helpers.call_dyn
+                };
+                let fref = get_func_ref(&mut builder, module, helper_id);
                 let call_inst = builder
                     .ins()
                     .call(fref, &[callee_val, argc_val, regs_ptr, span_arg]);
@@ -5220,6 +5347,7 @@ fn generate_main(
     helpers: &HelperFuncs,
     registry_bytes: &[u8],
     program_blob: &[u8],
+    native_tramps: &[(usize, usize, FuncId, String)],
     // Per-param "is this a `L _` list-typed parameter?" flag, parallel to the
     // entry function's declared params. Drives the choice between
     // `ilo_aot_parse_arg` (scalar) and `ilo_aot_parse_arg_list` (list-coerce)
@@ -5288,6 +5416,28 @@ fn generate_main(
         let blob_len = builder.ins().iconst(I64, program_blob.len() as i64);
         let publish_fref = module.declare_func_in_func(helpers.aot_publish_program, builder.func);
         builder.ins().call(publish_fref, &[blob_ptr, blob_len]);
+    }
+
+    if !native_tramps.is_empty() {
+        let reg_fn_fref = module.declare_func_in_func(helpers.aot_register_native_fn, builder.func);
+        for (idx, pc, tramp_id, fn_name) in native_tramps {
+            let tramp_fref = module.declare_func_in_func(*tramp_id, builder.func);
+            let tramp_addr = builder.ins().func_addr(I64, tramp_fref);
+            let idx_val = builder.ins().iconst(I64, *idx as i64);
+            let pc_val = builder.ins().iconst(I64, *pc as i64);
+            let (name_ptr, name_len) = if fn_name.is_empty() {
+                (builder.ins().iconst(I64, 0), builder.ins().iconst(I64, 0))
+            } else {
+                let sym = format!("ilo_dyn_name_{idx}");
+                let ptr = create_data_section(module, &mut builder, &sym, fn_name.as_bytes())?;
+                let len = builder.ins().iconst(I64, fn_name.len() as i64);
+                (ptr, len)
+            };
+            builder.ins().call(
+                reg_fn_fref,
+                &[idx_val, pc_val, tramp_addr, name_ptr, name_len],
+            );
+        }
     }
 
     let user_fref = module.declare_func_in_func(user_func_id, builder.func);
@@ -5511,6 +5661,27 @@ pub fn compile_to_bench_binary(
             .map_err(|e| e.to_string())?;
     }
 
+    // Export native trampolines for dynamic dispatch in bench binaries too.
+    let mut bench_native_tramps: Vec<(usize, usize, String, String)> = Vec::new();
+    if program_uses_dyn_dispatch(program) {
+        for (i, chunk) in program.chunks.iter().enumerate() {
+            let tramp_name = format!("ilo_dyn_tramp_{i}");
+            emit_dyn_trampoline(
+                &mut module,
+                &tramp_name,
+                Linkage::Export,
+                func_ids[i],
+                chunk.param_count as usize,
+            )?;
+            bench_native_tramps.push((
+                i,
+                chunk.param_count as usize,
+                tramp_name,
+                program.func_names[i].clone(),
+            ));
+        }
+    }
+
     // Emit object file
     let obj_product = module.finish();
     let obj_bytes = obj_product.emit().map_err(|e| e.to_string())?;
@@ -5545,6 +5716,7 @@ pub fn compile_to_bench_binary(
          extern void ilo_aot_fini(void);\n\
          extern void ilo_aot_arena_reset(void);\n\
          extern void ilo_aot_set_registry(int64_t ptr, int64_t len);\n\
+         extern void ilo_aot_register_native_fn(int64_t idx, int64_t pc, int64_t addr, int64_t nptr, int64_t nlen);\n\
          extern int64_t ilo_aot_publish_program(int64_t ptr, int64_t len);\n\
          extern int64_t ilo_aot_parse_arg(int64_t ptr);\n\
          extern int64_t ilo_aot_parse_arg_list(int64_t ptr);\n\n",
@@ -5567,6 +5739,11 @@ pub fn compile_to_bench_binary(
     }
 
     // Declare the exported function
+    for (_, _, tramp_name, _) in &bench_native_tramps {
+        c_code.push_str(&format!(
+            "extern int64_t {tramp_name}(int64_t args_ptr, int64_t argc);\n"
+        ));
+    }
     c_code.push_str(&format!("extern int64_t {}(", func_name));
     for i in 0..param_count {
         if i > 0 {
@@ -5620,6 +5797,13 @@ pub fn compile_to_bench_binary(
         c_code.push_str(
             "\tilo_aot_publish_program((int64_t)ilo_program_blob_data, (int64_t)ilo_program_blob_len);\n",
         );
+    }
+    for (idx, pc, tramp_name, fn_name) in &bench_native_tramps {
+        let escaped: String = fn_name.bytes().map(|b| format!("\\x{:02x}", b)).collect();
+        c_code.push_str(&format!(
+            "\tilo_aot_register_native_fn({idx}, {pc}, (int64_t){tramp_name}, (int64_t)\"{escaped}\", {});\n",
+            fn_name.len()
+        ));
     }
     c_code.push_str(&format!("\t{}({});\n", func_name, call_args));
     c_code.push_str("\tilo_aot_arena_reset();\n");

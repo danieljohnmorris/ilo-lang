@@ -932,7 +932,6 @@ pub(crate) fn is_tree_bridge_eligible(b: crate::builtins::Builtin, argc: usize) 
         // and VM + Cranelift pick them up at the same cost tier as `mhas`.
         // Adding native opcodes would duplicate the OP_MGET + OP_AT
         // dispatch we already pay for; not worth a new opcode in v1.
-        (Builtin::MgetOr, 3) => true,
         (Builtin::LgetOr, 3) => true,
         // argmax / argmin / argsort - pure list-of-number aggregates that
         // return an index (or list of indices). No FnRef args, no I/O.
@@ -5847,6 +5846,24 @@ impl RegCompiler {
                             }
                             return ra;
                         }
+                        (Builtin::MgetOr, 3) => {
+                            // Native `mget-or m k default`: check key presence via
+                            // OP_MHAS (preserving explicit `nil` map values identically
+                            // to the tree interpreter) and avoid OP_CALL_BUILTIN_TREE.
+                            let rb = self.compile_expr(&args[0]);
+                            let rc = self.compile_expr(&args[1]);
+                            let rd = self.compile_expr(&args[2]);
+                            let ra = self.alloc_reg();
+                            let has_reg = self.alloc_reg();
+                            self.emit_abc(OP_MHAS, has_reg, rb, rc);
+                            let jump_to_default = self.emit_jmpf(has_reg);
+                            self.emit_abc(OP_MGET, ra, rb, rc);
+                            let jump_end = self.emit_abx(OP_JMP, 0, 0);
+                            self.current.patch_jump(jump_to_default);
+                            self.emit_abc(OP_MOVE, ra, rd, 0);
+                            self.current.patch_jump(jump_end);
+                            return ra;
+                        }
                         (Builtin::Mset, 3) => {
                             // mset map key val — two-instruction sequence:
                             //   OP_MSET  A=result  B=map  C=key
@@ -7789,6 +7806,11 @@ thread_local! {
 fn active_func_name(id: u32) -> Option<String> {
     let ptr = ACTIVE_FUNC_NAMES.with(|r| r.get());
     if ptr.is_null() {
+        #[cfg(feature = "cranelift")]
+        {
+            return lookup_aot_native_fn_by_id(id as usize).map(|(_, _, name)| name);
+        }
+        #[cfg(not(feature = "cranelift"))]
         return None;
     }
     // SAFETY: pointer is set only by `VM::execute()` to a live
@@ -19571,6 +19593,18 @@ pub(crate) extern "C" fn jit_call_dyn(
             }
         }
         FnRefKind::User => {
+            // Fast path: if a native Cranelift trampoline is registered for this
+            // user function, invoke it directly without spinning up a sub-VM.
+            if let Some((param_count, tramp, fn_name)) = lookup_aot_native_fn_by_id(id as usize) {
+                return invoke_aot_native_tramp(
+                    tramp,
+                    param_count,
+                    &fn_name,
+                    regs,
+                    closure_captures.as_deref(),
+                    span_bits,
+                );
+            }
             // Re-enter the VM on the same bytecode program. ACTIVE_PROGRAM
             // is published by `with_active_registry`, which the Cranelift
             // entry path (`compile_and_call`) wraps around every JIT
@@ -19680,6 +19714,217 @@ pub(crate) extern "C" fn jit_make_closure(fnref_bits: u64, n: u64, captures_ptr:
         captures.push(v);
     }
     NanVal::heap_closure(kind, id, captures).0
+}
+
+#[cfg(feature = "cranelift")]
+#[derive(Clone)]
+struct AotNativeFnSlot {
+    param_count: usize,
+    tramp: extern "C" fn(*const u64, u64) -> u64,
+    name: String,
+}
+
+#[cfg(feature = "cranelift")]
+thread_local! {
+    /// Native Cranelift AOT dynamic dispatch table populated at binary startup
+    /// by `ilo_aot_register_native_fn`. Maps user `func_idx` -> SystemV C-ABI
+    /// trampoline so `OP_CALL_DYN` / HOF closures invoke compiled native code
+    /// directly without linking the VM, tree-walker, or AST program blob.
+    static AOT_NATIVE_FNS: std::cell::RefCell<Vec<Option<AotNativeFnSlot>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "cranelift")]
+fn lookup_aot_native_fn_by_id(
+    func_idx: usize,
+) -> Option<(usize, extern "C" fn(*const u64, u64) -> u64, String)> {
+    AOT_NATIVE_FNS.with(|cell| {
+        let table = cell.borrow();
+        table
+            .get(func_idx)
+            .and_then(|slot| slot.as_ref())
+            .map(|s| (s.param_count, s.tramp, s.name.clone()))
+    })
+}
+
+#[cfg(feature = "cranelift")]
+fn lookup_aot_native_fn_by_name(
+    name: &str,
+) -> Option<(usize, extern "C" fn(*const u64, u64) -> u64, String)> {
+    AOT_NATIVE_FNS.with(|cell| {
+        let table = cell.borrow();
+        table
+            .iter()
+            .flatten()
+            .find(|s| s.name == name)
+            .map(|s| (s.param_count, s.tramp, s.name.clone()))
+    })
+}
+
+#[cfg(feature = "cranelift")]
+#[inline]
+fn invoke_aot_native_tramp(
+    tramp: extern "C" fn(*const u64, u64) -> u64,
+    param_count: usize,
+    fn_name: &str,
+    regs: &[NanVal],
+    captures: Option<&[NanVal]>,
+    span_bits: u64,
+) -> u64 {
+    let n_caps = captures.map_or(0, |c| c.len());
+    let total_argc = regs.len() + n_caps;
+    if total_argc != param_count {
+        jit_set_runtime_error_with_span(
+            VmError::Arity {
+                name: fn_name.to_string(),
+                expected: param_count,
+                got: total_argc,
+            },
+            span_bits,
+        );
+        return TAG_NIL;
+    }
+    if total_argc <= 16 {
+        let mut buf = [0u64; 16];
+        for (i, nv) in regs.iter().enumerate() {
+            buf[i] = nv.0;
+        }
+        if let Some(caps) = captures {
+            for (i, nv) in caps.iter().enumerate() {
+                buf[regs.len() + i] = nv.0;
+            }
+        }
+        tramp(buf.as_ptr(), total_argc as u64)
+    } else {
+        let mut buf = Vec::with_capacity(total_argc);
+        for nv in regs {
+            buf.push(nv.0);
+        }
+        if let Some(caps) = captures {
+            for nv in caps {
+                buf.push(nv.0);
+            }
+        }
+        tramp(buf.as_ptr(), total_argc as u64)
+    }
+}
+
+/// Register a compiled native trampoline for user function `func_idx` in an
+/// AOT binary. Called from generated `main` before running user code.
+///
+/// SAFETY: `tramp_addr` must be a valid `extern "C" fn(*const u64, u64) -> u64`
+/// emitted by Cranelift in the same binary; `name_ptr`/`name_len` (when
+/// non-zero) must point to valid UTF-8 bytes in static `.rodata`.
+#[cfg(feature = "cranelift")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ilo_aot_register_native_fn(
+    func_idx: u64,
+    param_count: u64,
+    tramp_addr: u64,
+    name_ptr: u64,
+    name_len: u64,
+) {
+    if tramp_addr == 0 {
+        return;
+    }
+    let idx = func_idx as usize;
+    let name = if name_ptr != 0 && name_len > 0 {
+        let bytes = unsafe { std::slice::from_raw_parts(name_ptr as *const u8, name_len as usize) };
+        std::str::from_utf8(bytes).unwrap_or("").to_string()
+    } else {
+        format!("<fn:{idx}>")
+    };
+    let tramp: extern "C" fn(*const u64, u64) -> u64 = unsafe {
+        std::mem::transmute::<usize, extern "C" fn(*const u64, u64) -> u64>(tramp_addr as usize)
+    };
+    AOT_NATIVE_FNS.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if table.len() <= idx {
+            table.resize(idx + 1, None);
+        }
+        table[idx] = Some(AotNativeFnSlot {
+            param_count: param_count as usize,
+            tramp,
+            name,
+        });
+    });
+}
+
+/// Zero-bloat native dynamic-call helper for blob-free Cranelift AOT binaries.
+///
+/// Dispatches user `FnRef`, `HeapObj::Closure` (non-capturing & flat-capture),
+/// and user-function string callees directly to compiled Cranelift trampolines
+/// via `AOT_NATIVE_FNS` with ZERO references to `VM`, `interpreter`,
+/// `ACTIVE_PROGRAM`, `aot_blob`, or `serde_json`, allowing the linker to
+/// dead-strip the entire VM and AST runtime from HOF binaries.
+#[cfg(feature = "cranelift")]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn jit_call_dyn_native(
+    callee_bits: u64,
+    argc: u64,
+    regs_ptr: u64,
+    span_bits: u64,
+) -> u64 {
+    let mut callee = NanVal(callee_bits);
+    let mut closure_captures: Option<Vec<NanVal>> = None;
+    if callee.is_heap() && (callee.0 & TAG_MASK) == TAG_LIST {
+        let heap = unsafe { callee.as_heap_ref() };
+        if let HeapObj::Closure { kind, id, captures } = heap {
+            callee = NanVal::fnref(*kind, *id);
+            closure_captures = Some(captures.clone());
+        }
+    }
+
+    let argc = argc as usize;
+    let regs: &[NanVal] = unsafe {
+        if argc == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(regs_ptr as *const NanVal, argc)
+        }
+    };
+
+    if callee.is_string() && !callee.is_fnref() {
+        let name_opt = unsafe {
+            match callee.as_heap_ref() {
+                HeapObj::Str(s) => Some(s.as_str()),
+                _ => None,
+            }
+        };
+        if let Some(name) = name_opt
+            && let Some((param_count, tramp, fn_name)) = lookup_aot_native_fn_by_name(name)
+        {
+            return invoke_aot_native_tramp(
+                tramp,
+                param_count,
+                &fn_name,
+                regs,
+                closure_captures.as_deref(),
+                span_bits,
+            );
+        }
+        return TAG_NIL;
+    }
+
+    if !callee.is_fnref() {
+        return TAG_NIL;
+    }
+    let (kind, id) = callee.fnref_parts();
+    if kind != FnRefKind::User {
+        return TAG_NIL;
+    }
+    if let Some((param_count, tramp, fn_name)) = lookup_aot_native_fn_by_id(id as usize) {
+        invoke_aot_native_tramp(
+            tramp,
+            param_count,
+            &fn_name,
+            regs,
+            closure_captures.as_deref(),
+            span_bits,
+        )
+    } else {
+        TAG_NIL
+    }
 }
 
 #[cfg(feature = "cranelift")]
@@ -22342,6 +22587,7 @@ fn install_aot_signal_handler() {}
 pub extern "C" fn ilo_aot_init() {
     install_aot_signal_handler();
     jit_arena_reset();
+    AOT_NATIVE_FNS.with(|cell| cell.borrow_mut().clear());
     // Test-only escape hatch: lets `tests/regression_aot_signal_diagnostic.rs`
     // exercise the signal handler end-to-end via a compiled AOT binary
     // without having to construct a real codegen fault. Mirrors the

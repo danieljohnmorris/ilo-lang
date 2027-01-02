@@ -113,8 +113,10 @@ function runNativeBench({ runs, allowUnsafeHostExec }) {
   const clearFullRows = readJsonl(path.join(RESULTS_DIR, "ilo_clear_fullspec_agy.jsonl"));
   const clearV2Path = path.join(RESULTS_DIR, "ilo_clear_fullspec_v2_agy.jsonl");
   const clearV2Rows = fs.existsSync(clearV2Path) ? readJsonl(clearV2Path) : [];
+  const clearV3Path = path.join(RESULTS_DIR, "ilo_clear_v3_pipelines_agy.jsonl");
+  const clearV3Rows = fs.existsSync(clearV3Path) ? readJsonl(clearV3Path) : [];
   const byTask = new Map();
-  for (const r of [...matrixRows, ...clearFullRows, ...clearV2Rows]) {
+  for (const r of [...matrixRows, ...clearFullRows, ...clearV2Rows, ...clearV3Rows]) {
     if (!r.verified || !r.code) continue;
     if (!byTask.has(r.task_id)) byTask.set(r.task_id, []);
     byTask.get(r.task_id).push(r);
@@ -124,7 +126,17 @@ function runNativeBench({ runs, allowUnsafeHostExec }) {
   for (const [taskId, task] of tasks.entries()) {
     const tc = task.visible[0];
     const cands = byTask.get(taskId) || [];
-    const row = { task_id: taskId, ilo_rs_ms: null, ilo_aot_ms: null, rust_ms: null, zig_ms: null, go_ms: null, python_ms: null };
+    const row = {
+      task_id: taskId,
+      ilo_rs_ms: null,
+      ilo_rs_kb: null,
+      ilo_aot_ms: null,
+      ilo_aot_kb: null,
+      rust_ms: null,
+      zig_ms: null,
+      go_ms: null,
+      python_ms: null,
+    };
 
     // Compile all verified ilo / ilo_clear sources directly through `ilo build --rs`
     // and `ilo build` (Cranelift AOT), taking the fastest verified native binary per backend.
@@ -138,13 +150,19 @@ function runNativeBench({ runs, allowUnsafeHostExec }) {
         const rsComp = runCmd(ILO, ["build", "--rs", srcPath, "-o", rsBin], { cwd: dir, timeoutMs: 30000, isCompiler: true });
         if (rsComp.ok) {
           const b = benchBinary(rsBin, [], tc.stdin, tc.expected, dir, runs);
-          if (b.ok && (row.ilo_rs_ms === null || b.median_ms < row.ilo_rs_ms)) row.ilo_rs_ms = b.median_ms;
+          if (b.ok && (row.ilo_rs_ms === null || b.median_ms < row.ilo_rs_ms)) {
+            row.ilo_rs_ms = b.median_ms;
+            row.ilo_rs_kb = Number((fs.statSync(rsBin).size / 1024).toFixed(1));
+          }
         }
         const aotBin = path.join(dir, "prog_aot");
         const aotComp = runCmd(ILO, ["build", srcPath, "-o", aotBin], { cwd: dir, timeoutMs: 30000, isCompiler: true });
         if (aotComp.ok) {
           const b = benchBinary(aotBin, [], tc.stdin, tc.expected, dir, runs);
-          if (b.ok && (row.ilo_aot_ms === null || b.median_ms < row.ilo_aot_ms)) row.ilo_aot_ms = b.median_ms;
+          if (b.ok && (row.ilo_aot_ms === null || b.median_ms < row.ilo_aot_ms)) {
+            row.ilo_aot_ms = b.median_ms;
+            row.ilo_aot_kb = Number((fs.statSync(aotBin).size / 1024).toFixed(1));
+          }
         }
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
