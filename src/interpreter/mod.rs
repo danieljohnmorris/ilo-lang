@@ -5692,14 +5692,22 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
         let fns_snapshot = env.functions.clone();
         let sum_variants_snapshot = env.sum_variants.clone();
         let caps_snapshot = Arc::clone(&env.caps);
+        let tool_provider_snapshot = env
+            .tool_provider
+            .clone()
+            .or_else(crate::tools::active_tool_provider);
         let fn_name_for_thread = fn_name.clone();
         std::thread::spawn(move || {
             let _thread_guard = SpawnThreadGuard;
             let _caps_guard = crate::caps::enter_active_caps(Arc::clone(&caps_snapshot));
+            let _tool_guard = tool_provider_snapshot
+                .as_ref()
+                .map(|p| crate::tools::enter_active_tool_provider(Arc::clone(p)));
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut worker_env = Env::with_caps(caps_snapshot);
                 worker_env.functions = fns_snapshot;
                 worker_env.sum_variants = sum_variants_snapshot;
+                worker_env.tool_provider = tool_provider_snapshot;
                 let mut call_args = forwarded;
                 call_args.extend(captures);
                 call_function(&mut worker_env, &fn_name_for_thread, call_args)
@@ -9016,18 +9024,26 @@ fn call_function(env: &mut Env, name: &str, args: Vec<Value>) -> Result<Value> {
         } else {
             par_map_default_concurrency()
         };
-        // Snapshot the function table and caps so worker threads can build
-        // their own Env without holding a reference to the caller's Env.
+        // Snapshot the function table, sum variants, caps, and active tool
+        // provider so worker threads enforce the exact same sandbox and tool
+        // policy as the calling thread.
         let fns_snapshot = env.functions.clone();
+        let sum_variants_snapshot = env.sum_variants.clone();
         let caps_snapshot = env.caps.clone();
+        let tool_provider_snapshot = env
+            .tool_provider
+            .clone()
+            .or_else(crate::tools::active_tool_provider);
         return Ok(Value::List(Arc::new(par_map_run(
             &fn_name,
             captures,
             &items,
             concurrency,
             fns_snapshot,
+            sum_variants_snapshot,
             caps_snapshot,
-        ))));
+            tool_provider_snapshot,
+        )?)));
     }
     // mapr fn xs: short-circuiting Result-aware map.
     //
@@ -12939,18 +12955,21 @@ fn par_map_chunk_size(n_items: usize, n_threads: usize) -> usize {
 /// `#[inline(never)]` keeps this body out of `call_function`'s already-huge
 /// frame, following the dispatch-arm-size convention from #494 / ILO-289.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn par_map_run(
     fn_name: &str,
     captures: Vec<Value>,
     items: &[Value],
     concurrency: usize,
     fns: HashMap<String, Decl>,
+    sum_variants: HashMap<String, (String, bool)>,
     caps: Arc<Caps>,
-) -> Vec<Value> {
+    tool_provider: Option<Arc<dyn crate::tools::ToolProvider>>,
+) -> Result<Vec<Value>> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     if items.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let n_threads = concurrency.max(1);
     let chunk_size = par_map_chunk_size(items.len(), n_threads);
@@ -12960,6 +12979,7 @@ fn par_map_run(
 
     // Shared cancellation flag: set to true when any worker encounters an Err.
     let cancelled = Arc::new(AtomicBool::new(false));
+    let fatal_err: std::sync::Mutex<Option<RuntimeError>> = std::sync::Mutex::new(None);
 
     std::thread::scope(|s| {
         let mut handles = Vec::new();
@@ -12969,14 +12989,23 @@ fn par_map_run(
             let fn_name_owned = fn_name.to_string();
             let captures = captures.clone();
             let fns = fns.clone();
+            let sum_variants = sum_variants.clone();
             let caps = caps.clone();
+            let tool_provider = tool_provider.clone();
             let cancelled = cancelled.clone();
+            let fatal_err_ref = &fatal_err;
             handles.push((
                 base,
                 chunk_items.len(),
                 s.spawn(move || {
+                    let _caps_guard = crate::caps::enter_active_caps(Arc::clone(&caps));
+                    let _tool_guard = tool_provider
+                        .as_ref()
+                        .map(|p| crate::tools::enter_active_tool_provider(Arc::clone(p)));
                     let mut worker_env = Env::with_caps(caps);
                     worker_env.functions = fns;
+                    worker_env.sum_variants = sum_variants;
+                    worker_env.tool_provider = tool_provider;
                     let mut local: Vec<Value> = Vec::with_capacity(chunk_items.len());
                     for item in chunk_items {
                         // Check cancellation before starting each item.
@@ -12994,6 +13023,19 @@ fn par_map_run(
                             Err(e) => {
                                 // Signal other workers to cancel.
                                 cancelled.store(true, Ordering::Relaxed);
+                                // Policy/budget/resource-limit denials MUST fail closed rather
+                                // than being swallowed into catchable Value::Err elements.
+                                if matches!(
+                                    e.code,
+                                    "ILO-R098" | "ILO-R016" | "ILO-R017" | "ILO-R018"
+                                ) {
+                                    if let Ok(mut slot) = fatal_err_ref.lock() {
+                                        if slot.is_none() {
+                                            *slot =
+                                                Some(RuntimeError::new(e.code, e.message.clone()));
+                                        }
+                                    }
+                                }
                                 Value::Err(Box::new(Value::Text(Arc::new(e.message.clone()))))
                             }
                         };
@@ -13017,7 +13059,10 @@ fn par_map_run(
             }
         }
     });
-    results
+    if let Some(err) = fatal_err.into_inner().ok().flatten() {
+        return Err(err);
+    }
+    Ok(results)
 }
 
 /// Parse a relative-date phrase into a Unix epoch (seconds), anchored at

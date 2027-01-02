@@ -821,4 +821,38 @@ fn main() -> text {{
         "expected recovered_in_defer in stdout, got: {}",
         String::from_utf8_lossy(&defer_recover.stdout)
     );
+
+    // 11. `par-map` worker threads MUST inherit the active MCP bridge tool provider
+    //     and fail closed on denied tools (not fall back to the no-provider stub).
+    let par_deny_script = td.path().join("par_deny.iloc");
+    std::fs::write(
+        &par_deny_script,
+        "fn worker(x: text) -> text /http { foo_bar(x).unwrap_or(\"bypassed\") }\nfn main() -> num /http { let ys = par_map(worker, [\"a\", \"b\"], 2); ys.len() }\n",
+    )
+    .unwrap();
+    let par_deny = Command::new(ilo_bin())
+        .args([
+            "run",
+            "--sandbox",
+            "--mcp-manifest",
+            manifest_path.to_str().unwrap(),
+            "--allow-tool",
+            "foo.bar",
+            "--mock-tools",
+            empty_mocks.to_str().unwrap(),
+            par_deny_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !par_deny.status.success(),
+        "par-map worker calling denied tool foo_bar MUST fail closed, stdout={} stderr={}",
+        String::from_utf8_lossy(&par_deny.stdout),
+        String::from_utf8_lossy(&par_deny.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&par_deny.stderr).contains("denied by --allow-tool policy"),
+        "expected allowlist denial from par-map worker, got: {}",
+        String::from_utf8_lossy(&par_deny.stderr)
+    );
 }
