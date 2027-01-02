@@ -30,6 +30,7 @@ Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/compa
 - **PR #855 (`36bc7dbb`)**: `feat(clear,fmt,rust-backend): expose ilo -ai --clear, fix dense fmt, and support untyped brace lambdas + flat in --rs`
 - **PR #856 (`84ef9405`)**: `docs(bench): add iloBench v2 harness, results report, and update HANDOFF`
 - **PR #857 (`b6ac4915`)**: `feat(clear,aot): support direct .iloc build, fix dense closure fmt, fix AOT List/sum parity, and dead-strip fast AOT linking`
+- **PR #858 (`c919c960`)**: `feat(vm,cranelift): native OP_RDIN/OP_RDINL/OP_DEFAULT_ON_ERR/OP_FMT and v2 multi-model & AOT benchmarks`
 
 ## Benchmarks
 
@@ -50,11 +51,10 @@ Local benchmark comparator (NOT pushed): `/Users/dan/code/future-of-agents/compa
 - **`iloBench v2` (6 real-world domains × 11 installed languages + prompt ablation + native AOT/`--rs`)** — harness in `bench/ilobench_v2/`, full report in `bench/results/ilobench-v2-report.md`:
   - **11-language matrix (`agy_helium`, 66 jobs, `65/66` verified)**: `ilo` (`10.65 ms`) and `ilo_clear` (`10.87 ms`) are the **#1 fastest check+exec loop** (beating Bash `15.2 ms`, Ruby `18.1 ms`, Node `56.1 ms`, Python `66.5 ms`, Go `137.1 ms`, TypeScript `137.1 ms`, Rust `191.4 ms`, Zig `4,791 ms`). Dense `ilo` (`379` median `o200k_base` tokens) is smaller than TypeScript (`390`), PHP (`392`), Rust (`416`), Go (`560`), and Zig (`826`).
   - **Prompt ablation (`zero` / `minimal` / `full ai.txt`)**: `full ai.txt` (~1,200 tok) beats `minimal` (~200 tok) on both pass rate and total generation cost (`3/3` first-pass, `0` repairs, `3.1×` fewer emitted tokens on `agy_helium`). Zero-prompt dense `.@` is `0/6` across Helium & Hydrogen.
-  - **Official `ilo -ai --clear` spec (`clear-spec.md`, v2 — 4-model confirmation, 24 jobs)**: **23/24 (95.8%) verified, 21/24 (87.5%) first-pass** across frontier + local models:
-    - `agy_helium`: **6/6 first-pass** (`0.00` repairs, `T5=1,216` `-73%`, `T6=1,876` `-64%`, `o200k=448` `-31%`)
-    - `agy_hydrogen`: **6/6 first-pass** (`0.00` repairs, `T5=1,153`, `T6=2,629`, `o200k=466.5`)
-    - `spark3_qwen4` (`MAX_TOKENS=8192`): **6/6 verified, 4/6 first-pass** (`0.33` repairs, `T5=740`, `o200k=442`)
-    - `spark1_nemochonk` (`MAX_TOKENS=8192`): **5/6 first-pass** (`0.00` repairs, `T5=383`, `T6=1,150`, `o200k=355`)
+  - **Official `ilo -ai --clear` spec (`clear-spec.md`, v3 pipelines + unified `??`)**:
+    - `agy_helium` v3: **6/6 first-pass** (`0.00` repairs), median source `o200k_base` **`379` (-42%, matching dense `.@` and beating TS/PHP/Rust/Go/Zig)**, avg emitted `T5` **`972` (-78%, beating TS/Rust/PHP/Go)**, `csv_etl` `T6` dropped `2,190 → 1,165` (-47%; suite avg `T6=2,016` vs `1,876` v2 / `5,181` initial).
+    - `agy_hydrogen` v3: median source `o200k_base` dropped `466.5 → 378.5` (-19%), `csv_etl` `T6` `3,009 → 1,720` (-43%), `5/6` verified (1 `agy` double-JSON wrapper on `finance_invoice`).
+  - **Multi-model confirmation (`clear-spec.md` v2, 4 models, 24 jobs)**: **23/24 (95.8%) verified, 21/24 (87.5%) first-pass**: `agy_helium` 6/6, `agy_hydrogen` 6/6, `spark3_qwen4` 6/6 (4/6 first-pass), `spark1_nemochonk` 5/6 first-pass (`o200k=355`, `T6=1,150`).
   - **Native speed across all 6 domains (`n=9` median, exact stdout verified, post native `OP_RDIN`/`OP_RDINL`/`OP_DEFAULT_ON_ERR`/`OP_FMT`)**:
     - **`ilo build --rs`**: **6/6 domains at `1.90 ms` suite median** — beats hand-generated **Zig (`2.00 ms`)**, **Rust (`2.15 ms`)**, and **Go (`2.76 ms`)** on suite median.
     - **`ilo build` (Cranelift AOT, zero `rustc`)**: **6/6 domains at `1.93 ms` suite median** (`1.65–2.31 ms`, **`652–730 KB` / `708 KB` median** on non-HOF CLI programs — down from `13.9 MB` / `5.55 ms`), beating **Zig (`2.00 ms`)**, **Rust (`2.15 ms`)**, **Go (`2.76 ms`)**, and **Python (`17.71 ms`, `9.2×` slower)** on the 6-domain suite median with **zero `rustc` toolchain**.

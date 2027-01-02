@@ -100,15 +100,18 @@ Re-running `ilo_clear` across all 6 domains with `ilo -ai --clear` (`clear-spec.
 
 ### 4a. Spec Progression on `agy_helium` (6 domains)
 
-| Metric (`ilo_clear`, `agy_helium`) | Initial (ad-hoc prompt) | `ilo -ai --clear` (v1) | **`ilo -ai --clear` (v2)** | Total Change |
-|---|---:|---:|---:|---:|
-| Verified | 6/6 | 6/6 | **6/6 (100%)** | maintained |
-| First-Pass Verified | 0/6 | 0/6 | **6/6 (100%)** | **0/6 → 6/6** |
-| Avg Repairs | 1.83 | 1.00 | **0.00** | **-100%** |
-| Median Source `o200k_base` | 651 tok | 473 tok | **448 tok** | **-31%** |
-| Median Source `cl100k_base` | 644 tok | 465 tok | **441 tok** | **-32%** |
-| Avg Emitted Tokens (`T5`) | 4,472 | 2,511 | **1,216** | **-73%** |
-| Avg Reasoning Tokens (`T6`) | 5,181 | 3,574 | **1,876** | **-64%** |
+| Metric (`ilo_clear`, `agy_helium`) | Initial (ad-hoc prompt) | `ilo -ai --clear` (v1) | `ilo -ai --clear` (v2) | **`ilo -ai --clear` (v3, pipelines + unified `??`)** | Total Change |
+|---|---:|---:|---:|---:|---:|
+| Verified | 6/6 | 6/6 | 6/6 | **6/6 (100%)** | maintained |
+| First-Pass Verified | 0/6 | 0/6 | 6/6 | **6/6 (100%)** | **0/6 → 6/6** |
+| Avg Repairs | 1.83 | 1.00 | 0.00 | **0.00** | **-100%** |
+| Median Source `o200k_base` | 651 tok | 473 tok | 448 tok | **379 tok** *(matches dense `.@`)* | **-42%** |
+| Median Source `cl100k_base` | 644 tok | 465 tok | 441 tok | **374.5 tok** | **-42%** |
+| Avg Emitted Tokens (`T5`) | 4,472 | 2,511 | 1,216 | **972** *(beats TS `987`, Rust `1,073`, Go `1,465`)* | **-78%** |
+| Avg Reasoning Tokens (`T6`) | 5,181 | 3,574 | **1,876** | 2,016 *(`csv_etl` dropped `2,190 → 1,165`, -47%)* | **-61%** |
+
+- Adding method-chaining pipelines (`.map()`, `.filter()`, `.sort_by()`, `.replace()`, `.starts_with()`, `.drop()`, `.join()`) and unified `??` coalescing on `Result` + `Option` cut `ilo_clear` source size to **`379` `o200k_base` tokens** (matching dense `.@`'s `379` and beating TypeScript `390`, PHP `392`, Rust `416`, Go `560`, and Zig `826`) and avg emitted tokens `T5` to **`972`** (beating TypeScript `987`, Rust `1,073`, PHP `1,083`, and Go `1,465`) while staying strictly under the 1,500-token spec cap (`1,311` `o200k_base` / `1,307` `cl100k_base`).
+- On `agy_hydrogen` (`ilo_clear_v3_pipelines_agy.jsonl`), `ilo_clear` v3 cut median source tokens **`466.5 → 378.5`** (-19%) and `csv_etl` `T6` **`3,009 → 1,720`** (-43%), finishing `5/6` verified (`4/6` first-pass; the single failure on `finance_invoice` was an `agy` double-JSON wrapper `{"code":"..."}` around otherwise valid `.iloc` code). Across the 6 domains, `T6` reasoning on pipeline-heavy `csv_etl` fell by 43–47%, while the remaining `~1,876–2,016` suite-average `T6` floor reflects pretraining familiarity rather than syntax verbosity.
 
 ### 4b. Multi-Model Confirmation of `ilo -ai --clear` v2 Across Frontier & Local Models (24 jobs)
 
@@ -136,6 +139,7 @@ Re-running `ilo_clear` across all 6 domains with `ilo -ai --clear` (`clear-spec.
   node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/matrix_agy_helium.jsonl
   node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/ilo_clear_fullspec_agy.jsonl
   node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/ilo_clear_fullspec_v2_agy.jsonl
+  node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/ilo_clear_v3_pipelines_agy.jsonl
   node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/ilo_clear_v2_agy_hydrogen.jsonl
   node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/ilo_clear_v2_sparks.jsonl
   node bench/ilobench_v2/reproduce.mjs tokens bench/results/ilobench_v2/ablation_agy.jsonl
