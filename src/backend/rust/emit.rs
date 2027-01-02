@@ -852,6 +852,13 @@ impl __IloFmtArg {
 }
 
 fn __ilo_fmt(template: &str, args: &[__IloFmtArg]) -> String {
+    const MAX_FMT_WIDTH: usize = 10_000;
+    const MAX_FMT_PREC: usize = 10_000;
+    let is_plain_width = |s: &str| {
+        !s.is_empty()
+            && s.chars().all(|c| c.is_ascii_digit())
+            && !(s.len() > 1 && s.starts_with('0'))
+    };
     let mut result = String::with_capacity(template.len());
     let mut arg_idx = 0usize;
     let mut chars = template.chars().peekable();
@@ -880,44 +887,103 @@ fn __ilo_fmt(template: &str, args: &[__IloFmtArg]) -> String {
                 continue;
             }
             let inner = &spec[1..spec.len() - 1];
-            let inner = inner.strip_prefix(':').unwrap_or(inner);
-            if arg_idx >= args.len() {
-                eprintln!("runtime error[ILO-R009]: fmt template spec `{spec}` has no matching value arg");
-                std::process::exit(1);
+            let parsed_prec = if let Some(digits) =
+                inner.strip_prefix('.').and_then(|s| s.strip_suffix('f'))
+                && !digits.is_empty()
+                && digits.chars().all(|ch| ch.is_ascii_digit())
+            {
+                digits.parse::<usize>().ok()
+            } else if let Some(body) = inner.strip_prefix(':')
+                && let Some(digits) = body.strip_prefix('.').and_then(|s| s.strip_suffix('f'))
+                && !digits.is_empty()
+                && digits.chars().all(|ch| ch.is_ascii_digit())
+            {
+                digits.parse::<usize>().ok()
+            } else {
+                None
+            };
+            if let Some(prec) = parsed_prec {
+                if prec > MAX_FMT_PREC {
+                    eprintln!("runtime error[ILO-R009]: fmt spec `{spec}` precision exceeds maximum {MAX_FMT_PREC}");
+                    std::process::exit(1);
+                }
+                if arg_idx >= args.len() {
+                    eprintln!("runtime error[ILO-R009]: fmt template spec `{spec}` has no matching value arg");
+                    std::process::exit(1);
+                }
+                let arg = &args[arg_idx];
+                arg_idx += 1;
+                match arg {
+                    __IloFmtArg::Num(v) => result.push_str(&format!("{:.*}", prec, v)),
+                    __IloFmtArg::Text(t) => {
+                        eprintln!("runtime error[ILO-R009]: fmt spec `{spec}`: decimal-precision spec requires a number, got {t:?}");
+                        std::process::exit(1);
+                    }
+                }
+                continue;
             }
-            let arg = &args[arg_idx];
-            arg_idx += 1;
-            if let Some(prec_s) = inner.strip_prefix('.').and_then(|s| s.strip_suffix('f'))
-                && let Ok(prec) = prec_s.parse::<usize>()
-            {
-                let v = match arg {
-                    __IloFmtArg::Num(n) => *n,
-                    __IloFmtArg::Text(s) => s.trim().parse::<f64>().unwrap_or(0.0),
-                };
-                result.push_str(&format!("{:.*}", prec.min(20), v));
-            } else if let Some(w_s) = inner.strip_prefix('<')
+            let Some(body) = inner.strip_prefix(':') else {
+                eprintln!("runtime error[ILO-R009]: fmt: unsupported placeholder spec `{spec}`");
+                std::process::exit(1);
+            };
+            if let Some(w_s) = body.strip_prefix('<')
+                && is_plain_width(w_s)
                 && let Ok(w) = w_s.parse::<usize>()
             {
-                let s = arg.as_text();
+                if w > MAX_FMT_WIDTH {
+                    eprintln!("runtime error[ILO-R009]: fmt spec `{spec}` width exceeds maximum {MAX_FMT_WIDTH}");
+                    std::process::exit(1);
+                }
+                if arg_idx >= args.len() {
+                    eprintln!("runtime error[ILO-R009]: fmt template spec `{spec}` has no matching value arg");
+                    std::process::exit(1);
+                }
+                let s = args[arg_idx].as_text();
+                arg_idx += 1;
                 let len = s.chars().count();
                 result.push_str(&s);
                 for _ in len..w {
                     result.push(' ');
                 }
-            } else if let Some(w_s) = inner.strip_suffix('d')
+            } else if let Some(w_s) = body.strip_suffix('d')
+                && is_plain_width(w_s)
                 && let Ok(w) = w_s.parse::<usize>()
             {
+                if w > MAX_FMT_WIDTH {
+                    eprintln!("runtime error[ILO-R009]: fmt spec `{spec}` width exceeds maximum {MAX_FMT_WIDTH}");
+                    std::process::exit(1);
+                }
+                if arg_idx >= args.len() {
+                    eprintln!("runtime error[ILO-R009]: fmt template spec `{spec}` has no matching value arg");
+                    std::process::exit(1);
+                }
+                let arg = &args[arg_idx];
+                arg_idx += 1;
                 let s = match arg {
-                    __IloFmtArg::Num(n) => format!("{}", n.trunc() as i64),
-                    __IloFmtArg::Text(t) => t.clone(),
+                    __IloFmtArg::Num(n) => format!("{}", *n as i64),
+                    __IloFmtArg::Text(t) => {
+                        eprintln!("runtime error[ILO-R009]: fmt spec `{spec}`: `d` width spec requires a number, got {t:?}");
+                        std::process::exit(1);
+                    }
                 };
                 let len = s.chars().count();
                 for _ in len..w {
                     result.push(' ');
                 }
                 result.push_str(&s);
-            } else if let Ok(w) = inner.parse::<usize>() {
-                let s = arg.as_text();
+            } else if is_plain_width(body)
+                && let Ok(w) = body.parse::<usize>()
+            {
+                if w > MAX_FMT_WIDTH {
+                    eprintln!("runtime error[ILO-R009]: fmt spec `{spec}` width exceeds maximum {MAX_FMT_WIDTH}");
+                    std::process::exit(1);
+                }
+                if arg_idx >= args.len() {
+                    eprintln!("runtime error[ILO-R009]: fmt template spec `{spec}` has no matching value arg");
+                    std::process::exit(1);
+                }
+                let s = args[arg_idx].as_text();
+                arg_idx += 1;
                 let len = s.chars().count();
                 for _ in len..w {
                     result.push(' ');
@@ -5114,8 +5180,9 @@ impl<'a> FnEmitter<'a> {
                 call_args.push(item_expr);
                 call_args.extend(cap_args);
                 let cmp_expr = match sig.ret {
-                    RustTy::Num => "a.0.total_cmp(&b.0)",
-                    RustTy::Int | RustTy::Text | RustTy::Bool => "a.0.cmp(&b.0)",
+                    RustTy::Num => "a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)",
+                    RustTy::Int | RustTy::Text => "a.0.cmp(&b.0)",
+                    RustTy::Bool => "std::cmp::Ordering::Equal",
                     _ => return Err(unsupported("srt_key_unsupported")),
                 };
                 let code = format!(
@@ -5484,6 +5551,12 @@ impl<'a> FnEmitter<'a> {
                     match aty {
                         RustTy::Num => fmt_args.push(format!("__IloFmtArg::Num({ac})")),
                         RustTy::Int => fmt_args.push(format!("__IloFmtArg::Num(({ac}) as f64)")),
+                        RustTy::ListUnknown => {
+                            fmt_args.push("__IloFmtArg::Text(\"[]\".to_string())".to_string())
+                        }
+                        RustTy::MapUnknown => {
+                            fmt_args.push("__IloFmtArg::Text(\"{}\".to_string())".to_string())
+                        }
                         _ => fmt_args.push(format!("__IloFmtArg::Text(({ac}).ilo_fmt())")),
                     }
                 }

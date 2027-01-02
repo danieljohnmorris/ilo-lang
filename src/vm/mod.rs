@@ -7806,6 +7806,11 @@ thread_local! {
 fn active_func_name(id: u32) -> Option<String> {
     let ptr = ACTIVE_FUNC_NAMES.with(|r| r.get());
     if ptr.is_null() {
+        #[cfg(feature = "cranelift")]
+        {
+            return lookup_aot_native_fn_by_id(id as usize).map(|(_, _, name)| name);
+        }
+        #[cfg(not(feature = "cranelift"))]
         return None;
     }
     // SAFETY: pointer is set only by `VM::execute()` to a live
